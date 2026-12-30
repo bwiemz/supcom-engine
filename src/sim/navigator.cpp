@@ -352,13 +352,7 @@ Navigator::ParallelNavResult Navigator::navigate_moho_deferred(Unit& unit, ArmyB
     nav.immobile = unit.immobile();
     nav.attacking = unit.has_unit_state(UnitState::Attacking);
     nav.layer = layer_token(unit.layer());
-    const auto& queue = unit.command_queue();
-    nav.waiting_for_transport =
-        !queue.empty() &&
-        (queue.front().type == CommandType::TransportLoad ||
-         (queue.front().type == CommandType::TransportReverseLoad &&
-          queue.front().target_id == unit.entity_id()) ||
-         (queue.front().type == CommandType::AssistMove && queue.front().assigned_id));
+    nav.waiting_for_transport = unit.has_unit_state(UnitState::WaitingForTransport);
     nav.tick = sim_->tick_count();
     nav.probe_bucket = EntityRegistry::moho_id(unit.entity_id()) % 7;
     nav.max_speed = unit.max_speed();
@@ -482,13 +476,7 @@ void Navigator::navigate(Unit& unit, PrepareMoveCache* cache) {
     nav.immobile = unit.immobile();
     nav.attacking = unit.has_unit_state(UnitState::Attacking);
     nav.layer = layer_token(unit.layer());
-    const auto& queue = unit.command_queue();
-    nav.waiting_for_transport =
-        !queue.empty() &&
-        (queue.front().type == CommandType::TransportLoad ||
-         (queue.front().type == CommandType::TransportReverseLoad &&
-          queue.front().target_id == unit.entity_id()) ||
-         (queue.front().type == CommandType::AssistMove && queue.front().assigned_id));
+    nav.waiting_for_transport = unit.has_unit_state(UnitState::WaitingForTransport);
     nav.tick = sim_->tick_count();
     nav.probe_bucket = EntityRegistry::moho_id(unit.entity_id()) % 7;
     nav.max_speed = unit.max_speed();

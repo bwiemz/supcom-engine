@@ -440,6 +440,7 @@ void StateIO::save(StateWriter& w, const UnitCommand& c) {
     w.i32v(c.handout_wait);
     w.b(c.guard_prepared);
     w.b(c.guard_ward_unfinished);
+    w.b(c.guard_bound);
     w.b(c.silo_assist);
     w.ids(c.patrol_claimed);
     w.vec3(c.patrol_from);
@@ -521,6 +522,7 @@ void StateIO::load(StateReader& r, UnitCommand& c) {
     c.handout_wait = r.i32v();
     c.guard_prepared = r.b();
     c.guard_ward_unfinished = r.b();
+    c.guard_bound = r.b();
     c.silo_assist = r.b();
     c.patrol_claimed = r.ids();
     c.patrol_from = r.vec3();
@@ -789,6 +791,7 @@ void StateIO::save(StateWriter& w, const Weapon& wp) {
     w.id(wp.target_entity_id);
     w.i32v(wp.aim_spot);
     w.id(wp.aim_spot_target);
+    w.id(wp.target_blip);
     w.b(wp.has_ground_target);
     w.vec3(wp.ground_target);
     w.b(wp.ground_from_order);
@@ -894,6 +897,7 @@ void StateIO::load(StateReader& r, Weapon& wp) {
     wp.target_entity_id = r.id();
     wp.aim_spot = r.i32v();
     wp.aim_spot_target = r.id();
+    wp.target_blip = r.id();
     wp.has_ground_target = r.b();
     wp.ground_target = r.vec3();
     wp.ground_from_order = r.b();

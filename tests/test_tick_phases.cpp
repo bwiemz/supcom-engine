@@ -22,6 +22,7 @@
 #include "sim/lua_profile.hpp"
 #include "sim/projectile.hpp"
 #include "sim/prop.hpp"
+#include "sim/replay.hpp"
 #include "sim/sca_parser.hpp"
 #include "sim/script_class.hpp"
 #include "sim/shield.hpp"
@@ -467,6 +468,152 @@ TEST_CASE("An IssuePause from a Lua thread toggles its unit's pause at the next 
     CHECK(w.text("heard") == "paused " + first + " unpaused " + next + " paused " + next + " ");
 }
 
+namespace {
+
+constexpr const char* kKillable = R"(
+    deaths = {}
+    canKill = true
+    function Plain:CheckCanBeKilled(other) return canKill and other == self end
+    function Plain:SetDead()
+        table.insert(deaths, 'SetDead ' .. table.getn(self:GetCommandQueue()))
+    end
+    function Plain:OnKilled(instigator, type, overkill)
+        local by = instigator == self and 'itself' or tostring(instigator)
+        table.insert(deaths, 'OnKilled ' .. table.getn(self:GetCommandQueue()) .. ' by ' .. by ..
+                             ' ' .. type .. ' ' .. overkill .. ' at ' .. GetGameTick())
+    end
+    function died() all = table.concat(deaths, ', ') end)";
+
+std::string deaths(Phases& w) {
+    REQUIRE(w.run("died()"));
+    return w.text("all");
+}
+
+} // namespace
+
+TEST_CASE("IssueKillSelf's order kills its unit as it heads the queue",
+          "[tick-phases][commands][killself]") {
+    Phases w;
+    REQUIRE(w.run(kKillable));
+    Unit& tank = w.make("tank", "tank", 1, 100.0f, 100.0f);
+    REQUIRE(w.run("IssueKillSelf({tank})"));
+    CHECK(deaths(w).empty());
+    REQUIRE(tank.command_queue().size() == 1);
+    CHECK(tank.command_queue().front().type == CommandType::KillSelf);
+    w.sim.tick();
+    CHECK(tank.is_dying());
+    CHECK(tank.command_queue().empty());
+    CHECK(deaths(w) ==
+          "SetDead 1, OnKilled 0 by itself Damage 0 at " + std::to_string(w.sim.tick_count()));
+}
+
+TEST_CASE("A KillSelf waits behind its unit's orders", "[tick-phases][commands][killself]") {
+    Phases w;
+    REQUIRE(w.run(kKillable));
+    Unit& tank = w.make("tank", "tank", 1, 100.0f, 100.0f);
+    Phases::drive_east(tank);
+    REQUIRE(w.run("IssueKillSelf({tank})"));
+    REQUIRE(tank.command_queue().size() == 2);
+    CHECK(tank.command_queue().back().type == CommandType::KillSelf);
+    for (int i = 0; i < 5; ++i) {
+        w.sim.tick();
+    }
+    CHECK_FALSE(tank.is_dying());
+    CHECK(tank.command_queue().size() == 2);
+    tick_until([&] { w.sim.tick(); }, "the tank's move ends and it dies", 300,
+               [&] { return tank.is_dying(); });
+    CHECK(tank.command_queue().empty());
+}
+
+TEST_CASE("A unit takes a KillSelf once finished, if its script's CheckCanBeKilled agrees",
+          "[tick-phases][commands][killself]") {
+    Phases w;
+    REQUIRE(w.run(kKillable));
+    Unit& tank = w.make("tank", "tank", 1, 100.0f, 100.0f);
+    Unit& unfinished = w.make("unfinished", "tank", 1, 110.0f, 100.0f);
+    unfinished.set_is_being_built(true);
+    REQUIRE(w.run("canKill = false IssueKillSelf({tank, unfinished})"));
+    CHECK(tank.command_queue().empty());
+    CHECK(unfinished.command_queue().empty());
+    REQUIRE(w.run("canKill = true IssueKillSelf({tank, unfinished})"));
+    CHECK(tank.command_queue().size() == 1);
+    CHECK(unfinished.command_queue().empty());
+    w.sim.tick();
+    CHECK(tank.is_dying());
+    CHECK_FALSE(unfinished.is_dying());
+}
+
+TEST_CASE("A KillSelf whose unit may no longer be killed goes, and the next order starts",
+          "[tick-phases][commands][killself]") {
+    Phases w;
+    REQUIRE(w.run(kKillable));
+    Unit& tank = w.make("tank", "tank", 1, 100.0f, 100.0f);
+    tank.add_command_cap("RULEUCC_Pause");
+    REQUIRE(w.run("IssueKillSelf({tank}) IssuePause({tank}) tank:SetCanBeKilled(false)"));
+    REQUIRE(tank.command_queue().size() == 2);
+    w.sim.tick();
+    CHECK(deaths(w).empty());
+    CHECK_FALSE(tank.is_dying());
+    CHECK(tank.command_queue().empty());
+    CHECK(tank.is_paused());
+}
+
+TEST_CASE("A KillSelf ends the order step of a unit its script destroys at once",
+          "[tick-phases][commands][killself]") {
+    Phases w;
+    REQUIRE(w.run(kKillable));
+    const bool scripted = GENERATE(true, false);
+    CAPTURE(scripted);
+    REQUIRE(w.run(scripted ? "function Plain:OnKilled() self:Destroy() IssuePause({self}) end"
+                           : "Plain.OnKilled = nil"));
+    const osc::sim::EntityId id = w.make("tank", "tank", 1, 100.0f, 100.0f).entity_id();
+    REQUIRE(w.run("IssueKillSelf({tank}) IssuePause({tank})"));
+    w.sim.tick();
+    w.sim.tick();
+    const osc::sim::Entity* gone = w.sim.entity_registry().find(id);
+    CHECK((!gone || gone->destroyed()));
+}
+
+TEST_CASE("IssueKillSelf takes its units and nothing more", "[tick-phases][commands][killself]") {
+    Phases w;
+    REQUIRE(w.run(kKillable));
+    Unit& tank = w.make("tank", "tank", 1, 100.0f, 100.0f);
+    CHECK_FALSE(w.state.do_string("IssueKillSelf()"));
+    CHECK_FALSE(w.state.do_string("IssueKillSelf({tank}, true)"));
+    CHECK_FALSE(w.state.do_string("IssueKillSelf(tank, nil)"));
+    CHECK(tank.command_queue().empty());
+    w.sim.tick();
+    CHECK(deaths(w).empty());
+    REQUIRE(w.run("IssueKillSelf({tank})"));
+    CHECK(tank.command_queue().size() == 1);
+}
+
+TEST_CASE("A replay's KillSelf kills its units in its beat",
+          "[tick-phases][commands][killself][replay]") {
+    Phases w;
+    REQUIRE(w.run(kKillable));
+    Unit& tank = w.make("tank", "tank", 1, 100.0f, 100.0f);
+    Unit& other = w.make("other", "tank", 1, 110.0f, 100.0f);
+    osc::sim::Replay replay;
+    osc::sim::ScheduledCommand kill;
+    kill.exec_beat = 3;
+    kill.clear_existing = true;
+    kill.command.type = CommandType::KillSelf;
+    kill.unit_ids = {tank.entity_id()};
+    replay.commands.push_back(kill);
+    osc::sim::Replay read;
+    REQUIRE(osc::sim::Replay::deserialize(replay.serialize(), read));
+    REQUIRE(read.commands.size() == 1);
+    CHECK(static_cast<int>(read.commands[0].command.type) == 87);
+    w.sim.queue_replay(read);
+    w.sim.tick();
+    w.sim.tick();
+    CHECK_FALSE(tank.is_dying());
+    w.sim.tick();
+    CHECK(tank.is_dying());
+    CHECK_FALSE(other.is_dying());
+}
+
 TEST_CASE("An IssuePause waits behind its unit's orders", "[tick-phases][commands]") {
     Phases w;
     Unit& tank = w.make("tank", "tank", 1, 100.0f, 100.0f);
@@ -623,25 +770,30 @@ TEST_CASE("A woken thread waits on if its manipulator is no longer done when its
     CHECK(heard[2] == "W" + heard[1].substr(1));
 }
 
-TEST_CASE("A thread waiting for a manipulator of a unit that dies goes on and ends",
+TEST_CASE("A thread waiting for a manipulator of a unit that is destroyed ends with it",
           "[tick-phases][threads]") {
+    const bool reached = GENERATE(false, true);
+    const bool from_thread = GENERATE(false, true);
+    CAPTURE(reached, from_thread);
     Phases w;
     w.make("tank", "tank", 1, 100.0f, 100.0f);
     REQUIRE(w.run("resumed = false weak = setmetatable({}, {__mode = 'v'})"
-                  " local m = CreateRotator(tank, 0, 'y', 90, 1)"
+                  " m = CreateRotator(tank, 0, 'y', 90, 0)"
                   " local held = {} weak[1] = held"
                   " ForkThread(function()"
-                  "   WaitFor(m) m:Enable() held.done = true resumed = true"
+                  "   WaitFor(m) held.done = true resumed = true"
                   " end)"));
     w.sim.tick();
     w.sim.tick();
     REQUIRE(w.run("assert(not resumed)"));
     REQUIRE(w.sim.thread_manager().active_count() == 1);
 
-    REQUIRE(w.run("EM.Destroy(tank)"));
-    tick_until([&] { w.sim.tick(); }, "the waiter goes on", 3,
+    const std::string end = std::string(reached ? "m:SetGoal(0) " : "") + "EM.Destroy(tank)";
+    REQUIRE(w.run(from_thread ? "ForkThread(function() " + end + " end)" : end));
+    tick_until([&] { w.sim.tick(); }, "the threads end", 3,
                [&] { return w.sim.thread_manager().active_count() == 0; });
-    CHECK(w.run("assert(resumed)"));
+    CHECK(w.run(reached ? "assert(resumed)" : "assert(not resumed)"));
+    w.sim.tick();
     lua_setgcthreshold(w.state.raw(), 0);
     CHECK(w.run("assert(not weak[1])"));
 }
@@ -3524,4 +3676,163 @@ TEST_CASE(
     CHECK((off.x != 0.0f || off.z != 0.0f) == fake);
     CHECK(walker.command_queue().front().target_pos.x == 123.0f + off.x);
     CHECK(walker.command_queue().front().target_pos.z == 100.0f + off.z);
+}
+
+TEST_CASE("A weapon whose target is a blip fires on the tick after the blip's unit dies; one "
+          "whose target is the unit, or a unit destroyed as it dies, doesn't",
+          "[tick-phases][recon][blip][weapons]") {
+    const bool on_blip = GENERATE(true, false);
+    const bool destroyed = GENERATE(false, true);
+    CAPTURE(on_blip, destroyed);
+    Recon w(2);
+    w.eye("eye", 0, 100.0f, 100.0f, "Vision", 40.0f);
+    Unit& a = w.make("a", "tank", 1, 95.0f, 100.0f);
+    REQUIRE(w.run(std::string("shots = {} named = {} Plain.OnKilled = function(self) ") +
+                  (destroyed ? "EM.Destroy(self)" : "") +
+                  " end"
+                  " gun = {OnFire = function(self)"
+                  "   table.insert(shots, GetGameTick())"
+                  "   local at = moho.weapon_methods.GetCurrentTarget(self)"
+                  "   named[GetGameTick()] ="
+                  "     rawget(at, '_c_blip') and moho.blip_methods.GetEntityId(at) or 'unit'"
+                  " end}"));
+    Weapon& gun = w.arm(a, "gun");
+    lua_State* L = w.state.raw();
+    lua_getglobal(L, "gun");
+    lua_pushstring(L, "_c_object");
+    lua_pushlightuserdata(L, &gun);
+    lua_rawset(L, -3);
+    lua_settop(L, 0);
+    const Unit& t = w.make("t", "tank", 2, 110.0f, 100.0f);
+    w.tick_to(4);
+    const osc::sim::ReconBlip* blip = w.sim.blip_of(t, 0);
+    REQUIRE(blip);
+    const osc::sim::EntityId blip_id = blip->id;
+    w.sim.schedule_command(0, {a.entity_id()},
+                           order(CommandType::Attack, on_blip ? blip_id : t.entity_id()), true);
+    tick_until([&] { w.sim.tick(); }, "the gun takes the order's target", 20,
+               [&] {
+                   return gun.target_entity_id == t.entity_id() && !a.command_queue().empty() &&
+                          a.command_queue().front().engaged;
+               });
+    CHECK(gun.target_blip == (on_blip ? blip_id : osc::sim::EntityId()));
+    CHECK(gun.aim_spot_target == (on_blip ? blip_id : t.entity_id()));
+    tick_until([&] { w.sim.tick(); }, "the gun is a tick from its next shot", 20,
+               [&] { return gun.fire_clock == 1; });
+    REQUIRE(w.run("t:Kill() killed = GetGameTick()"));
+    for (int i = 0; i < 15; ++i) {
+        w.sim.tick();
+    }
+    REQUIRE(w.run("after = {} for _, s in shots do"
+                  "   if s > killed then table.insert(after, tostring(s)) end"
+                  " end"
+                  " after_text = table.concat(after, ' ')"
+                  " shot_at = after[1] and named[tonumber(after[1])] or ''"));
+    const std::string expected =
+        on_blip && !destroyed ? std::to_string(static_cast<int>(w.number("killed")) + 1) : "";
+    CHECK(w.text("after_text") == expected);
+    if (!expected.empty()) {
+        CHECK(w.text("shot_at") == std::to_string(static_cast<osc::i32>(blip_id.moho())));
+    }
+    CHECK(a.command_queue().empty());
+    CHECK_FALSE(gun.target_entity_id);
+    CHECK_FALSE(gun.target_blip);
+}
+
+TEST_CASE("A weapon holding a blip fires while the blip lasts, its unit dead, and holds nothing "
+          "to fire at once its army loses the blip; one holding the unit stops as it dies",
+          "[tick-phases][recon][blip][weapons]") {
+    const bool on_blip = GENERATE(true, false);
+    CAPTURE(on_blip);
+    Recon w(2);
+    w.eye("eye", 0, 100.0f, 100.0f, "Vision", 40.0f);
+    Unit& a = w.make("a", "tank", 1, 95.0f, 100.0f);
+    REQUIRE(w.run("shots = {} Plain.OnKilled = function(self) end"
+                  " gun = {OnFire = function(self) table.insert(shots, GetGameTick()) end}"));
+    Weapon& gun = w.arm(a, "gun");
+    gun.rate_of_fire = 10.0f;
+    gun.always_recheck_target = false;
+    const Unit& t = w.make("t", "tank", 2, 110.0f, 100.0f);
+    w.tick_to(4);
+    const osc::sim::ReconBlip* blip = w.sim.blip_of(t, 0);
+    REQUIRE(blip);
+    const osc::sim::EntityId blip_id = blip->id;
+    gun.set_target_entity(t.entity_id(), on_blip ? blip_id : osc::sim::EntityId());
+    gun.target_check_clock = 1000000;
+    w.sim.tick();
+    REQUIRE(w.run("t:Kill() killed = GetGameTick()"));
+    w.sim.tick();
+    w.sim.tick();
+    REQUIRE(w.sim.find_blip(blip_id));
+    REQUIRE(w.run("Warp(eye, {200, 10, 200})"));
+    int gone = 0;
+    for (int i = 0; i < 30 && !gone; ++i) {
+        w.sim.tick();
+        if (!w.sim.find_blip(blip_id)) {
+            gone = static_cast<int>(w.sim.tick_count());
+        }
+    }
+    REQUIRE(gone > w.number("killed"));
+    w.sim.tick();
+    REQUIRE(w.run("after = 0 last = 0 for _, s in shots do"
+                  "   if s > killed then after = after + 1 last = s end"
+                  " end"));
+    if (on_blip) {
+        CHECK(w.number("after") == gone - w.number("killed"));
+        CHECK(w.number("last") == gone);
+        CHECK_FALSE(gun.target_entity_id);
+        CHECK_FALSE(gun.target_blip);
+        CHECK(gun.target_held);
+    } else {
+        CHECK(w.number("after") == 0.0f);
+    }
+}
+
+TEST_CASE("A weapon takes the blip with another weapon's target, and passing over an attack on "
+          "a blip it searches as if it held no unit",
+          "[tick-phases][recon][blip][weapons]") {
+    const bool closer = GENERATE(false, true);
+    CAPTURE(closer);
+    Recon w(2);
+    w.eye("eye", 0, 100.0f, 100.0f, "Vision", 40.0f);
+    Unit& a = w.make("a", "tank", 1, 95.0f, 100.0f);
+    Weapon& gun = w.arm(a, nullptr);
+    Weapon& second = w.arm(a, nullptr);
+    second.weapon_index = 1;
+    second.prefers_primary_weapon_target = true;
+    const Unit& t = w.make("t", "tank", 2, 110.0f, 100.0f);
+    const osc::sim::EntityId nearest =
+        closer ? w.make("v", "tank", 2, 100.0f, 104.0f).entity_id() : t.entity_id();
+    w.tick_to(4);
+    const osc::sim::ReconBlip* blip = w.sim.blip_of(t, 0);
+    REQUIRE(blip);
+    const osc::sim::EntityId blip_id = blip->id;
+    w.sim.schedule_command(0, {a.entity_id()}, order(CommandType::Attack, blip_id), true);
+    tick_until([&] { w.sim.tick(); }, "both guns take the blip", 20,
+               [&] { return gun.target_blip == blip_id && second.target_blip == blip_id; });
+    CHECK(second.target_entity_id == t.entity_id());
+    CHECK(gun.aim_spot_target == blip_id);
+    CHECK(second.aim_spot_target == blip_id);
+
+    Weapon copy;
+    lua_State* L = w.state.raw();
+    for (const auto& [name, weapon] : {std::pair{"from", &gun}, std::pair{"to", &copy}}) {
+        lua_newtable(L);
+        lua_pushstring(L, "_c_object");
+        lua_pushlightuserdata(L, weapon);
+        lua_rawset(L, -3);
+        lua_setglobal(L, name);
+    }
+    REQUIRE(w.run("moho.weapon_methods.TransferTarget(from, to)"));
+    CHECK(copy.target_entity_id == t.entity_id());
+    CHECK(copy.target_blip == blip_id);
+
+    gun.retarget_cooldown = 3;
+    gun.target_check_clock = 0;
+    w.sim.tick();
+    CHECK(gun.target_entity_id == nearest);
+    CHECK_FALSE(gun.target_blip);
+    CHECK(gun.aim_spot_target == nearest);
+    tick_until([&] { w.sim.tick(); }, "the gun takes the blip again", 10,
+               [&] { return gun.target_blip == blip_id; });
 }

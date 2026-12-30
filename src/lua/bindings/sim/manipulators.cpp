@@ -84,16 +84,20 @@ namespace osc::lua {
 // Creates a projectile at entity position with optional velocity direction
 // --- Base manipulator methods ---
 
-static void wake_waiter(lua_State* L, sim::Manipulator& m) {
-    if (!m.has_waiting_thread()) {
-        return;
-    }
+static sim::ThreadManager* thread_manager(lua_State* L) {
     lua_pushstring(L, "osc_thread_mgr");
     lua_rawget(L, LUA_REGISTRYINDEX);
     auto* mgr =
         lua_isuserdata(L, -1) ? static_cast<sim::ThreadManager*>(lua_touserdata(L, -1)) : nullptr;
     lua_pop(L, 1);
-    if (mgr) {
+    return mgr;
+}
+
+static void wake_waiter(lua_State* L, sim::Manipulator& m) {
+    if (!m.has_waiting_thread()) {
+        return;
+    }
+    if (auto* mgr = thread_manager(L)) {
         auto* ss = get_sim(L);
         u32 tick = ss ? ss->tick_count() : 0;
         mgr->wake(m, tick);
@@ -117,10 +121,10 @@ static int manip_Destroy(lua_State* L) {
     lua_rawset(L, 1);
     auto* m = static_cast<sim::Manipulator*>(osc_rawget_cobject(L, 1));
     if (m) {
-        // If a thread is WaitFor-ing on this manipulator, wake it so it
-        // doesn't sleep forever at INT32_MAX.
         m->mark_destroyed();
-        wake_waiter(L, *m);
+        if (auto* mgr = m->has_waiting_thread() ? thread_manager(L) : nullptr) {
+            mgr->kill_waiters(*m);
+        }
     }
     return 0;
 }
@@ -311,7 +315,7 @@ static int anim_SetAnimationFraction(lua_State* L) {
         fraction = fraction > 0.0f ? fraction : 0.0f;
         static_cast<sim::AnimManipulator*>(m)->set_animation_fraction(fraction);
     }
-    lua_pushvalue(L, 1); // setters return self for chaining
+    lua_settop(L, 2);
     return 1;
 }
 
@@ -351,7 +355,7 @@ static int anim_SetAnimationTime(lua_State* L) {
         static_cast<sim::AnimManipulator*>(m)->set_animation_time(
             static_cast<f32>(lua_tonumber(L, 2)));
     }
-    lua_pushvalue(L, 1); // setters return self for chaining
+    lua_settop(L, 2);
     return 1;
 }
 
@@ -457,8 +461,7 @@ static int aim_SetHeadingPitch(lua_State* L) {
             static_cast<f32>(lua_tonumber(L, 2)),
             static_cast<f32>(lua_tonumber(L, 3)));
     }
-    lua_pushvalue(L, 1); // setters return self for chaining
-    return 1;
+    return 0;
 }
 
 static int aim_GetHeadingPitch(lua_State* L) {
@@ -528,14 +531,28 @@ const MethodEntry aim_manipulator_methods[] = {
 };
 // clang-format on
 
-// animator:SetBoneEnabled(boneName, enabled)
+/// Whether the argument names a bone `e` has: resolve_bone_index takes any other for the root.
+static bool names_bone(const sim::Entity& e, lua_State* L, int arg) {
+    const sim::BoneData* bd = e.bone_data();
+    if (!bd) {
+        return false;
+    }
+    if (lua_type(L, arg) == LUA_TSTRING) {
+        return bd->find_bone(std::string_view(lua_tostring(L, arg), lua_strlen(L, arg))) >= 0;
+    }
+    return lua_type(L, arg) == LUA_TNUMBER && bd->is_valid(static_cast<i32>(lua_tonumber(L, arg)));
+}
+
+// animator:SetBoneEnabled(bone, enabled[, alone]): Moho reads the last inverted, against the
+// name its help gives it (include_decscendants).
 static int anim_SetBoneEnabled(lua_State* L) {
     auto* m = check_manip_base(L);
     if (!m || !m->owner()) { lua_pushvalue(L, 1); return 1; }
     auto* anim = static_cast<sim::AnimManipulator*>(m);
     i32 bone_idx = resolve_bone_index(m->owner(), L, 2);
     bool enabled = lua_toboolean(L, 3) != 0;
-    anim->set_bone_enabled(bone_idx, enabled);
+    const bool alone = lua_toboolean(L, 4) != 0 || !names_bone(*m->owner(), L, 2);
+    anim->set_bone_enabled(bone_idx, enabled, !alone);
     lua_pushvalue(L, 1); // setters return self for chaining
     return 1;
 }

@@ -3676,15 +3676,40 @@ static int l_CreateResourceDeposit(lua_State* L) {
     return 0;
 }
 
+/// Moho's SCR_FromLua_CScriptEvent; null for an economy event that finished and was freed.
+static sim::Waitable* check_event(lua_State* L, int idx) {
+    CObjectFields f;
+    if (osc_get_cobject(L, idx, f)) {
+        auto* event = static_cast<sim::Waitable*>(f.c_object);
+        if (event && !event->is_cancelled()) {
+            return event;
+        }
+        if (f.has_c_object) {
+            luaL_error(L, "Game object has been destroyed");
+            return nullptr;
+        }
+        lua_pushstring(L, "_c_finished");
+        lua_rawget(L, idx);
+        const bool finished = lua_toboolean(L, -1) != 0;
+        lua_pop(L, 1);
+        if (finished) {
+            return nullptr;
+        }
+    }
+    luaL_error(L, "Expected a game object. (Did you call with '.' instead of ':'?)");
+    return nullptr;
+}
+
 // ====================================================================
 // WaitFor(waitable) — yield until manipulator/economy event completes
 // ====================================================================
 static int l_WaitFor(lua_State* L) {
-    auto* waitable = static_cast<sim::Waitable*>(osc_rawget_cobject(L, 1));
-    if (!waitable || waitable->is_cancelled()) return 0;
+    auto* waitable = check_event(L, 1);
 
     // If already done, return immediately (no yield)
-    if (waitable->is_done()) return 0;
+    if (!waitable || waitable->is_done()) {
+        return 0;
+    }
     sim::ThreadManager::hold_wait_object(L, 1);
 
     // Yield with the waitable pointer as a lightuserdata sentinel.
@@ -4513,6 +4538,68 @@ static f32 object_number(lua_State* L, int table, int i) {
     return v;
 }
 
+/// A quaternion argument, as Moho's SCR_FromLuaCopy<Quaternion> reads one.
+static sim::Quaternion object_quaternion(lua_State* L, int idx) {
+    if (!lua_istable(L, idx)) {
+        luaL_error(L, "index expected but got %s", lua_typename(L, lua_type(L, idx)));
+    }
+    return {object_number(L, idx, 1), object_number(L, idx, 2), object_number(L, idx, 3),
+            object_number(L, idx, 4)};
+}
+
+static f32 number_arg(lua_State* L, int idx) {
+    if (lua_type(L, idx) != LUA_TNUMBER) {
+        arg_type_error(L, idx, "number");
+    }
+    return static_cast<f32>(lua_tonumber(L, idx));
+}
+
+static int l_MinLerp(lua_State* L) {
+    if (const int n = lua_gettop(L); n != 3) {
+        return arg_count_error(L,
+                               "quaternion MinLerp(float alpha, quaternion L, quaternion R) - "
+                               "returns minimal lerp between L and R",
+                               3, n);
+    }
+    const f32 alpha = number_arg(L, 1);
+    const sim::Quaternion from = object_quaternion(L, 2);
+    const sim::Quaternion q = sim::quat_lerp_moho(from, object_quaternion(L, 3), alpha);
+    push_quaternion(L, q.x, q.y, q.z, q.w);
+    return 1;
+}
+
+static int l_MinSlerp(lua_State* L) {
+    if (const int n = lua_gettop(L); n != 3) {
+        return arg_count_error(L,
+                               "quaternion MinSlerp(float alpha, quaternion L, quaternion R) - "
+                               "returns minimal slerp between L and R",
+                               3, n);
+    }
+    const f32 alpha = number_arg(L, 1);
+    const sim::Quaternion from = object_quaternion(L, 2);
+    const sim::Quaternion q = sim::quat_slerp_moho(from, object_quaternion(L, 3), alpha);
+    push_quaternion(L, q.x, q.y, q.z, q.w);
+    return 1;
+}
+
+static int l_PointVector(lua_State* L) {
+    if (const int n = lua_gettop(L); n != 6) {
+        return arg_count_error(L, "Create a point vector(px,py,pz, vx,vy,vz)", 6, n);
+    }
+    static constexpr std::array<const char*, 6> kFields{"px", "py", "pz", "vx", "vy", "vz"};
+    std::array<f32, 6> values{};
+    for (size_t i = 0; i < values.size(); ++i) {
+        values[i] = number_arg(L, static_cast<int>(i) + 1);
+    }
+    osc_createtable(L, 0, 6);
+    for (size_t i = 0; i < values.size(); ++i) {
+        lua_pushstring(L, kFields[i]);
+        lua_pushnumber(L, values[i]);
+        lua_rawset(L, -3);
+    }
+    return 1;
+}
+
 /// AITarget([target]): an AI target as a table -- Moho's cfunc_AITargetL makes
 /// a CAiTarget of its argument and SCR_ToLua<CAiTarget> writes it (faf-re
 /// ai/AITarget_LuaFuncDef.cpp, ai/CAiTarget.cpp), a Core function both states
@@ -4675,19 +4762,6 @@ static int l_STR_Utf8SubString(lua_State* L) {
     const int start = static_cast<int>(luaL_checknumber(L, 2));
     const int count = static_cast<int>(luaL_checknumber(L, 3));
     lua_pushstring(L, utf8_substring(str, start, count).c_str());
-    return 1;
-}
-
-static int l_STR_itox(lua_State* L) {
-    char buf[20];
-    snprintf(buf, sizeof(buf), "%x", static_cast<unsigned>(lua_tonumber(L, 1)));
-    lua_pushstring(L, buf);
-    return 1;
-}
-
-static int l_STR_xtoi(lua_State* L) {
-    const char* s = luaL_checkstring(L, 1);
-    lua_pushnumber(L, static_cast<int>(std::strtoul(s, nullptr, 16)));
     return 1;
 }
 
@@ -6437,9 +6511,15 @@ static int l_IssueTransportLoad(lua_State* L) {
     cmd.target_pos = target->position();
 
     auto* sim = get_sim(L);
-    const auto ids = collect_unit_ids(L, 1);
+    auto ids = collect_unit_ids(L, 1);
     if (sim && !ids.empty()) {
         read_target(L, *target);
+        // Moho's IssueTransportLoad gives the transport the order too.
+        if (cmd.type == sim::CommandType::TransportLoad &&
+            !static_cast<sim::Unit*>(target)->is_staging_platform() &&
+            std::find(ids.begin(), ids.end(), target->entity_id()) == ids.end()) {
+            ids.push_back(target->entity_id());
+        }
         sim->route_command(ids, cmd, false);
     }
     return 0;
@@ -6584,25 +6664,18 @@ static int l_CreateVisibleAreaAtPoint(lua_State* L) {
     return 0;
 }
 
-// IssueKillSelf(units_table) — ctrl+K self-destruct: each unit is killed, so
-// its script plays the death out (death weapon, wreck) as for any other.
+// Moho's cfunc_IssueKillSelfL: IssueSimpleUnitCommand, which issues without clearing.
 static int l_IssueKillSelf(lua_State* L) {
-    std::vector<sim::EntityId> ids;
-    for_each_unit_in_table(
-        L, 1,
-        [](sim::Unit* u, void* out) {
-            if (u && !u->is_dying() && !u->destroyed())
-                static_cast<std::vector<sim::EntityId>*>(out)->push_back(u->entity_id());
-        },
-        &ids);
+    const int n = lua_gettop(L);
+    if (n != 1) {
+        return arg_count_error(L, "IssueKillSelf", 1, n);
+    }
+    const auto ids = live_unit_list(L, 1, "IssueKillSelf");
     auto* sim = get_sim(L);
-    if (!sim) return 0;
-    for (const sim::EntityId id : ids) {
-        auto* e = sim->entity_registry().find(id);
-        if (e && !e->destroyed() && e->is_unit() &&
-            sim->takes_kill_self(static_cast<sim::Unit&>(*e))) {
-            sim->kill_unit(static_cast<sim::Unit&>(*e));
-        }
+    if (sim && !ids.empty()) {
+        sim::UnitCommand cmd;
+        cmd.type = sim::CommandType::KillSelf;
+        sim->route_command(ids, cmd, false);
     }
     return 0;
 }
@@ -6632,11 +6705,13 @@ static int l_print_sim(lua_State* L) {
 // Registration
 // ====================================================================
 
-void register_core_bindings(LuaState& state) {
+void register_core_math_bindings(LuaState& state) {
+    // osc_pushvec3 gives a vector the metatable only once the state has it
+    push_vector_metatable(state.raw());
+    lua_pop(state.raw(), 1);
+
     state.register_function("EulerToQuaternion", l_EulerToQuaternion);
     state.register_function("OrientFromDir", l_OrientFromDir);
-    state.register_function("Vector", l_Vector);
-    state.register_function("Vector2", l_Vector2);
     state.register_function("VDist3", l_VDist3);
     state.register_function("VDist3Sq", l_VDist3Sq);
     state.register_function("VDist2", l_VDist2);
@@ -6646,8 +6721,17 @@ void register_core_bindings(LuaState& state) {
     state.register_function("VMult", l_VMult);
     state.register_function("VDot", l_VDot);
     state.register_function("VPerpDot", l_VPerpDot);
-    state.register_function("MATH_IRound", l_MATH_IRound);
     state.register_function("MATH_Lerp", l_MATH_Lerp);
+    state.register_function("MinLerp", l_MinLerp);
+    state.register_function("MinSlerp", l_MinSlerp);
+    state.register_function("PointVector", l_PointVector);
+}
+
+void register_core_bindings(LuaState& state) {
+    register_core_math_bindings(state);
+    state.register_function("Vector", l_Vector);
+    state.register_function("Vector2", l_Vector2);
+    state.register_function("MATH_IRound", l_MATH_IRound);
     state.register_function("AITarget", l_AITarget);
     // The game's alliances (the UI's state reads the sim it shows, as the
     // sim's own does: both hold it under osc_sim_state)

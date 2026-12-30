@@ -71,6 +71,8 @@ enum class CommandType : u8 {
     // Moho's UNITCOMMAND_TransportReverseLoadUnits: a transport's Transport
     // order on a unit that calls transports. target_id = that unit.
     TransportReverseLoad = 86,
+    // Moho's UNITCOMMAND_KillSelf (IssueKillSelf, the console's KillSelectedUnits).
+    KillSelf = 87,
 };
 
 /// Moho's CommandIsInstant: an order that takes no move of its own.
@@ -85,7 +87,8 @@ inline bool instant_order(CommandType type) {
     case CommandType::Reclaim:
     case CommandType::Capture:
     case CommandType::Upgrade:
-    case CommandType::DestroySelf: return true;
+    case CommandType::DestroySelf:
+    case CommandType::KillSelf: return true;
     default: return false;
     }
 }
@@ -128,6 +131,7 @@ inline int moho_command_number(CommandType type, bool formed) {
     case CommandType::Overcharge: return 34;
     case CommandType::AggressiveMove: return formed ? 36 : 35;
     case CommandType::Dock: return 39;
+    case CommandType::KillSelf: return 30;
     case CommandType::DestroySelf: return 31;
     case CommandType::AssistMove: return 37;
     case CommandType::SpecialAction: return 38;
@@ -348,14 +352,16 @@ struct UnitCommand {
     /// between checks of a docked unit's tank).
     DockPhase dock_phase = DockPhase::Reserve;
     i32 dock_wait = 0;
-    /// A guard's ticks until the task it hands its unit first runs; -1 while
-    /// it hands none. Runtime state.
+    /// Always -1: the tasks a guard hands out are orders of their own, their wait `patrol_scan`.
+    /// Kept for the save's and the checksum's layout.
     i32 handout_wait = -1;
     /// An engineer guarding a factory has walked up to it (Moho's guard
     /// task's Preparing). Runtime state.
     bool guard_prepared = false;
     /// Moho's CUnitGuardTask constructor's flag.
     bool guard_ward_unfinished = false;
+    /// Moho's CUnitGuardTask::mTrackGuardedUnit, of the ward as the guard last found it.
+    bool guard_bound = false;
     /// Moho's CUnitRepairTask isSilo.
     bool silo_assist = false;
     /// What a patrol leg has gone to reclaim, not to be picked again on it
@@ -378,7 +384,7 @@ struct UnitCommand {
     /// move that was the unit's last order settled on, as it started, and the
     /// target it was for (runtime state; see Unit::begin_order). A Guard's:
     /// its place by what it guards (Unit::guard_place), kept once its
-    /// reservation is freed.
+    /// reservation is freed, or in its formation (Unit::guard_point_place).
     bool goal_prepared = false;
     Vector3 prepared_goal;
     Vector3 prepared_for;
@@ -387,7 +393,7 @@ struct UnitCommand {
 /// Moho's UNITCOMMAND number of order `c` (see the CommandType overload): an
 /// unload of chosen cargo is TransportUnloadSpecificUnits. The engine has no
 /// order Moho numbers 9 (BuildAssist: a build helped is a Repair here), 26,
-/// 29 (AssistCommander: a Guard), 30, 31, 33, 37 or 38.
+/// 29 (AssistCommander: a Guard), 31, 33, 37 or 38.
 inline int moho_command_number(const UnitCommand& c) {
     if (c.type == CommandType::TransportUnload && !c.unload_ids.empty()) return 25;
     return moho_command_number(c.type, c.formed || c.form_attack);

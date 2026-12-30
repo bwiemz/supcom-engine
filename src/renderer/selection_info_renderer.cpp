@@ -43,7 +43,8 @@ static const char* command_name(sim::CommandType type) {
     case sim::CommandType::WaitForFerry: return "Waiting for Ferry";
     case sim::CommandType::Dock: return "Docking";
     case sim::CommandType::Script: return "Working";
-    case sim::CommandType::DestroySelf: return "Destroying";
+    case sim::CommandType::DestroySelf:
+    case sim::CommandType::KillSelf: return "Destroying";
     case sim::CommandType::SpecialAction: return "Special Action";
     case sim::CommandType::AssistMove: return "Moving";
     case sim::CommandType::Pause: return "Pausing";

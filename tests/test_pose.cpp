@@ -2226,3 +2226,250 @@ TEST_CASE("What a script does to a unit's manipulators after its step comes afte
     CHECK(serial != run(true, ""));
     CHECK(run(false, c.script) == serial);
 }
+
+TEST_CASE("A turn goes onto its bone by Moho's order of sums", "[pose]") {
+    const Quaternion bone{0.2f, 0.4f, -0.4f, 0.8f};
+    const Quaternion turn{-0.5f, -0.7f, 0.5f, 0.1f};
+    // CAniPoseBone::Rotate
+    const Quaternion moho{((bone.x * turn.w + bone.y * turn.z) + bone.w * turn.x) - bone.z * turn.y,
+                          ((bone.z * turn.x + bone.y * turn.w) + bone.w * turn.y) - bone.x * turn.z,
+                          ((bone.x * turn.y + bone.z * turn.w) + bone.w * turn.z) - bone.y * turn.x,
+                          ((bone.w * turn.w - bone.x * turn.x) - bone.y * turn.y) -
+                              bone.z * turn.z};
+    CHECK(bits(moho) == std::array<u32, 4>{0xbeeb851f, 0xbed70a3d, 0x3ed70a3e, 0x3f28f5c3});
+
+    PoseLocals pose;
+    pose.local.push_back({{}, bone});
+    pose.local.push_back({});
+    pose.rotate(0, {});
+    CHECK_FALSE(pose.changed);
+    CHECK(bits(pose.local[0].rotation) == bits(bone));
+
+    pose.rotate(0, turn);
+    CHECK(pose.changed);
+    CHECK(bits(pose.local[0].rotation) == bits(moho));
+
+    pose.rotate(1, turn);
+    CHECK(bits(pose.local[1].rotation) == bits(turn));
+}
+
+TEST_CASE("A slider's and a storage manipulator's offsets are turned by their bone as Moho's "
+          "MultQuadVec does",
+          "[pose]") {
+    const Quaternion q{0.2f, 0.4f, -0.4f, 0.8f};
+    const Vector3 offset{0.1f, 0.5f, 0.25f};
+    // MultQuadVec
+    const f32 x2 = q.x * 2.0f, y2 = q.y * 2.0f, z2 = q.z * 2.0f;
+    const f32 rows[3][3] = {
+        {1.0f - (q.z * z2 + q.y * y2), q.x * y2 - q.w * z2, q.x * z2 + q.w * y2},
+        {q.x * y2 + q.w * z2, 1.0f - (q.z * z2 + q.x * x2), q.y * z2 - q.w * x2},
+        {q.x * z2 - q.w * y2, q.y * z2 + q.w * x2, 1.0f - (q.y * y2 + q.x * x2)}};
+    std::array<u32, 3> moho{};
+    for (size_t r = 0; r < 3; ++r) {
+        moho[r] = std::bit_cast<u32>((offset.x * rows[r][0] + offset.y * rows[r][1]) +
+                                     offset.z * rows[r][2]);
+    }
+    CHECK(moho == std::array<u32, 3>{0x3f0e5604, 0x3dbc6a7a, 0x3d8f5c27});
+    const auto place = [](const BonePose& p) {
+        return std::array<u32, 3>{std::bit_cast<u32>(p.position.x),
+                                  std::bit_cast<u32>(p.position.y),
+                                  std::bit_cast<u32>(p.position.z)};
+    };
+    const std::array<u32, 3> straight = place({offset, {}});
+
+    SlideManipulator slider;
+    slider.set_goal(offset.x, offset.y, offset.z);
+    slider.tick(0.1f);
+    StorageManipulator storage(nullptr, true, offset, {});
+    for (Manipulator* manip :
+         {static_cast<Manipulator*>(&slider), static_cast<Manipulator*>(&storage)}) {
+        INFO("kind " << static_cast<int>(manip->kind()));
+        PoseLocals pose;
+        pose.local.push_back({{}, q});
+        pose.local.push_back({});
+        manip->set_bone_index(0);
+        manip->apply_pose(pose);
+        CHECK(place(pose.local[0]) == moho);
+        manip->set_bone_index(1);
+        manip->apply_pose(pose);
+        CHECK(place(pose.local[1]) == straight);
+    }
+
+    PoseLocals still;
+    still.local.push_back({offset, q});
+    still.slide(0, {});
+    CHECK_FALSE(still.changed);
+    CHECK(place(still.local[0]) == straight);
+}
+
+namespace {
+
+struct ScriptedUnit {
+    lua::LuaState lua;
+    SimState sim{lua.raw(), nullptr};
+    BoneData bd;
+    Unit* unit = nullptr;
+
+    explicit ScriptedUnit(BoneData bones) : bd(std::move(bones)) {
+        lua::register_sim_bindings(lua, sim);
+        lua::register_moho_bindings(lua, sim);
+        sim.set_anim_cache(std::make_unique<AnimCache>(nullptr));
+        auto owned = std::make_unique<Unit>();
+        owned->set_bone_data(&bd);
+        owned->init_animated_bones();
+        unit = owned.get();
+        sim.entity_registry().register_entity(std::move(owned));
+        set_lua_handle(lua.raw(), "u", *unit);
+    }
+
+    void run(const std::string& script) {
+        const auto ran = lua.do_string(script);
+        INFO(script << ": " << (ran.ok() ? std::string() : ran.error().message));
+        REQUIRE(ran.ok());
+    }
+};
+
+} // namespace
+
+TEST_CASE("SetHeadingPitch writes the angles it is given, outside the arc too, and returns nothing",
+          "[pose][aim][lua]") {
+    struct Arm {
+        const char* make;
+        f32 back;
+    };
+    for (const Arm& arm : {Arm{"a = CreateAimController(u, 'gun', 'root', 'child') "
+                               "a:SetFiringArc(-30, 30, 90, -30, 30, 90)",
+                               1.0f},
+                           Arm{"a = CreateBuilderArmController(u, 'root', 'child') "
+                               "a:SetAimingArc(-30, 30, 90, -30, 30, 90)",
+                               0.25f}}) {
+        INFO(arm.make);
+        ScriptedUnit s(make_two_bones());
+        s.run(arm.make);
+        const auto& aim = static_cast<const AimManipulator&>(*s.unit->manipulators()[0]);
+
+        s.run("a:SetHeadingPitch(0.25, -0.125)");
+        CHECK(aim.heading() == 0.25f);
+        CHECK(aim.pitch() == -0.125f);
+
+        s.run("a:SetHeadingPitch(1.25, -1)");
+        CHECK(aim.heading() == 1.25f);
+        CHECK(aim.pitch() == -1.0f);
+        s.unit->tick_manipulators(0.1f, s.lua.raw());
+        CHECK_THAT(aim.heading(), WithinAbs(1.25 - 0.15707963 * arm.back, 1e-6));
+        CHECK_THAT(aim.pitch(), WithinAbs(-1.0 + 0.15707963 * arm.back, 1e-6));
+
+        s.run("a:SetFiringArc(-180, 180, 90, -90, 90, 90) a:SetHeadingPitch(4, 2)");
+        CHECK(aim.heading() == 4.0f);
+        CHECK(aim.pitch() == 2.0f);
+
+        s.run("count = function(...) return arg.n end "
+              "assert(count(a:SetHeadingPitch(0, 0)) == 0)");
+    }
+}
+
+TEST_CASE(
+    "SetBoneEnabled switches a bone's descendants with it, unless its fourth argument is true",
+    "[pose][lua]") {
+    BoneData bones;
+    const std::array<std::pair<const char*, i32>, 5> tree{
+        {{"root", -1}, {"arm", 0}, {"hand", 1}, {"finger", 2}, {"leg", 0}}};
+    for (const auto& [name, parent] : tree) {
+        BoneInfo bone;
+        bone.name = name;
+        bone.parent_index = parent;
+        bones.name_to_index[name] = bones.bone_count();
+        bones.bones.push_back(bone);
+    }
+    struct Call {
+        const char* rest;
+        bool descendants;
+    };
+    for (const Call& call : {Call{")", true}, Call{", false)", true}, Call{", true)", false}}) {
+        INFO(call.rest);
+        ScriptedUnit s(bones);
+        s.run("a = CreateAnimator(u)");
+        const auto& anim = static_cast<const AnimManipulator&>(*s.unit->manipulators()[0]);
+        const auto enabled = [&] {
+            std::string on;
+            for (i32 b = 0; b < s.bd.bone_count(); ++b) {
+                on += anim.is_bone_enabled(b) ? '1' : '0';
+            }
+            return on;
+        };
+        const std::string rest = call.rest;
+
+        s.run("assert(a:SetBoneEnabled('arm', false" + rest + " == a)");
+        CHECK(enabled() == (call.descendants ? "10001" : "10111"));
+        s.run("a:SetBoneEnabled('arm', true" + rest);
+        CHECK(enabled() == "11111");
+
+        s.run("a:SetBoneEnabled('root', false) a:SetBoneEnabled('arm', true" + rest);
+        CHECK(enabled() == (call.descendants ? "01110" : "01000"));
+        s.run("a:SetBoneEnabled('root', true)");
+        CHECK(enabled() == "11111");
+
+        // A bone it lacks reads as the root, which it switches alone.
+        s.run("a:SetBoneEnabled('tail', false" + rest);
+        CHECK(enabled() == "01111");
+    }
+}
+
+TEST_CASE(
+    "An animation's track moves the bone of exactly its name; scripts find a bone by any case",
+    "[pose][anim][lua]") {
+    BoneData bones = make_two_bones();
+    bones.bones[1].name = "Torso";
+    bones.name_to_index = {{"root", 0}, {"torso", 1}};
+    for (const char* track : {"Torso", "torso"}) {
+        INFO(track);
+        const bool same = std::string(track) == "Torso";
+        ScriptedUnit s(bones);
+        SCAData sca = root_slide();
+        sca.bone_names[0] = track;
+        s.sim.anim_cache()->inject("/slide.sca", sca);
+        CHECK(
+            s.sim.anim_cache()->bone_map(s.sim.anim_cache()->get("/slide.sca"), s.bd).sca_to_scm ==
+            std::vector<i32>{same ? 1 : -1});
+
+        s.run("CreateAnimator(u):PlayAnim('/slide.sca')");
+        s.unit->tick_manipulators(1.0f, s.lua.raw());
+        CHECK_THAT(s.unit->bone_pose(1).position.x, WithinAbs(same ? 1.0 : 0.0, 1e-6));
+
+        s.run(std::string("CreateSlider(u, '") + track + "', 0, 5, 0)");
+        CHECK(s.unit->manipulators()[1]->bone_index() == 1);
+    }
+
+    BoneInfo other = bones.bones[1];
+    other.name = "torso";
+    bones.bones.push_back(other);
+    bones.name_to_index["torso"] = 2;
+    SCAData sca = root_slide();
+    sca.num_bones = 2;
+    sca.bone_names = {"Torso", "torso"};
+    AnimCache cache(nullptr);
+    CHECK(cache.bone_map(&sca, bones).sca_to_scm == std::vector<i32>{1, 2});
+}
+
+TEST_CASE("SetAnimationFraction and SetAnimationTime return the number they were given",
+          "[pose][lua]") {
+    ScriptedUnit s(make_two_bones());
+    s.sim.anim_cache()->inject("/slide.sca", root_slide());
+    s.run("a = CreateAnimator(u) a:PlayAnim('/slide.sca')");
+    const auto& anim = static_cast<const AnimManipulator&>(*s.unit->manipulators()[0]);
+
+    SECTION("SetAnimationFraction") {
+        s.run("assert(a:SetAnimationFraction(0.25) == 0.25)");
+        CHECK(anim.animation_fraction() == 0.25f);
+        s.run("assert(a:SetAnimationFraction(2.5) == 2.5)");
+        CHECK(anim.animation_fraction() == 1.0f);
+        s.run("assert(a:SetAnimationFraction(-3) == -3)");
+        CHECK(anim.animation_fraction() == 0.0f);
+    }
+    SECTION("SetAnimationTime") {
+        s.run("assert(a:SetAnimationTime(0.5) == 0.5)");
+        CHECK(anim.animation_time() == 0.5f);
+        s.run("assert(a:SetAnimationTime(7) == 7)");
+        s.run("assert(a:SetAnimationTime(-7) == -7)");
+    }
+}

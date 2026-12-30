@@ -776,7 +776,7 @@ TEST_CASE("A transport's AssistMove ends with its transport, the load it runs fi
 
 TEST_CASE("An AssistMove that is done ends its load once and is over", "[transport]") {
     AssistWorld w;
-    w.until("the walker is picked up", [&] { return static_cast<bool>(w.walker->transport_id()); });
+    w.until("the walker beams up", [&] { return w.walker->beam_up_ticks() > 0; });
     tick_until([&] { w.sim.tick(); }, "the order is done", 400,
                [&] { return w.lift->command_queue().empty(); });
     CHECK(w.heard() == "lift OnStopTransportLoading AssistMoving; ");

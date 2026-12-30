@@ -690,6 +690,7 @@ void Unit::on_command_removed(u32 cmd_id, CommandType type, bool front_changed) 
     if (front_changed) {
         note_unit_step_and_blocker_changed();
         wake_orders();
+        drop_unstarted_reclaim(type);
     }
     if (destroyed()) return;
     const EntityRegistry* reg = registry();
@@ -705,10 +706,18 @@ void Unit::on_command_removed(u32 cmd_id, CommandType type, bool front_changed) 
     }
 }
 
+void Unit::drop_unstarted_reclaim(CommandType ended) {
+    if (ended == CommandType::Reclaim && !is_reclaiming()) {
+        focus_entity_id_ = EntityId();
+        set_unit_state(UnitState::Reclaiming, false);
+    }
+}
+
 void Unit::on_commands_clearing() {
     ++owner_weapon_epoch_;
     note_unit_step_and_blocker_changed();
     wake_orders();
+    drop_unstarted_reclaim(command_queue_.front().type);
     if (destroyed()) return;
     const EntityRegistry* reg = registry();
     if (!reg) return;
@@ -1320,7 +1329,7 @@ bool Unit::end_gone_attack(lua_State* L) {
 }
 
 bool Unit::end_gone_loading(SimContext& ctx) {
-    if (pickup_phase_ == PickupPhase::None && beam_up_ticks_ <= 0) {
+    if (pickup_phase_ == PickupPhase::None && beam_up_ticks_ <= 0 && !holds_call_states()) {
         return true;
     }
     const UnitCommand* head = command_queue_.empty() ? nullptr : &command_queue_.front();
@@ -1348,6 +1357,12 @@ bool Unit::end_gone_loading(SimContext& ctx) {
             return false;
         }
     }
+    if (!(head && head->begun &&
+          ((head->type == CommandType::TransportLoad && head->target_id != entity_id()) ||
+           (head->type == CommandType::TransportReverseLoad && head->target_id == entity_id()) ||
+           (head->type == CommandType::AssistMove && head->assigned_id)))) {
+        end_call_states();
+    }
     return true;
 }
 
@@ -1364,7 +1379,8 @@ bool Unit::end_gone_tasks(SimContext& ctx) {
         (!air_flight_ || air_flight_->landing.phase == LandPhase::None) && !factory_assist_build_ &&
         (!structure_cold_ || structure_cold_->assist_pending_bp.empty()) &&
         !(build_target_id_ && build_released_with_order_) && !awaits_rebuild() &&
-        !is_reclaiming() && !is_repairing() && !is_capturing() && !silo_assist_id_) {
+        !is_reclaiming() && !is_repairing() && !repair_inherits_work() && !is_capturing() &&
+        !silo_assist_id_) {
         return true;
     }
     // An attack order taken away (cleared, replaced, removed): its task's end.
@@ -1503,6 +1519,13 @@ bool Unit::end_gone_tasks(SimContext& ctx) {
         }
         head = command_queue_.empty() ? nullptr : &command_queue_.front(); // scripts ran
     }
+    if (repair_inherits_work() && !(head && head->type == CommandType::Repair)) {
+        clear_inherited_work(ctx.L);
+        if (order_step_ended()) {
+            return false;
+        }
+        head = command_queue_.empty() ? nullptr : &command_queue_.front();
+    }
     if (is_capturing() && !(head && head->type == CommandType::Capture)) {
         stop_capturing(ctx.L, ctx.registry);
         if (order_step_ended()) {
@@ -1540,8 +1563,9 @@ void Unit::end_moved_work(const UnitCommand& cmd, lua_State* L, EntityRegistry& 
         return;
     case CommandType::Reclaim:
         if (reclaim_target_id_) {
-            stop_reclaiming(L, &registry);
+            stop_reclaiming(L, &registry, true);
         }
+        focus_entity_id_ = registry.find(target) ? target : EntityId();
         break;
     case CommandType::Capture:
         if (capture_target_id_) {
@@ -1590,8 +1614,11 @@ void Unit::tick_commands(f64 dt, SimContext& ctx) {
         (u64{1} << static_cast<u8>(UnitState::WaitForFerry)) |
         (u64{1} << static_cast<u8>(UnitState::AssistMoving)) |
         (u64{1} << static_cast<u8>(UnitState::LandingOnPlatform)) |
-        (u64{1} << static_cast<u8>(UnitState::Refueling));
+        (u64{1} << static_cast<u8>(UnitState::Refueling)) |
+        (u64{1} << static_cast<u8>(UnitState::TransportLoading)) |
+        (u64{1} << static_cast<u8>(UnitState::WaitingForTransport));
     if (command_queue_.empty() && pickup_phase_ == PickupPhase::None && beam_up_ticks_ == 0 &&
+        (is_air_unit() || !navigator_.busy()) &&
         (!transport_cold_ ||
          (!transport_cold_->transport_slots && transport_cold_->storage_reserved.empty())) &&
         !transport_id_ && !(can_fly() && lifts_off_) && !has_builder_arm() &&
@@ -1602,8 +1629,9 @@ void Unit::tick_commands(f64 dt, SimContext& ctx) {
         !attack_task_ && !teleporting_ && !overcharge_armed_ &&
         (unit_state_bits_ & kIdleGoneStateMask) == 0 && sacrifice_order_ == 0 &&
         !has_script_task() && retrieve_phase_ == RetrievePhase::None && !factory_assist_build_ &&
-        !build_target_id_ && !awaits_rebuild() && !repair_target_id_ && !reclaim_target_id_ &&
-        !capture_target_id_ && !stepping_aside_ && !silo_assist_id_ && !has_manual_fire_weapon_) {
+        !build_target_id_ && !awaits_rebuild() && !repair_target_id_ && !repair_inherits_work() &&
+        !reclaim_target_id_ && !capture_target_id_ && !stepping_aside_ && !silo_assist_id_ &&
+        !has_manual_fire_weapon_) {
         arm_awaited_ = false;
         silo_assist_renewed_ = false;
         return;
@@ -3031,6 +3059,7 @@ void Unit::end_transport_tasks(SimContext& ctx) {
             return;
         }
     }
+    end_call_states();
     if (has_unit_state(UnitState::AssistMoving)) {
         end_assist_move(ctx);
         if (order_step_ended()) {
@@ -3104,7 +3133,7 @@ void Unit::begin_reclaim(EntityId target_id, lua_State* L, EntityRegistry& regis
     }
 }
 
-void Unit::stop_reclaiming(lua_State* L, EntityRegistry* registry) {
+void Unit::stop_reclaiming(lua_State* L, EntityRegistry* registry, bool moved) {
     // A script that clears the orders as it hears of the stop would stop it again
     if (ending_reclaim_) return;
     if (L && registry && reclaim_target_id_) {
@@ -3118,8 +3147,12 @@ void Unit::stop_reclaiming(lua_State* L, EntityRegistry* registry) {
     }
     if (reclaim_target_id_) {
         work_progress_ = 0.0f;
+        focus_entity_id_ = EntityId();
     }
-    set_unit_state("Reclaiming", false);
+    // CUnitReclaimTask::OnEvent leaves Reclaiming: its destructor clears it, or a script
+    if (!moved) {
+        set_unit_state("Reclaiming", false);
+    }
     reclaim_target_id_ = EntityId();
     reclaim_time_ = 0;
     reclaim_wait_ = 0;
@@ -3323,71 +3356,6 @@ bool Unit::progress_reclaim(bool held, ArmyBrain* army, EntityRegistry& registry
     return true;
 }
 
-bool Unit::progress_reclaim_assist(bool held, ArmyBrain* army, EntityRegistry& registry,
-                                   lua_State* L) {
-    auto* target = registry.find(reclaim_target_id_);
-    if (!target || target->destroyed())
-        return false;
-
-    if (reclaim_time_ <= 0) {
-        return false;
-    }
-
-    if (reclaim_wait_ > 0) {
-        if (reclaim_wait_ == 2) {
-            if (!reclaim_arm_ready(*target)) {
-                return true;
-            }
-            if (!price_reclaim(*target, L)) {
-                return false;
-            }
-            set_unit_state("Reclaiming", true);
-            reclaim_from_health(*target);
-        }
-        if (--reclaim_wait_ > 0) {
-            return true;
-        }
-    }
-
-    if (reclaim_wears_down(*target)) {
-        if (reclaim_arm_ready(*target)) {
-            if (!time_reclaim(*target, L)) {
-                return false;
-            }
-            set_unit_state("Reclaiming", true);
-            // Its reclaim task's Starting state, a guard's as anyone's: the
-            // unit is its focus each tick it wears it down.
-            const EntityId target_id = reclaim_target_id_;
-            notify_focus_assigned(L);
-            if (order_step_ended() || reclaim_target_id_ != target_id) {
-                return true;
-            }
-            target = registry.find(target_id);
-            if (!target || target->destroyed()) {
-                return false;
-            }
-            if (reclaim_wears_down(*target)) {
-                wear_down(static_cast<Unit&>(*target));
-            }
-        }
-        return true;
-    }
-
-    const f32 was = target->fraction_complete();
-    if (was <= 0.0f) {
-        return false;
-    }
-
-    const f32 rate = held ? kHeldReclaimRate : 1.0f / reclaim_time_;
-    const f32 left = reclaim_step(*target, rate);
-    work_progress_ = 1.0f - left;
-    if (!held) {
-        award_reclaim(army, was - left, rate);
-    }
-
-    return left > 0.0f;
-}
-
 BuildEconomy blueprint_build_economy(lua_State* L, const std::string& blueprint_id) {
     BuildEconomy out;
     if (blueprints::push_blueprint(L, blueprint_id)) {
@@ -3487,6 +3455,25 @@ bool Unit::upgrades() const {
            has_unit_state("Upgrading");
 }
 
+void Unit::inherit_work(Unit& target, lua_State* L) {
+    clear_inherited_work(L);
+    const bool inherits = target.enhances();
+    if (inherits || structure_cold_) {
+        ensure_structure_cold().repair_inherits_work = inherits;
+    }
+    if (inherits) {
+        call_lua_method_with_entity(L, "InheritWork", &target);
+    }
+}
+
+void Unit::clear_inherited_work(lua_State* L) {
+    if (!repair_inherits_work()) {
+        return;
+    }
+    structure_cold_->repair_inherits_work = false;
+    call_lua_method(L, "ClearWork");
+}
+
 bool Unit::take_on_repair(const Unit& target, lua_State* L) {
     const BuildEconomy costs = blueprint_build_economy(L, target.unit_id());
     if (costs.time <= 0) {
@@ -3496,7 +3483,6 @@ bool Unit::take_on_repair(const Unit& target, lua_State* L) {
     sc.repair_build_time = costs.time;
     sc.repair_cost_mass = costs.mass;
     sc.repair_cost_energy = costs.energy;
-    sc.repair_inherits_work = target.enhances();
     repair_target_id_ = target.entity_id();
     auto& ec = economy();
     ec.consumption_mass = costs.mass * static_cast<f64>(build_rate_) / costs.time;
@@ -6434,19 +6420,33 @@ void detach_manipulator_table(lua_State* L, Manipulator& m) {
     m.set_lua_table_ref(LUA_NOREF);
 }
 
-void wake_waiters(Manipulator& m, lua_State* L) {
-    if (!L || !m.has_waiting_thread()) {
-        return;
-    }
+ThreadManager* thread_manager(lua_State* L) {
     lua_pushstring(L, "osc_thread_mgr");
     lua_rawget(L, LUA_REGISTRYINDEX);
     auto* tmgr = static_cast<ThreadManager*>(lua_touserdata(L, -1));
     lua_pop(L, 1);
-    if (tmgr) {
-        auto* sim = get_sim(L);
-        if (sim) {
-            tmgr->wake(m, sim->tick_count());
-        }
+    return tmgr;
+}
+
+void wake_waiters(Manipulator& m, lua_State* L) {
+    if (!L || !m.has_waiting_thread()) {
+        return;
+    }
+    auto* tmgr = thread_manager(L);
+    auto* sim = get_sim(L);
+    if (tmgr && sim) {
+        tmgr->wake(m, sim->tick_count());
+    }
+    m.clear_waiting_thread();
+}
+
+/// Moho's ~CAniActor deletes a unit's manipulators; ~CTaskEvent destroys their waiting threads.
+void kill_waiters(Manipulator& m, lua_State* L) {
+    if (!L || !m.has_waiting_thread()) {
+        return;
+    }
+    if (auto* tmgr = thread_manager(L)) {
+        tmgr->kill_waiters(m);
     }
     m.clear_waiting_thread();
 }
@@ -6456,7 +6456,7 @@ void wake_waiters(Manipulator& m, lua_State* L) {
 void Unit::release_manipulators(lua_State* L) {
     manipulators_deferred_ = false;
     for (auto& m : manipulators_) {
-        wake_waiters(*m, L);
+        kill_waiters(*m, L);
         detach_manipulator_table(L, *m);
     }
     manipulators_.clear();

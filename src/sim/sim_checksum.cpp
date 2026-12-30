@@ -681,6 +681,9 @@ void mix_navigation(Fnv& navigation, const Unit& u, bool moho_pathing) {
 /// may change, and its aim spot.
 void mix_weapon(Fnv& weapons, const Weapon& w) {
     weapons.mix(w.target_entity_id);
+    if (w.target_blip) {
+        weapons.mix(w.target_blip);
+    }
     weapons.mix((w.has_ground_target ? 1u : 0u) | (w.enabled ? 2u : 0u));
     if (w.has_ground_target) mix_vec(weapons, w.ground_target);
     weapons.mix(w.fire_clock);
@@ -704,7 +707,7 @@ void mix_weapon(Fnv& weapons, const Weapon& w) {
     weapons.mix(w.fire_target_layer_caps);
     // Its aim spot, unless it is the centre of its target now: off
     // that, where it shoots, and whether it draws a new one.
-    if (w.aim_spot != -1 || w.aim_spot_target != w.target_entity_id) {
+    if (w.aim_spot != -1 || w.aim_spot_target != w.target_key()) {
         weapons.mix(0x41494d5300000000ull); // "AIMS"
         weapons.mix(static_cast<u32>(w.aim_spot));
         weapons.mix(w.aim_spot_target);

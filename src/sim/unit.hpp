@@ -1439,12 +1439,9 @@ public:
     i32 reclaim_wait() const { return reclaim_wait_; }
     void set_reclaim_wait(i32 ticks) { reclaim_wait_ = ticks; }
     void begin_reclaim(EntityId target_id, lua_State* L, EntityRegistry& registry);
-    void stop_reclaiming(lua_State* L = nullptr, EntityRegistry* registry = nullptr);
+    void stop_reclaiming(lua_State* L = nullptr, EntityRegistry* registry = nullptr,
+                         bool moved = false);
     bool progress_reclaim(bool held, ArmyBrain* army, EntityRegistry& registry, lua_State* L);
-    /// A guard's help with its guarded unit's reclaim. A unit it wears down
-    /// is its focus each tick it does (OnAssignedFocusEntity, through `L`).
-    bool progress_reclaim_assist(bool held, ArmyBrain* army, EntityRegistry& registry,
-                                 lua_State* L);
     /// Moho's CUnitReclaimTask Processing state: the time and the tick's take
     /// from the reclaimer's GetReclaimCosts(target). False, the target told
     /// OnReclaimed, when the call fails or a cost is negative.
@@ -1476,6 +1473,10 @@ public:
     bool repair_inherits_work() const {
         return structure_cold_ && structure_cold_->repair_inherits_work;
     }
+    /// Moho's CUnitRepairTask constructor (CUnitRepairTask.cpp).
+    void inherit_work(Unit& target, lua_State* L);
+    /// ~CUnitRepairTask's ClearWork for a task that took over its target's work.
+    void clear_inherited_work(lua_State* L);
     bool start_repair(const UnitCommand& cmd, EntityRegistry& registry, lua_State* L);
     /// The repair of `target` under way, its costs asked for; false for one that takes no time.
     bool take_on_repair(const Unit& target, lua_State* L);
@@ -2337,6 +2338,7 @@ public:
     /// do not surface by themselves yet.
     bool auto_surface_mode() const { return auto_surface_mode_; }
     void set_auto_surface_mode(bool v) { auto_surface_mode_ = v; }
+    /// Moho's focus entity where focus_id() has none: what a reclaim or a script made it.
     EntityId focus_entity_id() const { return focus_entity_id_; }
     void set_focus_entity_id(EntityId id) { focus_entity_id_ = id; }
 
@@ -2632,10 +2634,14 @@ public:
     i32 beam_up_ticks() const { return beam_up_ticks_; }
     /// Whether the unit's head order calls that transport (awaited_transport).
     bool calls_transport(EntityId transport_id) const;
-    /// The transport its head order calls (Moho's UNITSTATE_WaitingForTransport,
-    /// and its focus): a load order's target, or the transport that took it
-    /// for its AssistMove; 0 for none.
+    /// The transport its head order calls: a load order's target, or the
+    /// transport that took it for its AssistMove; 0 for none.
     EntityId awaited_transport() const;
+    /// The transport it walks to or waits at (Moho's UNITSTATE_WaitingForTransport, and its
+    /// focus); 0 for none.
+    EntityId waits_for_transport() const {
+        return has_unit_state(UnitState::WaitingForTransport) ? awaited_transport() : EntityId{};
+    }
     /// Whether this transport could carry `cargo` at all (Moho's
     /// TransportCanCarryUnit): a mobile unit, an aircraft only onto a staging
     /// platform and nothing else onto one, a commander only onto a
@@ -3114,7 +3120,7 @@ private:
     /// unit): nav_update, first asking again for a path the pathfinder put
     /// off (the navigator keeps a throttled request without retrying it).
     /// True until the unit gets there.
-    bool approach_update(SimContext& ctx);
+    bool approach_update(SimContext& ctx, f32 speed_cap = 0);
     /// Where work on `site` (a skirt of the given size) is done from: the
     /// place nearest the site clear of its skirt grown by a cell, else the
     /// point toward the unit where its own cell clears it.
@@ -3140,7 +3146,7 @@ private:
     /// The place of guard order `cmd`, found and reserved once.
     const Vector3& guard_place(UnitCommand& cmd, const Unit* guarded, SimContext& ctx);
     void leave_guard_place(UnitCommand& cmd, SimState* sim);
-    /// Moho's CUnitGuardTask::UpdateGuardFollowMoveGoal, for a guard with a place.
+    /// Moho's CUnitGuardTask::UpdateGuardFollowMoveGoal, for a guard with a place or of a point.
     void set_guard_goal(UnitCommand& cmd, const Unit* guarded, SimContext& ctx);
     void walk_to_guard_place(UnitCommand& cmd, const Unit* guarded, SimContext& ctx);
     /// An order that walked toward its target lets the navigator go when it
@@ -3282,8 +3288,14 @@ private:
     bool guard_sleeps(const Unit* guarded) const;
     /// Moho's RefreshGuardedUnitFromTarget: a REBUILDER binds no structure it guards.
     bool guard_binds(const Unit& ward) const;
+    /// The ends CUnitGuardTask::Execute looks for in a ward it binds, at the top of each run.
+    bool guard_ends_with(const Unit& ward) const;
+    /// Whether a build its Guard took from the guarded factory is under way or waits to start.
+    bool guard_build_out() const;
     /// What it guards if it binds it, else null.
     const Unit* bound_ward(const Unit* guarded) const;
+    /// Moho's CUnitGuardTask::ResolveGuardReferencePosition.
+    Vector3 guard_point_place(UnitCommand& cmd, SimContext& ctx);
     /// A guard's fight (Moho's guard task, GetBestEnemy and its Starting
     /// state): going home after one, or, every 6 ticks, an enemy within its
     /// GuardScanRadius taken on as an Attack ahead of the guard. The step,
@@ -3294,13 +3306,15 @@ private:
     /// Moho's CUnitGuardTask::GetBestEnemy and SetEnemy.
     std::optional<OrderStep> guard_look(UnitCommand& cmd, const Unit* guarded, const Vector3& ref,
                                         SimContext& ctx);
-    std::optional<OrderStep> guard_runs(UnitCommand& cmd, Unit& ward, bool looked, bool help_ended,
-                                        SimContext& ctx);
+    /// Moho's CUnitGuardTask's Processing state, after GetBestEnemy.
+    std::optional<OrderStep> guard_runs(UnitCommand& cmd, Unit& ward, SimContext& ctx);
     /// Moho's CUnitGuardTask constructor's flag.
     bool guard_ward_unfinished(const UnitCommand& cmd, EntityRegistry& registry) const;
     /// Moho's CUnitGuardTask::ShouldAbortGuardForBuilderContext.
     bool guard_ends_for_builder(const UnitCommand& cmd, Unit* ward, SimContext& ctx);
     bool guard_finds_work(Unit* ward, const Vector3& point, SimContext& ctx);
+    /// Moho's CUnitGuardTask::ResolveGuardedReclaimFocusEntity.
+    Entity* guard_reclaim_target(const Unit& ward, const SimContext& ctx) const;
     /// Moho's CUnitGuardTask::TryResolveGuardBuildBlueprint.
     const UnitCommand* guard_build_to_take_up(const Unit& ward, SimContext& ctx) const;
     /// The next structure its guard rebuilds (Moho's BuilderGetNextRebuildStructure), taken
@@ -3358,6 +3372,13 @@ private:
     /// A factory guarding a factory takes work from its queue (Moho's guard
     /// task for an immobile FACTORY, TryDispatchFactoryOrUpgradeFromGuardQueues).
     OrderStep guard_factory_queue(UnitCommand& cmd, Unit& target_unit, f64 dt, SimContext& ctx,
+                                  f32 econ_eff);
+    /// A tick of the build a factory guarding a factory has taken up; nullopt when it has none.
+    std::optional<OrderStep> guard_factory_build(UnitCommand& cmd, f64 dt, SimContext& ctx,
+                                                 f32 econ_eff);
+    /// Moho's CUnitGuardTask::Execute with its bound ward gone: the task above it runs to its end,
+    /// and the guard ends at its next run.
+    OrderStep guard_outlives_ward(UnitCommand& cmd, bool walked_up, f64 dt, SimContext& ctx,
                                   f32 econ_eff);
     /// Moho's CUnitGuardTask::ResolveGuardCommandSourceUnit from `ward` on; null where it gives
     /// this factory.
@@ -3460,6 +3481,10 @@ private:
     /// A beam up cut short (~CUnitCallTransport): the script is told it has stopped, and once it
     /// has risen the unit falls from where it is.
     void abandon_beam_up(const map::Terrain* terrain, lua_State* L);
+    /// The states ~CUnitCallTransport clears: CallTransportPending (UNITSTATE_TransportLoading)
+    /// and WaitingForTransport.
+    bool holds_call_states() const;
+    void end_call_states();
     /// end_work's part for the load, the call for a transport, the AssistMove and the teleport.
     void end_transport_tasks(SimContext& ctx);
     /// Hold still at `altitude` over the ground, climbing or sinking to it.
@@ -3513,6 +3538,8 @@ private:
     void end_assist_move(SimContext& ctx);
     /// A cheat's DestroySelf order: the unit destroyed.
     OrderStep order_destroy_self(SimContext& ctx);
+    /// A KillSelf order: the unit killed, as its own instigator.
+    OrderStep order_kill_self(UnitCommand& cmd, SimContext& ctx);
     /// A SpecialAction order: its script hears OnSpecialAction(location), and
     /// the order ends (IAiCommandDispatchImpl, Moho's dispatch of it).
     OrderStep order_special_action(UnitCommand& cmd, SimContext& ctx);
@@ -3569,6 +3596,8 @@ private:
     void on_command_added(const UnitCommand& cmd, bool front_changed);
     void on_command_removed(u32 cmd_id, CommandType type, bool front_changed);
     void on_commands_clearing();
+    /// ~CUnitReclaimTask clears the focus and the Reclaiming state its OnEvent left.
+    void drop_unstarted_reclaim(CommandType ended);
     void on_category_added(u32 cat_id);
     void note_command_edited();
     void note_skirt_changed();

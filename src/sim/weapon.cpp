@@ -292,6 +292,10 @@ EntityId attack_order_target(const Unit& owner) {
     return order.target_id;
 }
 
+EntityId attack_order_blip(const Unit& owner) {
+    return attack_order_target(owner) ? owner.command_queue().front().blip : EntityId();
+}
+
 // ReTargetOnMiss (Moho's CAcquireTargetTask): the misses in a row before its first weapon passes
 // over the attack order's target, and the ticks it does; before a weapon gives its own target up,
 // and the target changes it stays given up for.
@@ -389,6 +393,7 @@ u64 Weapon::query_digest() const {
     }
     h = mix_u64(h, target_priorities_version_);
     h = mix_u64(h, target_priorities.size());
+    h = mix_u64(h, target_blip.key());
     return h;
 }
 
@@ -564,9 +569,8 @@ void Weapon::fire_step(Unit& owner, EntityRegistry& registry, lua_State* L, cons
             cached_target = registry.find(cached_target_id);
         }
         const Entity* target = cached_target;
-        // CFireWeaponTask fires only at a target CAiTarget::HasTarget takes: no dying unit.
-        if (!target || !can_attack(*target, sim) ||
-            (target->is_unit() && static_cast<const Unit*>(target)->is_dying())) {
+        // CFireWeaponTask fires only at a target CAiTarget::HasTarget takes.
+        if (!target || !can_attack(*target, sim) || !target_alive(*target, sim)) {
             return;
         }
     }
@@ -612,8 +616,10 @@ void Weapon::acquire_step(Unit& owner, EntityRegistry& registry, lua_State* L, c
             cached_target_id = target_entity_id;
             cached_target = registry.find(cached_target_id);
         }
-        if (!cached_target || cached_target->destroyed()) {
+        if (!cached_target || cached_target->destroyed() ||
+            (target_blip && sim && !sim->find_blip(target_blip))) {
             target_entity_id = EntityId();
+            target_blip = EntityId();
             target_held = true;
             cached_target_id = EntityId{};
             cached_target = nullptr;
@@ -637,7 +643,7 @@ void Weapon::acquire_step(Unit& owner, EntityRegistry& registry, lua_State* L, c
         cached_target_id = target_entity_id;
         cached_target = cached_target_id ? registry.find(cached_target_id) : nullptr;
     }
-    if (aim_spot_target != target_entity_id) {
+    if (aim_spot_target != target_key()) {
         pick_aim_spot(registry, sim);
     }
     update_aim_impl(owner, cached_target);
@@ -650,7 +656,7 @@ void Weapon::fire_at_order(Unit& owner, EntityRegistry& registry, lua_State* L,
     }
     const TargetMark previous = target_mark();
     take_order_target(owner, registry);
-    if (aim_spot_target != target_entity_id) {
+    if (aim_spot_target != target_key()) {
         pick_aim_spot(registry, sim);
     }
     update_aim(owner, registry);
@@ -701,7 +707,7 @@ void Weapon::take_order_target(const Unit& owner, const EntityRegistry& registry
 }
 
 void Weapon::pick_aim_spot(EntityRegistry& registry, const SimState* sim) {
-    aim_spot_target = target_entity_id;
+    aim_spot_target = target_key();
     aim_spot = -1;
     const Entity* target = target_entity_id ? registry.find(target_entity_id) : nullptr;
     if (!target || !target->is_unit()) return;
@@ -1143,7 +1149,7 @@ void Weapon::update_targeting(Unit& owner, EntityRegistry& registry, const SimSt
                 (max_height_diff <= 0 ||
                  std::fabs(at->y - owner.position().y) <= max_height_diff)) {
                 if (primary->target_entity_id) {
-                    set_target_entity(primary->target_entity_id);
+                    set_target_entity(primary->target_entity_id, primary->target_blip);
                 } else {
                     set_target_ground(primary->ground_target);
                     ground_from_order = true;
@@ -1181,14 +1187,15 @@ void Weapon::update_targeting(Unit& owner, EntityRegistry& registry, const SimSt
     // the attacker's desired target without asking for a solution, so it is
     // kept through the runs' loops.
     const EntityId ordered = attack_order_target(owner);
+    const EntityId ordered_blip = attack_order_blip(owner);
 
     // An attack order's target comes first, for every weapon that can hit
     // it, whatever the priorities say.
     if (ordered && !passing_over) {
         const Entity* target = registry.find(ordered);
         if (target && (flier ? can_pick(owner, *target, sim) : can_target(owner, *target, sim))) {
-            if (ordered != target_entity_id) {
-                set_target_entity(ordered);
+            if (ordered != target_entity_id || ordered_blip != target_blip) {
+                set_target_entity(ordered, ordered_blip);
             }
             target_check_clock = 0;
             return;
@@ -1215,11 +1222,13 @@ void Weapon::update_targeting(Unit& owner, EntityRegistry& registry, const SimSt
         return;
     }
     const EntityId had = target_entity_id;
+    const EntityId had_blip = target_blip;
     if (target_entity_id) {
         const Entity& target = *registry.find(target_entity_id);
         if (!can_target(owner, target, sim) ||
             (always_recheck_target && !known_to_army(owner, target, sim))) {
             target_entity_id = EntityId();
+            target_blip = EntityId();
         } else if (!always_recheck_target) {
             return;
         }
@@ -1278,10 +1287,10 @@ void Weapon::update_targeting(Unit& owner, EntityRegistry& registry, const SimSt
             registry.units_in_radius_for_armies_into(owner.position().x, owner.position().z, reach,
                                                      enemy_mask, /*include_overflow=*/true,
                                                      candidates, keep);
-            if (const Entity* best =
-                    find_best_enemy_impl(owner, candidates, reach, turreted || slaved_to_body, sim,
-                                         registry, /*may_target_checked=*/true,
-                                         /*filters_checked=*/true, target_entity_id)) {
+            if (const Entity* best = find_best_enemy_impl(
+                    owner, candidates, reach, turreted || slaved_to_body, sim, registry,
+                    /*may_target_checked=*/true,
+                    /*filters_checked=*/true, target_blip ? EntityId() : target_entity_id)) {
                 best_id = best->entity_id();
             }
         }
@@ -1290,12 +1299,16 @@ void Weapon::update_targeting(Unit& owner, EntityRegistry& registry, const SimSt
         // Moho's acquire task, finding no enemy, takes the attacker's desired target if the weapon
         // can attack it, at any range, and otherwise clears even the one ReTargetOnMiss gave up.
         const Entity* desired = ordered ? registry.find(ordered) : nullptr;
-        if (desired && attacks_on_order() && can_attack(*desired, sim) &&
-            !(desired->is_unit() && static_cast<const Unit*>(desired)->is_dying())) {
-            if (had == ordered) {
+        const bool desired_alive =
+            desired &&
+            (ordered_blip ? !sim || sim->find_blip(ordered_blip)
+                          : !(desired->is_unit() && static_cast<const Unit*>(desired)->is_dying()));
+        if (desired_alive && attacks_on_order() && can_attack(*desired, sim)) {
+            if (had == ordered && had_blip == ordered_blip) {
                 target_entity_id = ordered;
+                target_blip = ordered_blip;
             } else {
-                set_target_entity(ordered);
+                set_target_entity(ordered, ordered_blip);
             }
         } else if (ground_order) {
             set_target_ground(order->target_pos);
@@ -1315,10 +1328,11 @@ void Weapon::update_targeting(Unit& owner, EntityRegistry& registry, const SimSt
     // weapon that kept its pick through a move attacks it once the move ends.
     if (auto_initiate_attack_command && owner.is_mobile() && owner.auto_initiate_allowed(registry))
         owner.request_auto_attack(best_id);
-    if (best_id == target_entity_id) {
+    if (best_id == target_entity_id && !target_blip) {
         return;
     }
     target_entity_id = best_id;
+    target_blip = EntityId();
     retarget_misses = 0;
     target_held = false;
     has_ground_target = false;
@@ -1482,7 +1496,7 @@ size_t Weapon::speculate_unit_targets(const Unit& owner, const EntityRegistry& r
                     if (const Entity* best = w.find_best_enemy_impl(
                             owner, candidates, reach, w.turreted || w.slaved_to_body, sim, registry,
                             /*may_target_checked=*/true, /*filters_checked=*/true,
-                            assumed_current)) {
+                            w.target_blip ? EntityId() : assumed_current)) {
                         best_id = best->entity_id();
                     }
                     rec.assumed_current_target = assumed_current;
@@ -1702,6 +1716,13 @@ const AimManipulator* Weapon::fire_control(const Unit& owner) const {
     return found;
 }
 
+bool Weapon::target_alive(const Entity& target, const SimState* sim) const {
+    if (target_blip) {
+        return !sim || sim->find_blip(target_blip);
+    }
+    return !is_gone(target);
+}
+
 void Weapon::update_aim(Unit& owner, EntityRegistry& registry) {
     if (!owner.has_aim_manipulator()) return;
     update_aim_impl(owner, target_entity_id ? registry.find(target_entity_id) : nullptr);
@@ -1710,7 +1731,7 @@ void Weapon::update_aim(Unit& owner, EntityRegistry& registry) {
 void Weapon::update_aim_impl(Unit& owner, const Entity* target) {
     if (!owner.has_aim_manipulator()) return;
 
-    const bool aiming = (target && !is_gone(*target)) || has_ground_target;
+    const bool aiming = (target && target_alive(*target, nullptr)) || has_ground_target;
     const bool lost = !aiming && (target_entity_id || target_held);
 
     // Refresh versioned inline aim manipulator cache on manipulator list changes.
@@ -1775,7 +1796,7 @@ void Weapon::aim(AimManipulator& controller, const Unit& owner) {
     const EntityRegistry* registry = owner.registry();
     const Entity* target =
         target_entity_id && registry ? registry->find(target_entity_id) : nullptr;
-    if (target_entity_id && (!target || is_gone(*target))) {
+    if (target_entity_id && (!target || !target_alive(*target, nullptr))) {
         controller.set_target_gone();
         return;
     }
@@ -1792,6 +1813,7 @@ bool Weapon::try_fire(Unit& owner, EntityRegistry& registry, lua_State* L, const
          (fire_target_layer_caps != 0xFF && target->is_unit() &&
           !(static_cast<Unit*>(target)->layer_bit() & fire_target_layer_caps)))) {
         target_entity_id = EntityId();
+        target_blip = EntityId();
         return false;
     }
     if (!target && !has_ground_target) return false;

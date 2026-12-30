@@ -921,6 +921,27 @@ TEST_CASE("Only a hovering aircraft guarding with nothing to do flies winged: no
     CHECK(osc::sim::circles(g));
 }
 
+TEST_CASE("A hovering aircraft reclaiming as its guard's help flies winged, but not on its walk "
+          "there",
+          "[air_circling]") {
+    const bool walks = GENERATE(false, true);
+    CAPTURE(walks);
+    World w;
+    Unit& d = *w.make("drone", 30.0f, 80.0f);
+    osc::sim::UnitCommand reclaim;
+    reclaim.type = osc::sim::CommandType::Reclaim;
+    reclaim.from_guard = true;
+    reclaim.approached = walks;
+    d.push_command(reclaim, true);
+    osc::sim::UnitCommand behind;
+    behind.type = osc::sim::CommandType::Guard;
+    behind.begun = true;
+    d.push_command(behind, false);
+    d.navigator().set_goal({90.0f, 0.0f, 80.0f});
+    REQUIRE(d.navigator().is_moving());
+    CHECK(osc::sim::flies_winged_on_guard(d) == !walks);
+}
+
 TEST_CASE("A game saved while a gunship flies its guard winged loads and goes on as the original",
           "[air_circling]") {
     World a;

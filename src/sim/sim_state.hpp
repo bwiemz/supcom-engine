@@ -914,11 +914,13 @@ public:
     /// Kill a unit as Moho does: its script's Kill (OnKilled plays the death
     /// out and destroys it). A unit without a script object is removed.
     /// `damage_type`: the type OnKilled is given, as Moho's own Unit::Kill
-    /// passes one (no instigator, no excess); none: a script's bare Kill().
-    void kill_unit(Unit& unit, const char* damage_type = nullptr);
+    /// passes one (with its instigator, if any, and no excess); none: a
+    /// script's bare Kill().
+    void kill_unit(Unit& unit, const char* damage_type = nullptr,
+                   const Entity* instigator = nullptr);
     /// Whether a KillSelf order takes `unit`: finished, and its script's
     /// CheckCanBeKilled agrees (Moho's ProcessIssuedUnitCommand).
-    bool takes_kill_self(Unit& unit);
+    bool takes_kill_self(const Unit& unit) const;
 
     /// Number of alliance-connected "teams" still in the game (non-civilian,
     /// non-defeated armies grouped by their alliance graph). Exposed for tests
