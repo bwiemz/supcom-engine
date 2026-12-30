@@ -142,6 +142,7 @@ bool PathNavigator::can_occupy(Cell from, Cell to, const NavQueryCtx* ctx) const
                   : (world_.caps_cache
                          ? world_.caps_cache->lookup(footprint_, *world_.terrain, to.x, to.z)
                          : map_caps(footprint_, *world_.terrain, to.x, to.z));
+    caps = mobile_caps(footprint_, *world_.terrain, to.x, to.z, caps);
     if (on_water_) caps = static_cast<u8>(caps & ~blueprints::occupancy::kSub);
     return footprint_fits(footprint_, *world_.terrain, *world_.grid, to.x, to.z, caps) != 0;
 }

@@ -2536,3 +2536,53 @@ TEST_CASE("Tanks refused at the playable area's edge step the same with the work
         w.sim.set_playable_rect(0.0f, 0.0f, 56.0f, 128.0f);
     });
 }
+
+namespace {
+
+void block_cells(World& w, const std::function<bool(u32, u32)>& blocked) {
+    std::vector<u8> types(static_cast<size_t>(kMap) * kMap, 1);
+    for (u32 z = 0; z < kMap; ++z) {
+        for (u32 x = 0; x < kMap; ++x) {
+            if (blocked(x, z)) {
+                types[static_cast<size_t>(z) * kMap + x] = 7;
+            }
+        }
+    }
+    std::array<bool, 256> blocking{};
+    blocking[7] = true;
+    auto terrain = flat_terrain();
+    terrain->set_terrain_types(std::move(types));
+    terrain->set_blocking_types(blocking);
+    w.sim.set_terrain(std::move(terrain));
+    w.sim.build_pathfinding_grid();
+}
+
+} // namespace
+
+TEST_CASE("A one-cell tank goes round the end of a wall of blocking ground",
+          "[moho_pathing][fit][path]") {
+    World w(true);
+    block_cells(w, [](u32 x, u32 z) { return x == 60 && z < 100; });
+    Unit& tank = *w.make("tank", 40.5f, 50.5f);
+    World::move(tank, 80.5f, 50.5f);
+    int ticks = 0;
+    w.run(tank, "the tank's move ends", 600, ticks);
+    CHECK(tank.position().x == Catch::Approx(80.5f).margin(1.0f));
+    CHECK(tank.position().z == Catch::Approx(50.5f).margin(1.0f));
+}
+
+TEST_CASE("A one-cell tank passes a gap in a wall of blocking ground two cells wide, not one",
+          "[moho_pathing][fit][path]") {
+    const u32 gap = GENERATE(1u, 2u);
+    INFO("a gap " << gap << " wide");
+    World w(true);
+    block_cells(w, [gap](u32 x, u32 z) { return x == 60 && (z < 50 || z >= 50 + gap); });
+    Unit& tank = *w.make("tank", 40.5f, 50.5f);
+    World::move(tank, 80.5f, 50.5f);
+    f32 furthest = 0.0f;
+    for (int t = 0; t < 400 && !tank.command_queue().empty(); ++t) {
+        w.sim.tick();
+        furthest = std::max(furthest, tank.position().x);
+    }
+    CHECK((furthest > 61.0f) == (gap == 2));
+}
