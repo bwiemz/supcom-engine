@@ -927,6 +927,58 @@ TEST_CASE("A patrol point moved while the patrol has broken off moves, before it
     CHECK(leg_x(eng->command_queue()) == 20.0f);
 }
 
+TEST_CASE("The speed-through flag comes from a unit's orders, past the tasks its patrol or guard "
+          "hands out",
+          "[patrol][guard][speed_through]") {
+    const bool guard = GENERATE(false, true);
+    const bool handed_out = GENERATE(false, true);
+    const CommandType task_type = GENERATE(CommandType::Attack, CommandType::Reclaim);
+    const bool order_behind = GENERATE(false, true);
+    CAPTURE(guard, handed_out, task_type, order_behind);
+    Unit unit;
+    osc::sim::UnitCommand task;
+    task.type = task_type;
+    task.from_patrol = handed_out && !guard;
+    task.from_guard = handed_out && guard;
+    unit.push_command(task, true);
+    osc::sim::UnitCommand order = patrol(60.0f, 10.0f, 1);
+    if (guard) {
+        order.type = CommandType::Guard;
+    }
+    unit.push_command(order, false);
+    if (order_behind) {
+        osc::sim::UnitCommand move;
+        move.type = CommandType::Move;
+        move.target_pos = {60.0f, 0.0f, 60.0f};
+        unit.push_command(move, false);
+    }
+    const bool expected = handed_out ? order_behind : task_type == CommandType::Attack;
+    CHECK(unit.navigator().speed_through_goal() == expected);
+}
+
+TEST_CASE("A patrol that breaks off to reclaim walks to the prop at speed only with a leg after "
+          "this one",
+          "[patrol][speed_through]") {
+    const bool two_legs = GENERATE(false, true);
+    CAPTURE(two_legs);
+    LuaGuard g;
+    SimState sim(g.L, nullptr);
+    flat(sim);
+    two_armies(sim);
+    Unit* eng = engineer(sim, 10.0f, 10.0f);
+    rock(sim, 30.0f, 14.0f, 1.0f, 0.0f);
+    eng->push_command(patrol(90.0f, 10.0f, 1), true);
+    if (two_legs) {
+        eng->push_command(patrol(10.0f, 10.0f, 2), false);
+    }
+    tick_until([&] { sim.tick(); }, "the patrol sets out for the rock", 40,
+               [&] {
+                   const auto& head = eng->command_queue().front();
+                   return head.from_patrol && head.approached;
+               });
+    CHECK(eng->navigator().speed_through_goal() == two_legs);
+}
+
 TEST_CASE("A unit that broke off its patrol is still Patrolling", "[patrol][lua]") {
     osc::lua::LuaState lua;
     SimState sim(lua.raw(), nullptr);

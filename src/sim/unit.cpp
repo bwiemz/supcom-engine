@@ -1134,14 +1134,18 @@ void Unit::update_speed_through() {
     bool through = has_unit_state(UnitState::ForceSpeedThrough) ||
                    has_unit_state(UnitState::CannotFindPlaceToLand);
     if (!through && !command_queue_.empty()) {
-        const UnitCommand& current = command_queue_.front();
         static const CategoryName kExperimental{"EXPERIMENTAL"};
         if (guarding() && can_fly() && !has_unit_state(UnitState::Ferrying) &&
             !has_category(kExperimental)) {
             through = true;
         } else {
-            through = command_queue_.size() > 1 && busy(current.type) &&
-                      busy(command_queue_[1].type) && !has_unit_state(UnitState::AssistMoving);
+            const auto order = [](const UnitCommand& c) { return !c.from_patrol && !c.from_guard; };
+            const auto current = std::find_if(command_queue_.begin(), command_queue_.end(), order);
+            const auto next = current == command_queue_.end()
+                                  ? current
+                                  : std::find_if(std::next(current), command_queue_.end(), order);
+            through = next != command_queue_.end() && busy(current->type) && busy(next->type) &&
+                      !has_unit_state(UnitState::AssistMoving);
         }
     }
     navigator_.set_speed_through_goal(through);
