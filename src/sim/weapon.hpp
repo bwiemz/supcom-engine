@@ -445,7 +445,7 @@ public:
     /// cylinder, as Moho's is: horizontal distance within the min and max
     /// radius, and height within MaxHeightDiff when that is set.
     /// Priorities are not checked: an attack order can pick any such unit. An attack order's
-    /// target (`ordered`) may be of any army: Moho's CanAttackTarget asks nothing of alliance.
+    /// target (`ordered`) may be of any army, or cloaked: Moho's CanAttackTarget asks neither.
     bool can_target(const Unit& owner, const Entity& target, const SimState* sim,
                     bool ordered = false) const;
     /// can_target, wherever the target is.
