@@ -297,7 +297,6 @@ void forget_target(UnitCommand& c) {
     c.clearing_approached = false;
     c.engaged = false;
     c.in_band = false;
-    c.patrol_claimed.clear();
 }
 
 // Moho's FindCommandById and OkayToMessWith(command): the order with the id, wherever it is held,
@@ -333,7 +332,7 @@ void set_command_target(SimState& sim, lua_State* L, const SimCallbackEntry& cb)
     struct Help {
         Unit* unit;
         UnitCommand* task;
-        const UnitCommand* guard;
+        const UnitCommand* order;
     };
     std::vector<Help> helps;
     const auto id = static_cast<u32>(*command);
@@ -349,10 +348,16 @@ void set_command_target(SimState& sim, lua_State* L, const SimCallbackEntry& cb)
         if (u->walks_for(*c, sim.entity_registry())) {
             walks.emplace_back(u, c);
         }
-        // CUnitReclaimTask::OnEvent: a guard's reclaim listens to its Guard's command
-        if (c->type == CommandType::Guard) {
+        // CUnitReclaimTask, CUnitRepairTask and CUnitCaptureTask::OnEvent: the help a guard or a
+        // patrol hands out listens to the order it serves
+        const bool patrols =
+            c->type == CommandType::Patrol || c->type == CommandType::AggressiveMove;
+        if (c->type == CommandType::Guard || patrols) {
             for (UnitCommand* task : u->commands_with_id(id)) {
-                if (task->from_guard && task->type == CommandType::Reclaim &&
+                const bool listens = task->type == CommandType::Reclaim ||
+                                     task->type == CommandType::Repair ||
+                                     task->type == CommandType::Capture;
+                if ((patrols ? task->from_patrol : task->from_guard) && listens &&
                     &u->command_queue().front() == task) {
                     helps.push_back({u, task, c});
                 }
@@ -367,10 +372,10 @@ void set_command_target(SimState& sim, lua_State* L, const SimCallbackEntry& cb)
         return;
     }
     for (const Help& h : helps) {
-        h.task->target_id = h.guard->target_id;
-        h.task->blip = h.guard->blip;
-        h.task->target_pos = h.guard->target_pos;
-        h.task->target_point = h.guard->target_point;
+        h.task->target_id = h.order->target_id;
+        h.task->blip = h.order->blip;
+        h.task->target_pos = h.order->target_pos;
+        h.task->target_point = h.order->target_point;
         forget_target(*h.task);
     }
     for (const auto& [u, c] : heads) {

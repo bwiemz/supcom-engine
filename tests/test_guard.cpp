@@ -2137,3 +2137,82 @@ TEST_CASE("A sacrifice to an enhancing unit begins only while the unit asks for 
                });
     CHECK(began == c.begins);
 }
+
+namespace {
+
+/// A player's drag of order `id` of `u` onto `target`.
+void move_order(SimState& sim, const Unit& u, osc::u32 id, const Unit& target) {
+    osc::sim::SimCallbackEntry cb;
+    cb.func_name = osc::sim::kSetCommandTargetCallback;
+    cb.args["Command"] = static_cast<double>(id);
+    cb.args["Target"] = static_cast<double>(target.entity_id().key());
+    cb.unit_ids = {u.entity_id()};
+    sim.run_sim_callback(cb);
+}
+
+} // namespace
+
+TEST_CASE("A guard's repair turns to the unit its Guard is moved onto: it repairs one hurt, and "
+          "ends on one whole",
+          "[guard][guard_moved]") {
+    const bool hurt = GENERATE(true, false);
+    CAPTURE(hurt);
+    LuaGuard g;
+    with_repair_blueprints(g.L);
+    SimState sim(g.L, nullptr);
+    flat(sim);
+    Unit* ward = still(sim, 0, 50.0f, 50.0f);
+    ward->set_unit_id("tank");
+    ward->set_health(50.0f);
+    Unit* next = still(sim, 0, 50.0f, 54.0f);
+    next->set_unit_id("tank");
+    if (hurt) {
+        next->set_health(50.0f);
+    }
+    Unit* eng = engineer_of(sim, 53.0f, 50.0f);
+    eng->push_command(guard(ward, 1), true);
+    tick_until([&] { sim.tick(); }, "the guard repairs its ward", 20,
+               [&] { return eng->repair_target_id() == ward->entity_id(); });
+    const osc::f32 left = ward->health();
+    move_order(sim, *eng, 1, *next);
+    REQUIRE(handed_out(*eng));
+    CHECK(handed_out(*eng)->type == CommandType::Repair);
+    CHECK(handed_out(*eng)->target_id == next->entity_id());
+    CHECK_FALSE(eng->repair_target_id() == ward->entity_id());
+    if (hurt) {
+        tick_until([&] { sim.tick(); }, "the guard repairs the unit", 20,
+                   [&] { return eng->repair_target_id() == next->entity_id(); });
+    } else {
+        tick_until([&] { sim.tick(); }, "the guard's repair ends", 20,
+                   [&] { return handed_out(*eng) == nullptr; });
+        CHECK(eng->command_queue().front().target_id == next->entity_id());
+    }
+    CHECK(ward->health() == left);
+}
+
+TEST_CASE("A guard's capture, its Guard moved onto a unit of its own army, ends",
+          "[guard][guard_moved]") {
+    LuaGuard g;
+    SimState sim(g.L, nullptr);
+    flat(sim);
+    Unit* ward = engineer_of(sim, 50.0f, 50.0f);
+    const Unit* prize = still(sim, 1, 56.0f, 50.0f);
+    Unit* next = still(sim, 0, 50.0f, 56.0f);
+    Unit* eng = engineer_of(sim, 47.0f, 50.0f);
+    eng->add_category("CAPTURE");
+    UnitCommand capture;
+    capture.type = CommandType::Capture;
+    capture.target_id = prize->entity_id();
+    capture.target_pos = prize->position();
+    capture.command_id = 1;
+    capture.from_guard = true;
+    eng->push_command(capture, true);
+    eng->push_command(guard(ward, 1), false);
+    move_order(sim, *eng, 1, *next);
+    REQUIRE(handed_out(*eng));
+    CHECK(handed_out(*eng)->target_id == next->entity_id());
+    tick_until([&] { sim.tick(); }, "the capture ends", 10,
+               [&] { return handed_out(*eng) == nullptr; });
+    CHECK(eng->command_queue().front().type == CommandType::Guard);
+    CHECK(eng->command_queue().front().target_id == next->entity_id());
+}
