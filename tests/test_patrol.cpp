@@ -3035,3 +3035,36 @@ TEST_CASE("A patrol's repair, its patrol point moved, ends", "[patrol][order_edi
     tick_until([&] { sim.tick(); }, "the repair ends", 10, [&] { return !repairs(); });
     CHECK_FALSE(eng->repair_target_id() == ally->entity_id());
 }
+
+TEST_CASE("A patrol's fight ends as its patrol point is moved, and the patrol goes on",
+          "[patrol][order_edit]") {
+    const bool moved = GENERATE(true, false);
+    CAPTURE(moved);
+    LuaGuard g;
+    SimState sim(g.L, nullptr);
+    flat(sim);
+    two_armies(sim);
+    Unit* tank = walker(sim, 10.0f, 10.0f);
+    auto gun = std::make_unique<osc::sim::Weapon>();
+    gun->target_priorities = {osc::sim::parse_category_list("ALLUNITS")};
+    gun->max_range = 5.0f;
+    tank->add_weapon(std::move(gun));
+    tank->set_guard_scan_radius(20.0f);
+    still(sim, 1, 40.0f, 25.0f);
+    tank->push_command(patrol(100.0f, 10.0f, 1), true);
+    tick_until([&] { sim.tick(); }, "the patrol breaks off", 80,
+               [&] { return tank->command_queue().front().from_patrol; });
+    REQUIRE(tank->command_queue().front().type == CommandType::Attack);
+    if (moved) {
+        move_order_to(sim, *tank, 1, 10.0f, 100.0f);
+    }
+    for (int t = 0; t < 10; ++t) {
+        sim.tick();
+    }
+    const auto& head = tank->command_queue().front();
+    CHECK((head.from_patrol && head.type == CommandType::Attack) == !moved);
+    if (moved) {
+        CHECK(head.type == CommandType::Patrol);
+        CHECK(head.target_pos.z == 100.0f);
+    }
+}

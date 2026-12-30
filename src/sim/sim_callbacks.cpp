@@ -5,6 +5,7 @@
 #include "blueprints/blueprint_store.hpp"
 #include "blueprints/flag_enums.hpp"
 #include "map/terrain.hpp"
+#include "sim/air_combat.hpp"
 #include "sim/army_brain.hpp"
 #include "sim/blueprint_categories.hpp"
 #include "sim/build_placement.hpp"
@@ -346,15 +347,16 @@ void set_command_target(SimState& sim, lua_State* L, const SimCallbackEntry& cb)
         if (u->walks_for(*c, sim.entity_registry())) {
             walks.emplace_back(u, c);
         }
-        // CUnitReclaimTask, CUnitRepairTask and CUnitCaptureTask::OnEvent: the help a guard or a
-        // patrol hands out listens to the order it serves
+        // The OnEvent of CUnitReclaimTask, CUnitRepairTask, CUnitCaptureTask and
+        // CUnitAttackTargetTask: the work a guard or a patrol hands out listens to its order
         const bool patrols =
             c->type == CommandType::Patrol || c->type == CommandType::AggressiveMove;
         if (c->type == CommandType::Guard || patrols) {
             for (UnitCommand* task : u->commands_with_id(id)) {
                 const bool listens = task->type == CommandType::Reclaim ||
                                      task->type == CommandType::Repair ||
-                                     task->type == CommandType::Capture;
+                                     task->type == CommandType::Capture ||
+                                     (patrols && task->type == CommandType::Attack);
                 if ((patrols ? task->from_patrol : task->from_guard) && listens &&
                     &u->command_queue().front() == task) {
                     helps.push_back({u, task, c});
@@ -370,6 +372,9 @@ void set_command_target(SimState& sim, lua_State* L, const SimCallbackEntry& cb)
         return;
     }
     for (const Help& h : helps) {
+        if (h.task->type == CommandType::Attack && h.task->engaged) {
+            end_attack_run(*h.unit);
+        }
         h.task->target_id = h.order->target_id;
         h.task->blip = h.order->blip;
         h.task->target_pos = h.order->target_pos;
