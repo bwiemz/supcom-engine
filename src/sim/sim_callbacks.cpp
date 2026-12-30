@@ -355,10 +355,9 @@ void set_command_target(SimState& sim, lua_State* L, const SimCallbackEntry& cb)
             c->type == CommandType::Patrol || c->type == CommandType::AggressiveMove;
         if (c->type == CommandType::Guard || patrols) {
             for (UnitCommand* task : u->commands_with_id(id)) {
-                const bool listens = task->type == CommandType::Reclaim ||
-                                     task->type == CommandType::Repair ||
-                                     task->type == CommandType::Capture ||
-                                     (patrols && task->type == CommandType::Attack);
+                const bool listens =
+                    task->type == CommandType::Reclaim || task->type == CommandType::Repair ||
+                    task->type == CommandType::Capture || task->type == CommandType::Attack;
                 if ((patrols ? task->from_patrol : task->from_guard) && listens &&
                     &u->command_queue().front() == task) {
                     helps.push_back({u, task, c});
@@ -381,6 +380,10 @@ void set_command_target(SimState& sim, lua_State* L, const SimCallbackEntry& cb)
         h.task->blip = h.order->blip;
         h.task->target_pos = h.order->target_pos;
         h.task->target_point = h.order->target_point;
+        // Moho's CheckTargetGuardExempt measures from the unit guarded now
+        if (h.task->from_guard && h.task->type == CommandType::Attack) {
+            h.task->leash_anchor_id = h.order->target_id;
+        }
         forget_target(*h.task);
     }
     for (const auto& [u, c] : heads) {

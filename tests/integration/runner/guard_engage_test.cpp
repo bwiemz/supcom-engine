@@ -14,6 +14,9 @@
 //    way, never moves: only the guard looks so far.
 // 5. IssueGuard at a position: the tank goes there and guards it, Guarding
 //    with no guarded unit.
+// 6. A T1 tank guarding a T1 tank fights an enemy one; its Guard dragged onto
+//    a T2 tank of its army, it shoots the T2 tank, which takes no harm (its
+//    shots don't collide with their own army), and no longer the enemy.
 //
 // Before, a guard only followed, and a Guard of a position was dropped.
 
@@ -23,6 +26,7 @@
 #include "tick_until.hpp"
 
 #include "lua/lua_state.hpp"
+#include "sim/sim_callback_queue.hpp"
 #include "sim/sim_state.hpp"
 #include "sim/unit.hpp"
 
@@ -127,6 +131,73 @@ void test_guard_engage(TestContext& ctx) {
     t.check(there && lua_ok("if not __osc_ge_idle:IsUnitState('Guarding') or "
                             "__osc_ge_idle:GetGuardedUnit() ~= nil then error('states') end"),
             "Test 5: IssueGuard at a position: the tank goes there and guards it");
+
+    const auto moved_spot = quiet_spot(ctx.sim);
+    if (!moved_spot) {
+        t.check(false, "Test 6: dry ground 60 from every unit");
+        spdlog::info("=== GUARD ENGAGE TEST: {} passed, {} failed ===", t.pass, t.fail);
+        return;
+    }
+    const f32 mx = moved_spot->x;
+    const f32 mz = moved_spot->z;
+    spawn_unit(ctx, "__osc_ge_w6", "uel0201", "ARMY_1", {mx, mz});
+    const sim::EntityId g6_id = spawn_unit(ctx, "__osc_ge_g6", "uel0201", "ARMY_1", {mx - 4, mz});
+    const sim::EntityId e6_id = spawn_unit(ctx, "__osc_ge_e6", "uel0201", "ARMY_2", {mx + 10, mz});
+    const sim::EntityId n6_id = spawn_unit(ctx, "__osc_ge_n6", "uel0202", "ARMY_1", {mx, mz + 12});
+    run_lua(ctx, R"(
+        __osc_ge_w6:SetFireState('HoldFire')
+        __osc_ge_n6:SetFireState('HoldFire')
+        __osc_ge_e6:SetFireState('HoldFire')
+        __osc_ge_e6:SetCanTakeDamage(false)
+        __osc_ge_shots = {}
+        local w = __osc_ge_g6:GetWeapon(1)
+        local fire = w.CreateProjectileAtMuzzle
+        w.CreateProjectileAtMuzzle = function(self, muzzle)
+            local at = self:GetCurrentTarget()
+            local key = at and tostring(at:GetEntityId()) or 'none'
+            __osc_ge_shots[key] = (__osc_ge_shots[key] or 0) + 1
+            return fire(self, muzzle)
+        end
+        function __osc_ge_shots_at(u)
+            return __osc_ge_shots[tostring(u:GetEntityId())] or 0
+        end
+        IssueGuard({__osc_ge_g6}, __osc_ge_w6)
+    )");
+    tick_until(ctx, "Test 6: the guard fights the enemy tank", 60, [&] {
+        const sim::Unit* g = unit(g6_id);
+        return g && !g->command_queue().empty() && g->command_queue().front().from_guard &&
+               g->command_queue().front().target_id == e6_id &&
+               lua_true(ctx.lua_state, "__osc_ge_shots_at(__osc_ge_e6) > 0");
+    });
+    sim::Unit* g6 = unit(g6_id);
+    const sim::Unit* n6 = unit(n6_id);
+    if (!g6 || !n6 || !g6->guard_order()) {
+        t.check(false, "Test 6: the guard and its Guard");
+        spdlog::info("=== GUARD ENGAGE TEST: {} passed, {} failed ===", t.pass, t.fail);
+        return;
+    }
+    sim::SimCallbackEntry drag;
+    drag.func_name = sim::kSetCommandTargetCallback;
+    drag.args["Command"] = static_cast<double>(g6->guard_order()->command_id);
+    drag.args["Target"] = static_cast<double>(n6_id.key());
+    drag.unit_ids = {g6_id};
+    ctx.sim.submit_callback(drag);
+    tick_for(ctx, 5);
+    run_lua(ctx, "__osc_ge_at_enemy = __osc_ge_shots_at(__osc_ge_e6)");
+    tick_until(ctx, "Test 6: the guard shoots the T2 tank it now guards", 120,
+               "__osc_ge_shots_at(__osc_ge_n6) >= 4");
+    tick_for(ctx, 30);
+    run_lua(ctx, "LOG(string.format('guard-moved: %d shots at the T2 tank, %d at the enemy (%d by "
+                 "the drag), the T2 tank at %g of %g', __osc_ge_shots_at(__osc_ge_n6), "
+                 "__osc_ge_shots_at(__osc_ge_e6), __osc_ge_at_enemy, __osc_ge_n6:GetHealth(), "
+                 "__osc_ge_n6:GetMaxHealth()))");
+    n6 = unit(n6_id);
+    t.check(n6 && n6->health() == n6->max_health() &&
+                lua_true(ctx.lua_state, "__osc_ge_shots_at(__osc_ge_n6) >= 4") &&
+                lua_true(ctx.lua_state, "__osc_ge_shots_at(__osc_ge_e6) == __osc_ge_at_enemy") &&
+                lua_true(ctx.lua_state, "__osc_ge_g6:GetGuardedUnit() == __osc_ge_n6"),
+            "Test 6: its Guard dragged onto a T2 tank of its army, it shoots that tank, which "
+            "takes no harm, and the enemy no more");
 
     spdlog::info("=== GUARD ENGAGE TEST: {} passed, {} failed ===", t.pass, t.fail);
 }
