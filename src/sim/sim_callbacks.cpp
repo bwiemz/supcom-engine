@@ -289,6 +289,10 @@ bool wakes_on_retarget(CommandType type) {
 }
 
 void forget_target(UnitCommand& c) {
+    // CUnitWaitForFerryTask and the call it makes don't hear their command's events
+    if (c.type == CommandType::WaitForFerry) {
+        return;
+    }
     c.approached = c.type == CommandType::Move && c.approached; // its move task lives on
     c.site_cleared = false;
     c.prepared = false; // Moho's build task rewinds to TASKSTATE_Preparing
