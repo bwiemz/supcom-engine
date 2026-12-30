@@ -435,10 +435,13 @@ public:
     /// weapon can hit, allowed by its restrictions, and in range. Range is a
     /// cylinder, as Moho's is: horizontal distance within the min and max
     /// radius, and height within MaxHeightDiff when that is set.
-    /// Priorities are not checked: an attack order can pick any such unit.
-    bool can_target(const Unit& owner, const Entity& target, const SimState* sim) const;
+    /// Priorities are not checked: an attack order can pick any such unit. An attack order's
+    /// target (`ordered`) may be of any army: Moho's CanAttackTarget asks nothing of alliance.
+    bool can_target(const Unit& owner, const Entity& target, const SimState* sim,
+                    bool ordered = false) const;
     /// can_target, wherever the target is.
-    bool can_pick(const Unit& owner, const Entity& target, const SimState* sim) const;
+    bool can_pick(const Unit& owner, const Entity& target, const SimState* sim,
+                  bool ordered = false) const;
     /// Moho's CanWeaponAttackEntityTarget (layer caps, side of the water, restrictions):
     /// SetTargetEntity's gate and, for the automatic fire step, CFireWeaponTask's. With `rng`, a
     /// target on the seabed draws for its target point, as Moho's does.

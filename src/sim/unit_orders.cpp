@@ -1390,8 +1390,9 @@ OrderStep Unit::order_attack(UnitCommand& cmd, SimContext& ctx) {
     }
     // Attack: move toward target if out of weapon range, else stop
     if (!cmd.target_id) {
-        // A patrol's fight, its patrol moved (CUnitAttackTargetTask::HandleCommandEvent)
-        if (cmd.from_patrol) {
+        // A patrol's or a guard's fight, its order moved to a place
+        // (CUnitAttackTargetTask::HandleCommandEvent)
+        if (cmd.from_patrol || cmd.from_guard) {
             if (cmd.engaged) {
                 end_attack_run(*this);
             }
