@@ -5786,6 +5786,7 @@ OrderStep Unit::order_teleport(UnitCommand& cmd, lua_State* L) {
     }
     if (snap_serial() != teleport_snap_) {
         teleporting_ = false; // warped
+        surface_collision_ = true;
         command_queue_.pop_front();
         return OrderStep::Next;
     }
