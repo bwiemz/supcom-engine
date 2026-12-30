@@ -3113,7 +3113,8 @@ UnitCommand SimState::with_formation(const std::vector<EntityId>& unit_ids,
         command.formation.clear();
     }
     command.formed = takes_formation(command) && command.form_move &&
-                     command.type != CommandType::Attack && command.type != CommandType::Guard;
+                     command.type != CommandType::Attack && command.type != CommandType::Guard &&
+                     command.type != CommandType::WaitForFerry;
     return command;
 }
 

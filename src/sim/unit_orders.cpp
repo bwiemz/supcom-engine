@@ -906,8 +906,10 @@ void Unit::begin_order(UnitCommand& cmd, SimContext& ctx) {
             command_queue_.front().command_id != order) {
             return;
         }
-        // A REBUILDER guards from its own place (guard_place).
-        if (cmd.type != CommandType::Guard || !guard_takes_place(nullptr)) {
+        // A REBUILDER guards from its own place (guard_place); CUnitWaitForFerryTask walks to its
+        // place by the beacon, its move hearing a drag.
+        if ((cmd.type != CommandType::Guard || !guard_takes_place(nullptr)) &&
+            cmd.type != CommandType::WaitForFerry) {
             take_formation_place(cmd, ctx, false);
         }
     }
@@ -1432,6 +1434,12 @@ void Unit::walk_to_moved(UnitCommand& cmd, SimContext& ctx) {
         cmd.type == CommandType::AggressiveMove || cmd.type == CommandType::AssistMove) {
         set_task_goal(move_goal(cmd, ctx), ctx);
         return;
+    }
+    if (cmd.type == CommandType::WaitForFerry && ctx.sim) {
+        if (const auto place = ctx.sim->formation_place(*this, cmd, true)) {
+            set_task_goal(*place, ctx);
+            return;
+        }
     }
     Vector3 to = cmd.target_pos;
     if (const Entity* target = cmd.target_id ? ctx.registry.find(cmd.target_id) : nullptr) {

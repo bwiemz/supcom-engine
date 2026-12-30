@@ -16,6 +16,7 @@
 #include "sim/occupancy.hpp"
 #include "sim/saved_game.hpp"
 #include "sim/script_class.hpp"
+#include "sim/sim_callback_queue.hpp"
 #include "sim/sim_snapshot.hpp"
 #include "sim/sim_state.hpp"
 #include "sim/unit.hpp"
@@ -1827,6 +1828,22 @@ const Unit& ferry_route(Boarding& w, Unit& ferry, std::initializer_list<std::pai
     return static_cast<const Unit&>(*beacon);
 }
 
+/// A player's drag of order `command` of `u` onto `target`, or to x, z.
+void drag(Boarding& w, const Unit& u, u32 command, f32 x, f32 z, osc::sim::EntityId target = {}) {
+    osc::sim::SimCallbackEntry cb;
+    cb.func_name = osc::sim::kSetCommandTargetCallback;
+    cb.args["Command"] = static_cast<double>(command);
+    if (target) {
+        cb.args["Target"] = static_cast<double>(target.key());
+    } else {
+        cb.args["X"] = static_cast<double>(x);
+        cb.args["Y"] = 0.0;
+        cb.args["Z"] = static_cast<double>(z);
+    }
+    cb.unit_ids = {u.entity_id()};
+    w.sim.submit_callback(cb);
+}
+
 bool waits_for_ferry(const Unit& u) {
     return !u.command_queue().empty() &&
            u.command_queue().front().type == osc::sim::CommandType::WaitForFerry;
@@ -1935,4 +1952,63 @@ TEST_CASE("A ferry at its beacon takes a unit still walking to its place there, 
     w.sim.tick();
     CHECK(a.position().z > 70.0f);
     CHECK(a.has_unit_state("TransportLoading"));
+}
+
+TEST_CASE("A unit whose wait is dragged to another beacon walks there, and is taken by the ferry "
+          "of the beacon it was first sent to",
+          "[air_landing][transport][ferry]") {
+    Boarding w;
+    Unit& close_by = w.make("close_by", "ferry", 90.0f, 64.0f);
+    const Unit& there = ferry_route(w, close_by, {{90.5f, 64.5f}, {90.5f, 20.5f}});
+    Unit& far_off = w.make("far_off", "ferry", 30.0f, 124.0f);
+    const Unit& first = ferry_route(w, far_off, {{30.5f, 64.5f}, {30.5f, 20.5f}});
+    Unit& tank = w.make("tank", "tank", 60.5f, 64.5f);
+    tank.push_command(wait_at(w, first), true);
+    w.sim.tick();
+    w.sim.tick();
+    REQUIRE(tank.navigator().busy());
+    drag(w, tank, tank.command_queue().front().command_id, 0.0f, 0.0f, there.entity_id());
+    w.sim.tick();
+    CHECK(tank.navigator().goal().x > 85.0f);
+    bool close_took = false;
+    tick_until(
+        [&] {
+            w.sim.tick();
+            close_took = close_took || picks_up(close_by, tank);
+        },
+        "the far ferry takes the unit", 600, [&] { return picks_up(far_off, tank); });
+    CHECK_FALSE(close_took);
+}
+
+TEST_CASE("Units of one ferry wait with a formation, dragged to another beacon, walk each to its "
+          "place in the formation there",
+          "[air_landing][transport][ferry]") {
+    Boarding w;
+    w.run("function import(path) return { AttackFormation = function() "
+          "return { { -5, 0, {}, 0, true }, { 5, 0, {}, 0, true } } end } end "
+          "function EntityCategoryContains() return true end");
+    const Unit& first = w.make("first", "beacon", 60.5f, 40.5f);
+    const Unit& there = w.make("there", "beacon", 60.5f, 100.5f);
+    Unit& a = w.make("a", "tank", 40.5f, 60.5f);
+    Unit& b = w.make("b", "tank", 80.5f, 60.5f);
+    osc::sim::UnitCommand wait = wait_at(w, first);
+    wait.formation = "AttackFormation";
+    a.push_command(wait, true);
+    b.push_command(wait, true);
+    const u32 id = wait.command_id;
+    w.sim.tick();
+    w.sim.tick();
+    REQUIRE(a.navigator().busy());
+    REQUIRE(b.navigator().busy());
+    drag(w, a, id, 0.0f, 0.0f, there.entity_id());
+    w.sim.tick();
+    const osc::sim::Vector3 ga = a.navigator().goal();
+    const osc::sim::Vector3 gb = b.navigator().goal();
+    INFO(ga.x << "," << ga.z << " and " << gb.x << "," << gb.z);
+    CHECK(std::hypot(ga.x - gb.x, ga.z - gb.z) > 5.0f);
+    for (const osc::sim::Vector3& g : {ga, gb}) {
+        const f32 off = std::hypot(g.x - there.position().x, g.z - there.position().z);
+        CHECK(off > 10.0f);
+        CHECK(off < 20.0f);
+    }
 }
