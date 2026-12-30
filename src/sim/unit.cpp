@@ -4762,7 +4762,7 @@ bool Unit::footprint_fits(const map::PathfindingGrid& grid) const {
 }
 
 void Unit::detach_cargo(std::vector<EntityId> ids, EntityRegistry& registry, lua_State* L,
-                        const map::Terrain* terrain, bool heard, bool skip_ballistic) {
+                        const map::Terrain* terrain, bool heard, bool skip_ballistic, bool queued) {
     // Taken off the cargo list first (safety against modification during
     // Lua callbacks), in cargo order.
     std::vector<EntityId> snapshot;
@@ -4777,9 +4777,9 @@ void Unit::detach_cargo(std::vector<EntityId> ids, EntityRegistry& registry, lua
     const bool staging = is_staging_platform();
     for (EntityId cargo_id : snapshot) {
         auto* cargo_entity = registry.find(cargo_id);
-        if (!cargo_entity || cargo_entity->destroyed() ||
-            !cargo_entity->is_unit())
+        if (!cargo_entity || (cargo_entity->destroyed() && !queued) || !cargo_entity->is_unit()) {
             continue;
+        }
         auto* cargo = static_cast<Unit*>(cargo_entity);
 
         cargo->set_transport_id(EntityId());

@@ -1653,8 +1653,6 @@ static int l_Damage(lua_State* L) {
     const char* extra_dtype = nullptr;
     if (target_e && target_e->is_unit() && sim) {
         auto* target_unit = static_cast<sim::Unit*>(target_e);
-        // can_take_damage guard
-        if (!target_unit->can_take_damage()) return 0;
         const char* dtype = (dtype_idx <= orig_top && lua_type(L, dtype_idx) == LUA_TSTRING)
                                 ? lua_tostring(L, dtype_idx)
                                 : "Normal";

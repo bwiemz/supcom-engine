@@ -2745,10 +2745,11 @@ public:
     bool launches_on_unload() const;
     /// Drop those of `ids` still aboard, in cargo order. Over `terrain` a ground unit falls from
     /// where it hung (let_go), or with `skip_ballistic` is set down on the ground there, level.
-    /// Moho's Unit::DetachFrom (`heard` false) leaves out OnTransportDetach.
+    /// Moho's Unit::DetachFrom (`heard` false) leaves out OnTransportDetach. One whose
+    /// destruction is queued is only forgotten, unless `queued`.
     void detach_cargo(std::vector<EntityId> ids, EntityRegistry& registry, lua_State* L,
                       const map::Terrain* terrain = nullptr, bool heard = true,
-                      bool skip_ballistic = false);
+                      bool skip_ballistic = false, bool queued = false);
     /// Whether the unit's footprint fits the ground where it is (Moho's
     /// SFootprint::FitsAt): every cell under it passable for it.
     bool footprint_fits(const map::PathfindingGrid& grid) const;

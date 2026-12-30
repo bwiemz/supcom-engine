@@ -589,7 +589,6 @@ static int weapon_DoInstaHit(lua_State* L) {
     auto* sim = get_sim(L);
     if (sim && target_e->is_unit()) {
         auto* target_unit = static_cast<sim::Unit*>(target_e);
-        if (!target_unit->can_take_damage()) return 0;
         amount *= sim->armor_definition().get_multiplier(
             target_unit->armor_type(), w->damage_type);
         if (amount <= 0) return 0;

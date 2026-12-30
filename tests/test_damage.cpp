@@ -6,6 +6,8 @@
 #include "lua/moho_bindings.hpp"
 #include "lua/sim_bindings.hpp"
 #include "sim/sim_state.hpp"
+#include "sim/unit.hpp"
+#include "sim/weapon.hpp"
 
 extern "C" {
 #include <lua.h>
@@ -132,7 +134,7 @@ TEST_CASE("A blast calls OnDamage on a destroyed unit and on one that can't take
     w.register_boxed_crate();
     REQUIRE(w.run(R"(
         guarded = CreateUnit('crate', 2, 10, 0, 10)
-        guarded:SetCanTakeDamage(false)
+        guarded.CanTakeDamage = false
         gone = CreateUnit('crate', 2, 11, 0, 10)
         moho.entity_methods.Destroy(gone)
         DamageArea(nil, {10.5, 0, 10}, 3, 1, 'Normal', true, true)
@@ -272,4 +274,36 @@ TEST_CASE("A blast asks the shields in its reach to absorb in id order, as they 
     REQUIRE(w.run("shields.a:SetPosition({110, 0, 100}, true)"
                   " shields.c:SetCollisionShape('Sphere', 0, 0, 0, 2)"));
     CHECK(w.run("local got = blast() assert(got == 'b far short e a', got)"));
+}
+
+TEST_CASE("Whether a unit can take damage is its script's to say: a hit always calls its OnDamage",
+          "[damage]") {
+    DamageWorld w;
+    REQUIRE(w.run(R"(
+        shooter = CreateUnit('tank', 1, 0, 0, 0)
+        victim = CreateUnit('tank', 2, 5, 0, 0)
+        victim.CanTakeDamage = false
+    )"));
+    CHECK(w.run("assert(moho.unit_methods.SetCanTakeDamage == nil)"));
+    lua_State* L = w.state.raw();
+    lua_getglobal(L, "victim");
+    lua_pushstring(L, "_c_object");
+    lua_rawget(L, -2);
+    static_cast<osc::sim::Unit*>(lua_touserdata(L, -1))->set_can_take_damage(false);
+    lua_pop(L, 2);
+
+    SECTION("a script's Damage") {
+        REQUIRE(w.run("Damage(shooter, {0, 0, 0}, victim, 10, 'Normal')"));
+        CHECK(w.run("assert(victim.hits == 1, tostring(victim.hits))"));
+    }
+    SECTION("a weapon's DoInstaHit") {
+        osc::sim::Weapon weapon;
+        lua_newtable(L);
+        lua_pushstring(L, "_c_object");
+        lua_pushlightuserdata(L, &weapon);
+        lua_rawset(L, -3);
+        lua_setglobal(L, "gun");
+        REQUIRE(w.run("moho.weapon_methods.DoInstaHit(gun, 0, victim, 10)"));
+        CHECK(w.run("assert(victim.hits == 1, tostring(victim.hits))"));
+    }
 }

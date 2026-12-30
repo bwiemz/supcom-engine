@@ -549,7 +549,7 @@ TEST_CASE("A KillSelf whose unit may no longer be killed goes, and the next orde
     REQUIRE(w.run(kKillable));
     Unit& tank = w.make("tank", "tank", 1, 100.0f, 100.0f);
     tank.add_command_cap("RULEUCC_Pause");
-    REQUIRE(w.run("IssueKillSelf({tank}) IssuePause({tank}) tank:SetCanBeKilled(false)"));
+    REQUIRE(w.run("IssueKillSelf({tank}) IssuePause({tank}) canKill = false"));
     REQUIRE(tank.command_queue().size() == 2);
     w.sim.tick();
     CHECK(deaths(w).empty());

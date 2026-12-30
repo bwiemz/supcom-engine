@@ -473,11 +473,11 @@ int entity_Destroy(lua_State* L) {
 // Moho's cfunc_EntityKillL (faf-re Entity.cpp): after the kill, a unit
 // instigator's KILLS stat counts an enemy not BENIGN or being built.
 // Retail's veterancy (Unit.lua CheckVeteranLevel) reads it.
-static sim::EntityId kill_credit_for(lua_State* L, const sim::Unit* victim) {
+static sim::EntityId kill_credit_for(lua_State* L, const sim::Unit& victim) {
     const auto* instigator = check_entity(L, 2);
     static const sim::CategoryName kBenign{"BENIGN"};
-    if (!instigator || !instigator->is_unit() || instigator->army() == victim->army() ||
-        victim->is_being_built() || victim->has_category(kBenign)) {
+    if (!instigator || !instigator->is_unit() || instigator->army() == victim.army() ||
+        victim.is_being_built() || victim.has_category(kBenign)) {
         return sim::EntityId();
     }
     return instigator->entity_id();
@@ -531,18 +531,21 @@ std::vector<sim::EntityId> held_by(const sim::Entity& e) {
     return ids;
 }
 
+/// What `e` is attached to; a carried unit, its transport.
+sim::EntityId attached_to(const sim::Entity& e) {
+    if (!e.parent_entity_id() && e.is_unit()) {
+        return static_cast<const sim::Unit&>(e).transport_id();
+    }
+    return e.parent_entity_id();
+}
+
 /// Moho's Entity::Kill (faf-re Entity.cpp, 0x00679A80): what `id` is attached to hears
 /// OnAttachedKilled(it), then each thing attached to it OnParentKilled(it), the list read again
-/// at each step (a script may detach one). A transport still holding a unit counts as what it is
-/// attached to, and a transport's cargo as attached to it.
+/// at each step (a script may detach one).
 void notify_kill(lua_State* L, sim::EntityRegistry& registry, sim::EntityId id) {
     const sim::Entity* e = registry.find(id);
     if (!e) return;
-    sim::EntityId parent = e->parent_entity_id();
-    if (!parent && e->is_unit()) {
-        parent = static_cast<const sim::Unit*>(e)->transport_id();
-    }
-    if (parent) {
+    if (const sim::EntityId parent = attached_to(*e)) {
         call_with_entity(L, registry, parent, "OnAttachedKilled", id);
     }
     for (size_t i = 0;; ++i) {
@@ -556,23 +559,57 @@ void notify_kill(lua_State* L, sim::EntityRegistry& registry, sim::EntityId id) 
 
 } // namespace
 
-// entity:Kill([instigator, damageType, excessDamageRatio]). Moho hands the
-// death to the script's OnKilled, which plays the death sequence (death
-// weapon, animation, wreckage) and calls Destroy() when it ends. A unit is
-// dead from here on (IsDead; no orders, weapons or economy; one in flight
-// falls) and its death is counted after OnKilled. Without an OnKilled the
-// entity is destroyed. SetCanBeKilled(false) blocks it.
-int entity_Kill(lua_State* L) {
-    auto* e = check_entity(L);
-    if (!e || e->destroyed() || e->script_owns_death()) return 0;
-    if (e->is_unit()) {
-        auto* u = static_cast<sim::Unit*>(e);
-        if (!u->can_be_killed() || u->is_dying()) return 0;
-        lua_pushstring(L, "CanBeKilled"); // SetCanBeKilled sets this Lua field
-        lua_rawget(L, 1);
-        const bool blocked = lua_isboolean(L, -1) && !lua_toboolean(L, -1);
-        lua_pop(L, 1);
-        if (blocked) return 0;
+// Moho's IsWithinPlayableRectOrNotCommander.
+static bool refusal_holds(const sim::SimState* sim, const sim::Unit& unit) {
+    static const sim::CategoryName kCommand{"COMMAND"};
+    if (!sim || !unit.has_category(kCommand)) {
+        return true;
+    }
+    f32 x0 = 0;
+    f32 z0 = 0;
+    f32 x1 = 0;
+    f32 z1 = 0;
+    if (sim->has_playable_rect()) {
+        x0 = sim->playable_x0();
+        z0 = sim->playable_z0();
+        x1 = sim->playable_x1();
+        z1 = sim->playable_z1();
+    } else if (sim->terrain()) {
+        x1 = static_cast<f32>(sim->terrain()->map_width());
+        z1 = static_cast<f32>(sim->terrain()->map_height());
+    } else {
+        return true;
+    }
+    const sim::Vector3& at = unit.position();
+    return !(x0 > at.x || z0 > at.z || at.x > x1 || at.z > z1);
+}
+
+// Moho's Unit::Kill asks the script's CheckCanBeKilled(self, self), an error refusing. A script
+// without one lets the unit die: retail's and FAF's Unit define it.
+static bool may_die(lua_State* L, sim::Unit& unit) {
+    const int top = lua_gettop(L);
+    lua_pushstring(L, "CheckCanBeKilled");
+    lua_gettable(L, 1);
+    if (!lua_isfunction(L, -1)) {
+        lua_settop(L, top);
+        return true;
+    }
+    lua_pushvalue(L, 1);
+    lua_pushvalue(L, 1);
+    bool may = false;
+    if (lua_pcall(L, 2, 1, 0) == 0) {
+        may = lua_toboolean(L, -1) != 0;
+    } else {
+        sim::log_script_warning(&unit, "CheckCanBeKilled", lua_tostring(L, -1));
+    }
+    lua_settop(L, top);
+    return may || !refusal_holds(get_sim(L), unit);
+}
+
+// Moho's Unit::Kill: the script's OnKilled plays the death and calls Destroy() when it ends.
+static void unit_kill(lua_State* L, sim::Unit& unit) {
+    if (unit.dead() || !may_die(L, unit)) {
+        return;
     }
     lua_settop(L, 4); // self, instigator, damageType, excessDamageRatio
     // Moho's cfunc_EntityKillL: a bare Kill() is (nil, '', 0)
@@ -584,43 +621,39 @@ int entity_Kill(lua_State* L) {
         lua_pushnumber(L, 0);
         lua_replace(L, 4);
     }
-    const sim::EntityId credit =
-        e->is_unit() ? kill_credit_for(L, static_cast<sim::Unit*>(e)) : sim::EntityId();
+    const sim::EntityId credit = kill_credit_for(L, unit);
     const sim::Entity* by = check_entity(L, 2);
     const i32 killer_army = by ? by->army() : -1;
     auto* sim = get_sim(L);
-    auto* unit = e->is_unit() ? static_cast<sim::Unit*>(e) : nullptr;
-    // Moho's Unit::Kill (faf-re unit/core/Unit.cpp:16072).
-    if (unit) {
-        sim::Entity* carrier = sim && unit->transport_id()
-                                   ? sim->entity_registry().find(unit->transport_id())
-                                   : nullptr;
-        if (carrier && carrier->is_unit()) {
-            sim->transport_detach_unit(static_cast<sim::Unit&>(*carrier), *unit, sim->terrain());
-        }
-        if (carrier || (unit->is_being_built() && unit->fraction_complete() < 0.5f)) {
-            lua_pushnumber(L, 10);
-            lua_replace(L, 4);
-        }
-        unit->call_lua_method(L, "SetDead");
-        if (sim) notify_kill(L, sim->entity_registry(), unit->entity_id());
-        unit->begin_dying();
-        if (sim) {
-            sim->drop_adjacency(*unit);
-            sim->detach_all_units(*unit, true);
-            sim::SimContext ctx = sim->sim_context();
-            ctx.L = L;
-            unit->end_work(ctx);
-        }
-        unit->clear_commands();
+    sim::Entity* carrier =
+        sim && unit.transport_id() ? sim->entity_registry().find(unit.transport_id()) : nullptr;
+    if (carrier && carrier->is_unit()) {
+        sim->transport_detach_unit(static_cast<sim::Unit&>(*carrier), unit, sim->terrain());
     }
+    if (carrier || (unit.is_being_built() && unit.fraction_complete() < 0.5f)) {
+        lua_pushnumber(L, 10);
+        lua_replace(L, 4);
+    }
+    unit.call_lua_method(L, "SetDead");
+    if (sim) {
+        notify_kill(L, sim->entity_registry(), unit.entity_id());
+    }
+    unit.begin_dying();
+    if (sim) {
+        sim->drop_adjacency(unit);
+        sim->detach_all_units(unit, true);
+        sim::SimContext ctx = sim->sim_context();
+        ctx.L = L;
+        unit.end_work(ctx);
+    }
+    unit.clear_commands();
     lua_pushstring(L, "OnKilled");
     lua_gettable(L, 1);
     if (!lua_isfunction(L, -1)) {
         lua_settop(L, 1);
         entity_Destroy(L);
     } else {
-        e->set_script_owns_death();
+        unit.set_script_owns_death();
         // Stack: self, instigator, type, ratio, OnKilled -> call OnKilled(self, ...)
         lua_insert(L, 1);
         lua_pushvalue(L, 2);
@@ -641,11 +674,32 @@ int entity_Kill(lua_State* L) {
             }
         }
     }
-    if (unit && sim) {
-        sim->record_unit_death(*unit, killer_army);
+    if (sim) {
+        sim->record_unit_death(unit, killer_army);
     }
     credit_kill(L, credit);
+}
+
+// entity:Kill([instigator, damageType, excessDamageRatio])
+int entity_Kill(lua_State* L) {
+    auto* e = check_entity(L);
+    if (e && e->is_unit()) {
+        unit_kill(L, static_cast<sim::Unit&>(*e));
+    }
     return 0;
+}
+
+static int entity_GetParent(lua_State* L) {
+    const auto* e = check_entity(L);
+    if (!e || e->lua_table_ref() < 0) {
+        lua_pushnil(L);
+        return 1;
+    }
+    const auto* sim = get_sim(L);
+    const sim::Entity* parent = sim ? sim->entity_registry().find(attached_to(*e)) : nullptr;
+    const bool held = parent && parent->lua_table_ref() >= 0;
+    lua_rawgeti(L, LUA_REGISTRYINDEX, (held ? parent : e)->lua_table_ref());
+    return 1;
 }
 
 static int entity_BeenDestroyed(lua_State* L) {
@@ -1430,6 +1484,7 @@ const MethodEntry entity_methods[] = {
     {"IsIntelEnabled",          entity_IsIntelEnabled},
     {"GetIntelRadius",          entity_GetIntelRadius},
     {"SetParentOffset",         entity_SetParentOffset},
+    {"GetParent",               entity_GetParent},
     {"SetVizToAllies",          entity_SetVizToAllies},
     {"SetVizToEnemies",         entity_SetVizToEnemies},
     {"SetVizToFocusPlayer",     entity_SetVizToFocusPlayer},
@@ -1511,7 +1566,9 @@ static int prop_SetMaxReclaimValues(lua_State* L) {
 // (Prop.OnKilled destroys it; a tree's dies).
 static int prop_Kill(lua_State* L) {
     auto* e = check_entity(L);
-    if (!e || e->destroyed()) return 0;
+    if (!e || e->script_destroy_notified()) {
+        return 0;
+    }
     lua_settop(L, 4);
     lua_pushstring(L, "OnKilled");
     lua_gettable(L, 1);
