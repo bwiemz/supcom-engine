@@ -870,7 +870,8 @@ void Weapon::fire_scripted(Unit& owner, EntityRegistry& registry, lua_State* L,
     ++shots_at_target;
 }
 
-bool Weapon::can_pick(const Unit& owner, const Entity& target, const SimState* sim) const {
+bool Weapon::can_pick(const Unit& owner, const Entity& target, const SimState* sim,
+                      bool ordered) const {
     // A weapon shoots units, or, with TargetType RULEWTT_Projectile, the
     // other side's projectiles (M206b).
     if (is_gone(target) || target.entity_id() == owner.entity_id()) {
@@ -880,8 +881,10 @@ bool Weapon::can_pick(const Unit& owner, const Entity& target, const SimState* s
     if (target.army() < 0) {
         return false;
     }
-    if (sim ? !sim->is_enemy(owner.army(), target.army()) : target.army() == owner.army())
+    if (!ordered &&
+        (sim ? !sim->is_enemy(owner.army(), target.army()) : target.army() == owner.army())) {
         return false;
+    }
     if (target.is_unit() && !is_weapon_targetable(owner, target, sim)) {
         return false;
     }
@@ -929,8 +932,9 @@ bool Weapon::can_attack(const Entity& target, const SimState* sim, SimRandom* rn
            !restrict_disallow.matches(categories);
 }
 
-bool Weapon::can_target(const Unit& owner, const Entity& target, const SimState* sim) const {
-    if (!can_pick(owner, target, sim)) {
+bool Weapon::can_target(const Unit& owner, const Entity& target, const SimState* sim,
+                        bool ordered) const {
+    if (!can_pick(owner, target, sim, ordered)) {
         return false;
     }
     const f32 dx = target.position().x - owner.position().x;
@@ -1197,7 +1201,8 @@ void Weapon::update_targeting(Unit& owner, EntityRegistry& registry, const SimSt
     // it, whatever the priorities say.
     if (ordered && !passing_over) {
         const Entity* target = registry.find(ordered);
-        if (target && (flier ? can_pick(owner, *target, sim) : can_target(owner, *target, sim))) {
+        if (target &&
+            (flier ? can_pick(owner, *target, sim, true) : can_target(owner, *target, sim, true))) {
             if (ordered != target_entity_id || ordered_blip != target_blip) {
                 set_target_entity(ordered, ordered_blip);
             }
@@ -1453,8 +1458,8 @@ size_t Weapon::speculate_unit_targets(const Unit& owner, const EntityRegistry& r
                 }
                 if (!skip_unit_scan && ordered && !passing_over) {
                     const Entity* target = registry.find(ordered);
-                    if (target && (flier ? w.can_pick(owner, *target, sim)
-                                         : w.can_target(owner, *target, sim))) {
+                    if (target && (flier ? w.can_pick(owner, *target, sim, true)
+                                         : w.can_target(owner, *target, sim, true))) {
                         skip_unit_scan = true;
                     }
                 }

@@ -2150,6 +2150,16 @@ void move_order(SimState& sim, const Unit& u, osc::u32 id, const Unit& target) {
     sim.run_sim_callback(cb);
 }
 
+void move_order(SimState& sim, const Unit& u, osc::u32 id, f32 x, f32 z) {
+    osc::sim::SimCallbackEntry cb;
+    cb.func_name = osc::sim::kSetCommandTargetCallback;
+    cb.args["Command"] = static_cast<double>(id);
+    cb.args["X"] = static_cast<double>(x);
+    cb.args["Z"] = static_cast<double>(z);
+    cb.unit_ids = {u.entity_id()};
+    sim.run_sim_callback(cb);
+}
+
 } // namespace
 
 TEST_CASE("A guard's repair turns to the unit its Guard is moved onto: it repairs one hurt, and "
@@ -2215,4 +2225,78 @@ TEST_CASE("A guard's capture, its Guard moved onto a unit of its own army, ends"
                [&] { return handed_out(*eng) == nullptr; });
     CHECK(eng->command_queue().front().type == CommandType::Guard);
     CHECK(eng->command_queue().front().target_id == next->entity_id());
+}
+
+TEST_CASE("A guard's fight turns on the unit its Guard is moved onto, one of its own army",
+          "[guard][guard_moved]") {
+    const bool moved = GENERATE(true, false);
+    CAPTURE(moved);
+    LuaGuard g;
+    SimState sim(g.L, nullptr);
+    flat(sim);
+    Unit* ward = still(sim, 0, 50.0f, 50.0f);
+    const Unit* next = still(sim, 0, 53.0f, 53.0f);
+    Unit* tank = armed(sim, 0, 55.0f, 50.0f);
+    const Unit* enemy = still(sim, 1, 58.0f, 50.0f);
+    tank->push_command(guard(ward, 1), true);
+    tick_until([&] { sim.tick(); }, "the guard takes on the enemy", 20,
+               [&] { return fight(*tank) != nullptr; });
+    if (moved) {
+        move_order(sim, *tank, 1, *next);
+    }
+    for (int t = 0; t < 10; ++t) {
+        sim.tick();
+    }
+    const Unit* aim = moved ? next : enemy;
+    REQUIRE(fight(*tank));
+    CHECK(fight(*tank)->target_id == aim->entity_id());
+    CHECK(tank->weapons().front()->target_entity_id == aim->entity_id());
+}
+
+TEST_CASE("A guard's fight, its Guard moved onto a unit, is leashed to that unit",
+          "[guard][guard_moved]") {
+    LuaGuard g;
+    SimState sim(g.L, nullptr);
+    flat(sim);
+    Unit* ward = still(sim, 0, 50.0f, 50.0f);
+    const Unit* next = still(sim, 0, 53.0f, 53.0f);
+    Unit* tank = armed(sim, 0, 55.0f, 50.0f);
+    tank->set_guard_return_radius(20.0f);
+    still(sim, 1, 58.0f, 50.0f);
+    tank->push_command(guard(ward, 1), true);
+    tick_until([&] { sim.tick(); }, "the guard's fight is leashed", 20,
+               [&] { return fight(*tank) && fight(*tank)->leash_armed; });
+    move_order(sim, *tank, 1, *next);
+    ward->set_position({100.0f, 0.0f, 50.0f});
+    for (int t = 0; t < 10; ++t) {
+        sim.tick();
+    }
+    REQUIRE(fight(*tank));
+    CHECK(fight(*tank)->target_id == next->entity_id());
+}
+
+TEST_CASE("A guard's fight ends as its Guard of a place is moved, and the guard goes on",
+          "[guard][guard_moved]") {
+    const bool moved = GENERATE(true, false);
+    CAPTURE(moved);
+    LuaGuard g;
+    SimState sim(g.L, nullptr);
+    flat(sim);
+    Unit* tank = armed(sim, 0, 55.0f, 50.0f);
+    still(sim, 1, 58.0f, 50.0f);
+    tank->push_command(guard(nullptr, 1, {55.0f, 0.0f, 50.0f}), true);
+    tick_until([&] { sim.tick(); }, "the guard takes on the enemy", 20,
+               [&] { return fight(*tank) != nullptr; });
+    if (moved) {
+        move_order(sim, *tank, 1, 20.0f, 50.0f);
+    }
+    for (int t = 0; t < 10; ++t) {
+        sim.tick();
+    }
+    CHECK((fight(*tank) != nullptr) == !moved);
+    if (moved) {
+        REQUIRE_FALSE(tank->command_queue().empty());
+        CHECK(tank->command_queue().front().type == CommandType::Guard);
+        CHECK(tank->command_queue().front().target_pos.x == 20.0f);
+    }
 }

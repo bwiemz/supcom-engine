@@ -9,6 +9,9 @@
 // 2. A UEF destroyer (UES0201: guns 60, torpedoes 45), ordered to attack an
 //    enemy sub under the water 70 off, closes to its torpedoes' range and
 //    fires them.
+// 3. A UEF tank ordered to attack a tank of a neutral army, with an enemy
+//    tank in its reach too, shoots the neutral one, which loses health: an
+//    order's target comes first whatever its army.
 //
 // Before, each stopped at its longest weapon's range (48, 60), where nothing
 // it had could hit its target, and never fired.
@@ -130,6 +133,49 @@ void test_attack_reach(TestContext& ctx) {
     )");
 
     spdlog::info("the destroyer's torpedoes fired after {} ticks", destroyer_ticks.value_or(-1));
+
+    lua("setup: a tank by an enemy tank and a neutral one", R"(
+        __osc_ar_destroyer:Destroy()
+        __osc_ar_sub:Destroy()
+        local x, z
+        for tz = 150, 850, 25 do
+            for tx = 150, 850, 25 do
+                if not x then
+                    local ok = true
+                    for dx = -20, 20, 10 do
+                        for dz = -10, 10, 10 do
+                            local h = GetTerrainHeight(tx + dx, tz + dz)
+                            if GetSurfaceHeight(tx + dx, tz + dz) > h or
+                               math.abs(h - GetTerrainHeight(tx, tz)) > 1 then
+                                ok = false
+                            end
+                        end
+                    end
+                    if ok and table.getn(GetUnitsInRect(Rect(tx - 60, tz - 60, tx + 60, tz + 60)) or {}) == 0 then
+                        x, z = tx, tz
+                    end
+                end
+            end
+        end
+        if not x then error('no flat land') end
+        SetAlliance('ARMY_1', 'ARMY_3', 'Neutral')
+        __osc_ar_tank = CreateUnitHPR('uel0201', 'ARMY_1', x, GetTerrainHeight(x, z), z, 0, 0, 0)
+        __osc_ar_civ = CreateUnitHPR('uel0201', 'ARMY_3', x + 10, GetTerrainHeight(x + 10, z), z, 0, 0, 0)
+        __osc_ar_civ:SetFireState('HoldFire')
+        __osc_ar_foe = CreateUnitHPR('uel0201', 'ARMY_2', x - 10, GetTerrainHeight(x - 10, z), z, 0, 0, 0)
+        __osc_ar_inert(__osc_ar_foe)
+        __osc_ar_cannon = __osc_ar_count(__osc_ar_tank, 'MainGun')
+    )");
+    tick_until(ctx, "the tank shoots the enemy tank", 60, "__osc_ar_cannon.__osc_shots > 0");
+    lua("Test 3a: by itself it leaves the neutral tank alone", R"(
+        if __osc_ar_civ:GetHealth() < __osc_ar_civ:GetMaxHealth() then error('it shot it') end
+        IssueAttack({__osc_ar_tank}, __osc_ar_civ)
+    )");
+    tick_until(ctx, "Test 3: the tank shoots the neutral tank", 150,
+               "__osc_ar_civ:GetHealth() < __osc_ar_civ:GetMaxHealth()");
+    lua("Test 3 (checked): its gun's target is the neutral tank", R"(
+        if __osc_ar_cannon:GetCurrentTarget() ~= __osc_ar_civ then error('another target') end
+    )");
     spdlog::info("Attack reach test: {}/{} passed", t.pass, t.pass + t.fail);
 }
 
