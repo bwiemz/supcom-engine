@@ -276,6 +276,10 @@ struct UnitCommand {
     /// The attack has handed its target to the attacker (Moho's desired target): within a weapon's
     /// reach, or an aircraft's EngageDistance. Runtime state.
     bool engaged = false;
+    /// Moho's CUnitAttackTargetTask carries it out: an attack, or an OverCharge given its task.
+    bool attack_task() const {
+        return type == CommandType::Attack || (type == CommandType::Overcharge && started);
+    }
     /// The ticks until an attack in reach next runs Moho's TASKSTATE_Complete, which stops its
     /// unit and faces its target AttackAngle off; zero: it sleeps. Runtime state.
     i32 facing_clock = 0;

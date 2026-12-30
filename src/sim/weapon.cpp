@@ -266,7 +266,7 @@ size_t shooter_count_ro(const Projectile& proj, const EntityRegistry& registry, 
 /// desired target).
 bool attack_ordered(const Unit& owner) {
     const auto& queue = owner.command_queue();
-    return !queue.empty() && queue.front().type == CommandType::Attack && queue.front().engaged;
+    return !queue.empty() && queue.front().attack_task() && queue.front().engaged;
 }
 
 const Weapon* primary_weapon(const Unit& owner) {
@@ -282,7 +282,7 @@ const Weapon* primary_weapon(const Unit& owner) {
 /// target), or 0.
 EntityId attack_order_target(const Unit& owner) {
     const auto& queue = owner.command_queue();
-    if (queue.empty() || queue.front().type != CommandType::Attack) {
+    if (queue.empty() || !queue.front().attack_task()) {
         return {};
     }
     const UnitCommand& order = queue.front();

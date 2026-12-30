@@ -1319,12 +1319,19 @@ bool Unit::end_gone_attack(lua_State* L) {
         return true;
     }
     const UnitCommand* head = command_queue_.empty() ? nullptr : &command_queue_.front();
-    if (head && head->begun && head->type == CommandType::Attack &&
-        head->command_id == attack_task_order_) {
+    if (head && head->begun && head->attack_task() && head->command_id == attack_task_order_) {
         return true;
     }
     attack_task_ = false;
     attack_task_order_ = 0;
+    if (std::exchange(overcharge_armed_, false)) {
+        if (Weapon* oc = overcharge_weapon()) {
+            oc->call_script(L, "OnDisableWeapon");
+            if (order_step_ended()) {
+                return false;
+            }
+        }
+    }
     stop_attacker(L);
     return !order_step_ended();
 }
@@ -1389,8 +1396,8 @@ bool Unit::end_gone_tasks(SimContext& ctx) {
     if (!end_gone_attack(ctx.L)) {
         return false;
     }
-    // A teleport or an OverCharge whose order was taken away unfinished.
-    if (teleporting_ || overcharge_armed_) {
+    // A teleport whose order was taken away unfinished.
+    if (teleporting_) {
         settle_interrupted_orders(ctx.L);
         if (order_step_ended()) {
             return false;
@@ -7521,17 +7528,6 @@ void Unit::settle_interrupted_orders(lua_State* L) {
     if (teleporting_ && !(head && head->type == CommandType::Teleport && head->started)) {
         teleporting_ = false;
         call_lua_method(L, "OnFailedTeleport");
-        if (order_step_ended()) {
-            return;
-        }
-        head = command_queue_.empty() ? nullptr : &command_queue_.front();
-    }
-    if (overcharge_armed_ &&
-        !(head && head->type == CommandType::Overcharge && head->started && !head->launched)) {
-        overcharge_armed_ = false;
-        // Its script switches it off once it has fired; one left on goes off.
-        if (Weapon* oc = overcharge_weapon(); oc && oc->enabled && L)
-            oc->call_script(L, "OnDisableWeapon");
     }
 }
 
@@ -7548,8 +7544,9 @@ const UnitCommand* Unit::launch_order_for(const Weapon& w) const {
     if (command_queue_.empty()) return nullptr;
     const UnitCommand& head = command_queue_.front();
     if (head.launched) return nullptr;
-    if (head.type == CommandType::Overcharge)
-        return head.started && overcharge_weapon() == &w ? &head : nullptr;
+    if (head.type == CommandType::Overcharge) {
+        return head.started && head.engaged && overcharge_weapon() == &w ? &head : nullptr;
+    }
     if (head.type != CommandType::Nuke && head.type != CommandType::Tactical) return nullptr;
     return head.in_band && launch_weapon(head.type == CommandType::Nuke) == &w ? &head : nullptr;
 }
