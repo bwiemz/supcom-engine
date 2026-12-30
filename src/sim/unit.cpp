@@ -1346,29 +1346,24 @@ bool Unit::end_gone_loading(SimContext& ctx) {
     // An AssistMove's transport picks up under it (its CUnitLoadUnits), and
     // a land unit it took boards under it.
     const bool assist = head && head->type == CommandType::AssistMove;
+    const bool ferrying = head && head->type == CommandType::Ferry;
     if (pickup_phase_ != PickupPhase::None && !(loading_head && head->target_id == entity_id()) &&
         !(reverse && head->target_id != entity_id()) &&
-        !(assist && head->assist_phase == AssistPhase::Loading)) {
+        !(assist && head->assist_phase == AssistPhase::Loading) &&
+        !(ferrying && ferry_phase_ == FerryPhase::Loading)) {
         finish_pickup(false, ctx.L);
         if (order_step_ended()) {
             return false;
         }
         head = command_queue_.empty() ? nullptr : &command_queue_.front(); // scripts ran
     }
-    if (beam_up_ticks_ > 0 &&
-        !(head && head->started &&
-          ((head->type == CommandType::TransportLoad && head->target_id != entity_id()) ||
-           (head->type == CommandType::TransportReverseLoad && head->target_id == entity_id()) ||
-           (head->type == CommandType::AssistMove && head->assigned_id)))) {
+    if (beam_up_ticks_ > 0 && !(head && head->started && runs_call(*head))) {
         abandon_beam_up(ctx.terrain, ctx.L);
         if (order_step_ended()) {
             return false;
         }
     }
-    if (!(head && head->begun &&
-          ((head->type == CommandType::TransportLoad && head->target_id != entity_id()) ||
-           (head->type == CommandType::TransportReverseLoad && head->target_id == entity_id()) ||
-           (head->type == CommandType::AssistMove && head->assigned_id)))) {
+    if (!(head && head->begun && runs_call(*head))) {
         end_call_states();
     }
     return true;
@@ -1407,6 +1402,13 @@ bool Unit::end_gone_tasks(SimContext& ctx) {
     // of its queue stops being one.
     const UnitCommand* head = command_queue_.empty() ? nullptr : &command_queue_.front();
     if (has_unit_state(UnitState::Ferrying) && !(head && head->type == CommandType::Ferry)) {
+        // A load made but not yet started (end_gone_loading ends one under way)
+        if (ferry_phase_ == FerryPhase::Loading && has_unit_state(UnitState::TransportLoading)) {
+            finish_pickup(false, ctx.L);
+            if (order_step_ended()) {
+                return false;
+            }
+        }
         set_unit_state(UnitState::Ferrying, false);
         ferry_phase_ = FerryPhase::Load;
         ferry_index_ = 0;
@@ -1416,6 +1418,7 @@ bool Unit::end_gone_tasks(SimContext& ctx) {
     if (has_unit_state(UnitState::WaitForFerry) &&
         !(head && head->type == CommandType::WaitForFerry)) {
         set_unit_state(UnitState::WaitForFerry, false);
+        set_focus_entity_id(EntityId());
     }
     // A transport's AssistMove gone from the head of its queue, or another
     // in its place not yet begun, ends its task.
@@ -1675,6 +1678,7 @@ void Unit::tick_commands(f64 dt, SimContext& ctx) {
             !static_cast<Unit*>(platform)->is_dying()) {
             tick_docked(ctx, *static_cast<Unit*>(platform));
         }
+        tick_carried_wait(registry);
         return;
     }
 

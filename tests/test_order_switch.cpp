@@ -992,7 +992,7 @@ TEST_CASE("Units sent to one ferry beacon each take a place beside it, held unti
         CHECK(off < 6.0f);
     }
     const auto waits = [](const Unit& u) {
-        return u.has_unit_state(osc::sim::UnitState::WaitForFerry);
+        return !u.command_queue().empty() && u.command_queue().front().approached;
     };
     bool held = true;
     osc::test::tick_until(

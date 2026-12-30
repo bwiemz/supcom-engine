@@ -118,7 +118,7 @@ struct Scene {
         case Wait::Built: held_tank->set_is_being_built(false); break;
         case Wait::Disabled: held_gun->enabled = true; break;
         case Wait::Aboard: held_tank->set_transport_id(EntityId()); break;
-        case Wait::Unpacking: sim.entity_registry().destroy(*beacon); return tick + 2;
+        case Wait::Unpacking: held_tank->clear_commands(); break;
         case Wait::PrimaryBusy:
         case Wait::PrimaryTaken: sim.entity_registry().destroy(*blocker); break;
         }
