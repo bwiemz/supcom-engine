@@ -1641,7 +1641,9 @@ bool compute_surface_collision_hits(const EntityRegistry& registry, const Unit& 
         thread_local std::vector<Entity*> nearby;
         registry.props_touching(lo_x, lo_z, hi_x, hi_z, nearby);
         for (const Entity* e : nearby) {
-            meet(*e);
+            if (!e->destroyed()) {
+                meet(*e);
+            }
         }
     }
     return true;
