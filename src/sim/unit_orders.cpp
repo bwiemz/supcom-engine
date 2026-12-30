@@ -967,6 +967,11 @@ void Unit::begin_order(UnitCommand& cmd, SimContext& ctx) {
     }
     if (cmd.type == CommandType::Capture || cmd.type == CommandType::WaitForFerry) {
         const Entity* target = cmd.target_id ? ctx.registry.find(cmd.target_id) : nullptr;
+        if (cmd.type == CommandType::WaitForFerry) {
+            cmd.beacon_id = cmd.target_id;
+            set_unit_state(UnitState::WaitForFerry, true);
+            set_focus_entity_id(target ? cmd.target_id : EntityId());
+        }
         if (target) {
             if (cmd.type == CommandType::Capture && target->is_unit()) {
                 (void)static_cast<const Unit*>(target)->pick_target_point(
@@ -1412,7 +1417,7 @@ bool Unit::walks_for(const UnitCommand& cmd, const EntityRegistry& registry) con
     case CommandType::AssistMove:
         return cmd.assist_phase == AssistPhase::Walking && !cmd.assigned_id;
     case CommandType::WaitForFerry:
-        return !has_unit_state(UnitState::WaitForFerry) && !cmd.assigned_id && navigator_.busy();
+        return cmd.goal_prepared && !cmd.approached && navigator_.busy();
     case CommandType::Guard: {
         const Entity* ward = cmd.target_id ? registry.find(cmd.target_id) : nullptr;
         return ward && !ward->destroyed() && ward->is_unit() && cmd.goal_prepared &&
@@ -4420,7 +4425,20 @@ EntityId Unit::awaited_transport() const {
     if (head.type == CommandType::TransportReverseLoad && head.target_id == entity_id()) {
         return head.assigned_id;
     }
+    if (head.type == CommandType::WaitForFerry && head.engaged) {
+        return head.assigned_id;
+    }
     return head.type == CommandType::AssistMove ? head.assigned_id : EntityId{};
+}
+
+bool Unit::runs_call(const UnitCommand& head) const {
+    switch (head.type) {
+    case CommandType::TransportLoad: return head.target_id != entity_id();
+    case CommandType::TransportReverseLoad: return head.target_id == entity_id();
+    case CommandType::AssistMove: return static_cast<bool>(head.assigned_id);
+    case CommandType::WaitForFerry: return head.engaged && head.assigned_id;
+    default: return false;
+    }
 }
 
 bool Unit::reverse_load_makes_task(const UnitCommand& cmd, EntityRegistry& registry) const {
@@ -4830,11 +4848,23 @@ OrderStep Unit::order_call_transport(UnitCommand& cmd, SimContext& ctx) {
     // Scripts run on the way (the beam, the attach) may clear the queue (and
     // cmd with it) or replace it: the order goes only if it is still the head.
     const u32 order_id = cmd.command_id;
+    const bool ferried = cmd.type == CommandType::WaitForFerry;
     const auto finish_order = [&] {
         end_call_states();
-        if (!command_queue_.empty() && &command_queue_.front() == &cmd &&
-            command_queue_.front().command_id == order_id)
-            command_queue_.pop_front();
+        if (command_queue_.empty() || &command_queue_.front() != &cmd ||
+            command_queue_.front().command_id != order_id) {
+            return OrderStep::Next;
+        }
+        if (ferried) {
+            cmd.assigned_id = EntityId();
+            cmd.task_wait = kTaskRetryTicks;
+            if (transport_id_) {
+                return OrderStep::Hold;
+            }
+            end_ferry_wait();
+            return OrderStep::Next;
+        }
+        command_queue_.pop_front();
         return OrderStep::Next;
     };
     const auto end = [&] {
@@ -4864,7 +4894,7 @@ OrderStep Unit::order_call_transport(UnitCommand& cmd, SimContext& ctx) {
     }
     const bool assist = cmd.type == CommandType::AssistMove;
     const bool reverse = cmd.type == CommandType::TransportReverseLoad;
-    const EntityId called = assist || reverse ? cmd.assigned_id : cmd.target_id;
+    const EntityId called = assist || reverse || ferried ? cmd.assigned_id : cmd.target_id;
     if (!called || transport_id_ || dying_) {
         return end();
     }
@@ -5489,70 +5519,109 @@ OrderStep Unit::order_ferry(UnitCommand& cmd, SimContext& ctx) {
         return is_air_unit() ? !reach_land_goal(home, ctx) : ferry_fly(ctx, home);
     };
 
-    if (ferry_phase_ == FerryPhase::Load) {
-        static const CategoryName kLand{"LAND"};
-        static const CategoryName kCommand{"COMMAND"};
-        static const CategoryName kCanTransportCommander{"CANTRANSPORTCOMMANDER"};
-        // The army's land units waiting at the beacon, as many as it
-        // has room for, board it; with none left and cargo aboard, it
-        // sets out. Meanwhile it keeps to the beacon.
-        // Room is what the slots would still hold with those already
-        // boarding aboard (M206l): a trial copy takes their slots, then each
-        // new unit's that fits. A transport without attach points counts
-        // its Class1Capacity (0: no limit).
-        const TransportSlots* slots = transport_slots();
-        std::optional<TransportSlots> trial;
-        if (slots && slots->has_points()) {
-            trial.emplace(*slots);
-        }
-        i32 boarding = 0;
-        registry.for_each_army_unit(army(), [&](const Unit& u) {
-            if (u.destroyed() || u.is_dying() || u.transport_id() || u.command_queue().empty()) {
-                return;
-            }
-            const UnitCommand& wait = u.command_queue().front();
-            if (wait.type == CommandType::WaitForFerry && wait.assigned_id == entity_id()) {
-                ++boarding;
-                if (trial) {
-                    (void)trial->assign(u.entity_id(), u.transport_class(),
-                                        u.transport_attach_bone());
-                }
-            }
-        });
-        i32 room = trial ? std::numeric_limits<i32>::max()
-                   : transport_capacity() > 0
-                       ? transport_capacity() - static_cast<i32>(cargo_ids().size()) - boarding
-                       : std::numeric_limits<i32>::max();
-        if (room > 0) {
-            registry.for_each_army_unit(army(), [&](Unit& u) {
-                if (room <= 0 || u.destroyed() || u.is_dying() || u.transport_id() ||
-                    u.command_queue().empty() || !u.has_category(kLand) ||
-                    !u.has_unit_state(UnitState::WaitForFerry)) {
-                    return;
-                }
-                if (u.has_category(kCommand) && !has_category(kCanTransportCommander)) return;
-                const UnitCommand& wait = u.command_queue().front();
-                if (wait.type != CommandType::WaitForFerry || wait.target_id != beacon_id ||
-                    wait.assigned_id) {
-                    return;
-                }
-                if (trial &&
-                    !trial->assign(u.entity_id(), u.transport_class(), u.transport_attach_bone()))
-                    return;
-                u.board_ferry(entity_id());
-                --room;
-                ++boarding;
-            });
-        }
-        if (boarding == 0 && !cargo_ids().empty()) {
-            end_land_goal(ctx.sim, true);
-            ferry_phase_ = FerryPhase::Out;
-            ferry_index_ = 1;
-            ferry_leg_set_ = false;
-        } else {
-            to_beacon();
+    if (ferry_phase_ == FerryPhase::Home) {
+        if (ferry_fly(ctx, home)) {
             return OrderStep::Hold;
         }
+        ferry_phase_ = FerryPhase::Load;
+        cmd.task_wait = 0;
+    }
+    if (ferry_phase_ == FerryPhase::Loading) {
+        // Its CUnitLoadUnits for the units waiting for it
+        if (pickup_phase_ == PickupPhase::None) {
+            // DoTask, on the load's first tick
+            std::vector<Unit*> pickups;
+            const std::vector<EntityId> requested =
+                transport_cold_ ? std::exchange(transport_cold_->load_requested, {})
+                                : std::vector<EntityId>{};
+            for (const EntityId id : requested) {
+                Unit* u = live_unit(registry, id);
+                if (u && !u->is_dying() && !u->transport_id() && !u->parent_entity_id() &&
+                    !u->has_unit_state(UnitState::WaitingForTransport) &&
+                    !live_unit(registry, u->assigned_ferry())) {
+                    pickups.push_back(u);
+                }
+            }
+            if (!begin_pickup(pickups, false, ctx.L)) {
+                return OrderStep::Gone;
+            }
+            if (!still_heads(cmd, order_id)) {
+                finish_pickup(false, ctx.L);
+                return order_step_ended() ? OrderStep::Gone : OrderStep::Next;
+            }
+            for (const EntityId id : pickup_ids()) {
+                Unit* u = live_unit(registry, id);
+                if (!u || u->command_queue_.empty() ||
+                    u->command_queue_.front().type != CommandType::WaitForFerry) {
+                    continue;
+                }
+                u->command_queue_.front().assigned_id = entity_id();
+                if (u->has_unit_state(UnitState::WaitForFerry) &&
+                    !u->has_unit_state(UnitState::TransportLoading)) {
+                    u->abort_move();
+                }
+            }
+            if (pickup_ids().empty()) {
+                finish_pickup(false, ctx.L);
+                if (order_step_ended()) {
+                    return OrderStep::Gone;
+                }
+                ferry_phase_ = FerryPhase::Load;
+                return OrderStep::Hold;
+            }
+        }
+        switch (pickup_step(ctx)) {
+        case PickupStep::Running: return OrderStep::Hold;
+        case PickupStep::Gone: return OrderStep::Gone;
+        case PickupStep::Done: break;
+        }
+        if (!still_heads(cmd, order_id)) {
+            return OrderStep::Next;
+        }
+        ferry_phase_ = FerryPhase::Load;
+        cmd.task_wait = 0;
+    }
+    if (ferry_phase_ == FerryPhase::Load) {
+        // CUnitFerryTask's Preparing; its move to the beacon runs over it
+        const bool going = ferry_leg_set_ && to_beacon();
+        if (!going) {
+            ferry_leg_set_ = false;
+        }
+        if (cmd.task_wait > 0) {
+            --cmd.task_wait;
+        }
+        if (going || cmd.task_wait > 0) {
+            return OrderStep::Hold;
+        }
+        const std::vector<EntityId> waiting = ferry_waiting(beacon_id, ctx);
+        if (!waiting.empty()) {
+            // CUnitLoadUnits' constructor
+            set_unit_state(UnitState::TransportLoading, true);
+            call_lua_method(ctx.L, "OnStartTransportLoading");
+            if (order_step_ended() || dying_) {
+                return OrderStep::Gone;
+            }
+            if (!still_heads(cmd, order_id)) {
+                finish_pickup(false, ctx.L);
+                return order_step_ended() ? OrderStep::Gone : OrderStep::Next;
+            }
+            ensure_transport_cold().load_requested = waiting;
+            ferry_phase_ = FerryPhase::Loading;
+            return OrderStep::Hold;
+        }
+        if (cargo_ids().empty()) {
+            if (is_air_unit() && layer_enum() == UnitLayer::Air) {
+                ferry_leg_set_ = true;
+                to_beacon();
+            }
+            cmd.task_wait = kTaskRetryTicks;
+            return OrderStep::Hold;
+        }
+        end_land_goal(ctx.sim, true);
+        ferry_phase_ = FerryPhase::Out;
+        ferry_index_ = 1;
+        ferry_leg_set_ = false;
+        return OrderStep::Hold;
     }
     if (ferry_phase_ == FerryPhase::Out) {
         // Out along the waypoints, then to the drop-off.
@@ -5600,62 +5669,77 @@ OrderStep Unit::order_ferry(UnitCommand& cmd, SimContext& ctx) {
         }
         return OrderStep::Hold;
     }
-    if (!to_beacon()) {
-        ferry_phase_ = FerryPhase::Load;
-        ferry_index_ = 0;
+    // ResumeFerryRoute
+    ferry_phase_ = FerryPhase::Load;
+    ferry_index_ = 0;
+    cmd.task_wait = 0;
+    const f32 hx = position().x - home.x;
+    const f32 hz = position().z - home.z;
+    if (layer_enum() == UnitLayer::Land &&
+        !(std::sqrt(hx * hx + hz * hz) > start_turn_distance())) {
+        return OrderStep::Hold;
+    }
+    if (ferry_waiting(beacon_id, ctx).empty()) {
+        ferry_leg_set_ = true;
+        to_beacon();
+    } else {
+        ferry_phase_ = FerryPhase::Home;
+        ferry_leg_set_ = false;
+        ferry_fly(ctx, home);
     }
     return OrderStep::Hold;
 }
 
+std::vector<EntityId> Unit::ferry_waiting(EntityId beacon_id, SimContext& ctx) {
+    // CUnitFerryTask::FilterTransportableUnits
+    static const CategoryName kLand{"LAND"};
+    static const CategoryName kCommand{"COMMAND"};
+    static const CategoryName kCanTransportCommander{"CANTRANSPORTCOMMANDER"};
+    std::vector<EntityId> waiting;
+    ctx.registry.for_each_army_unit(army(), [&](Unit& u) {
+        if (u.destroyed() || u.is_dying() || u.is_being_built() || !u.has_category(kLand) ||
+            !u.has_unit_state(UnitState::WaitForFerry) ||
+            live_unit(ctx.registry, u.assigned_ferry()) ||
+            u.has_unit_state(UnitState::WaitingForTransport) || u.transport_id()) {
+            return;
+        }
+        if (u.has_category(kCommand) && !has_category(kCanTransportCommander)) {
+            return;
+        }
+        if (!transport_can_carry(u) || !transport_has_space_for(u)) {
+            return;
+        }
+        if (u.command_queue_.empty() || u.command_queue_.front().beacon_id != beacon_id) {
+            return;
+        }
+        waiting.push_back(u.entity_id());
+    });
+    return waiting;
+}
+
 OrderStep Unit::order_wait_for_ferry(UnitCommand& cmd, SimContext& ctx) {
-    auto& registry = ctx.registry;
-    auto* L = ctx.L;
-    // Waiting for a ferry (Moho's CUnitWaitForFerryTask): walk to a place
-    // beside the beacon and wait there. A ferry with room takes the unit
-    // (assigned_id), and it boards as for a load order.
-    const Entity* beacon = registry.find(cmd.target_id);
-    if (!beacon || beacon->destroyed()) {
-        set_unit_state(UnitState::WaitForFerry, false);
-        release_navigator(); // its walk to the beacon ends too
-        free_order_reservation(ctx.sim);
-        command_queue_.pop_front();
-        return OrderStep::Next;
-    }
-    if (cmd.assigned_id) {
-        Entity* e = registry.find(cmd.assigned_id);
-        auto* ferry = e && !e->destroyed() && e->is_unit() ? static_cast<Unit*>(e) : nullptr;
-        const bool ferrying_here = ferry && !ferry->is_dying() && !ferry->command_queue().empty() &&
-                                   ferry->command_queue().front().type == CommandType::Ferry &&
-                                   ferry->command_queue().front().beacon_id == cmd.target_id;
-        if (!ferrying_here) {
-            cmd.assigned_id = EntityId();
-        } else {
-            constexpr f32 load_range = 5.0f;
-            const f32 ldx = ferry->position().x - position().x;
-            const f32 ldz = ferry->position().z - position().z;
-            if (ldx * ldx + ldz * ldz <= load_range * load_range) {
-                abort_move();
-                set_unit_state(UnitState::WaitForFerry, false);
-                const u32 order_id = cmd.command_id;
-                attach_to_transport(ferry, registry, L);
-                if (order_step_ended()) {
-                    return OrderStep::Gone;
-                }
-                finish_order(cmd, order_id);
-                return OrderStep::Next;
-            }
-            const Vector3 heading = navigator_.goal();
-            if (!navigator_.is_moving() || std::abs(heading.x - ferry->position().x) > 1.0f ||
-                std::abs(heading.z - ferry->position().z) > 1.0f) {
-                set_path_goal(ferry->position(), ctx);
-            }
-            nav_update();
+    // CUnitWaitForFerryTask runs once the move or the call over it is over, and at its looks
+    if (cmd.goal_prepared && !cmd.approached) {
+        approach_update(ctx);
+        if (navigator_.busy()) {
+            return OrderStep::Hold;
+        }
+    } else if (cmd.engaged && cmd.assigned_id) {
+        return order_call_transport(cmd, ctx);
+    } else if (cmd.task_wait > 0) {
+        --cmd.task_wait;
+        if (cmd.task_wait > 0) {
             return OrderStep::Hold;
         }
     }
+    // The beacon it was given, whatever its order is dragged to (mFerryUnit)
+    const Entity* beacon = ctx.registry.find(cmd.beacon_id);
+    if (!beacon || beacon->destroyed()) {
+        end_ferry_wait();
+        return OrderStep::Next;
+    }
     if (!cmd.goal_prepared) {
-        // CUnitWaitForFerryTask's Preparing
-        set_unit_state(UnitState::WaitForFerry, false);
+        // Preparing
         cmd.goal_prepared = true;
         cmd.prepared_goal = beacon->position();
         if (ctx.sim && ctx.terrain && beacon->is_unit()) {
@@ -5664,17 +5748,63 @@ OrderStep Unit::order_wait_for_ferry(UnitCommand& cmd, SimContext& ctx) {
         }
         set_task_goal(cmd.prepared_goal, ctx);
         stage_orders();
-    }
-    if (!has_unit_state(UnitState::WaitForFerry)) {
         approach_update(ctx);
-        if (navigator_.busy()) {
+        return OrderStep::Hold;
+    }
+    if (!cmd.approached) {
+        // Waiting
+        free_order_reservation(ctx.sim);
+        cmd.approached = true;
+    }
+    if (!cmd.engaged) {
+        // Starting
+        static const CategoryName kTransportation{"TRANSPORTATION"};
+        const Unit* ferry = live_unit(ctx.registry, cmd.assigned_id);
+        if (!ferry || !ferry->has_category(kTransportation) || transport_id_) {
+            cmd.task_wait = kTaskRetryTicks;
             return OrderStep::Hold;
         }
-        free_order_reservation(ctx.sim);
-        set_unit_state(UnitState::WaitForFerry, true);
+        // NewCallTransportCommand: CUnitCallTransport's constructor starts a waiting unit's call
+        // at its Waiting state
+        cmd.engaged = true;
+        cmd.prepared = true;
+        cmd.task_wait = 0;
+        set_unit_state(UnitState::TransportLoading, true);
+        return OrderStep::Hold;
     }
-    release_navigator();
-    return OrderStep::Hold;
+    // Processing
+    if (transport_id_) {
+        cmd.task_wait = kTaskRetryTicks;
+        return OrderStep::Hold;
+    }
+    end_ferry_wait();
+    return OrderStep::Next;
+}
+
+void Unit::tick_carried_wait(EntityRegistry& registry) {
+    if (command_queue_.empty() || command_queue_.front().type != CommandType::WaitForFerry) {
+        return;
+    }
+    UnitCommand& wait = command_queue_.front();
+    if (!wait.engaged || wait.assigned_id) {
+        return;
+    }
+    --wait.task_wait;
+    if (wait.task_wait > 0) {
+        return;
+    }
+    wait.task_wait = kTaskRetryTicks;
+    const Entity* beacon = registry.find(wait.beacon_id);
+    if (!beacon || beacon->destroyed()) {
+        end_ferry_wait();
+    }
+}
+
+void Unit::end_ferry_wait() {
+    // ~CUnitWaitForFerryTask
+    set_unit_state(UnitState::WaitForFerry, false);
+    set_focus_entity_id(EntityId());
+    command_queue_.pop_front();
 }
 
 } // namespace osc::sim

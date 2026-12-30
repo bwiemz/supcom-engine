@@ -1198,11 +1198,11 @@ public:
     }
 
     // Command queue
-    /// A ferry takes this unit, waiting at its beacon (its head order a
-    /// WaitForFerry): it boards that ferry.
-    void board_ferry(EntityId ferry_id) {
-        if (!command_queue_.empty() && command_queue_.front().type == CommandType::WaitForFerry)
-            command_queue_.front().assigned_id = ferry_id;
+    /// The ferry its WaitForFerry order has been given (Moho's GetFerryUnit), if any.
+    EntityId assigned_ferry() const {
+        return !command_queue_.empty() && command_queue_.front().type == CommandType::WaitForFerry
+                   ? command_queue_.front().assigned_id
+                   : EntityId{};
     }
     const StableQueue<UnitCommand>& command_queue() const { return command_queue_.items(); }
     /// The unit this one guards (GetGuardedUnit): its current order's
@@ -2635,8 +2635,10 @@ public:
     /// Whether the unit's head order calls that transport (awaited_transport).
     bool calls_transport(EntityId transport_id) const;
     /// The transport its head order calls: a load order's target, or the
-    /// transport that took it for its AssistMove; 0 for none.
+    /// transport that took it for its AssistMove or its wait for a ferry; 0 for none.
     EntityId awaited_transport() const;
+    /// Whether order `head` runs a CUnitCallTransport for its unit.
+    bool runs_call(const UnitCommand& head) const;
     /// The transport it walks to or waits at (Moho's UNITSTATE_WaitingForTransport, and its
     /// focus); 0 for none.
     EntityId waits_for_transport() const {
@@ -3592,6 +3594,12 @@ private:
     OrderStep order_ferry(UnitCommand& cmd, SimContext& ctx);
     /// Wait at a beacon until a ferry takes the unit, then board it.
     OrderStep order_wait_for_ferry(UnitCommand& cmd, SimContext& ctx);
+    /// Its WaitForFerry order at the head of its queue ends.
+    void end_ferry_wait();
+    /// A tick of its WaitForFerry order while a ferry carries it.
+    void tick_carried_wait(EntityRegistry& registry);
+    /// The army's units waiting at beacon `beacon_id` that this ferry may take.
+    std::vector<EntityId> ferry_waiting(EntityId beacon_id, SimContext& ctx);
 
     void on_command_added(const UnitCommand& cmd, bool front_changed);
     void on_command_removed(u32 cmd_id, CommandType type, bool front_changed);
@@ -3665,7 +3673,7 @@ private:
     /// A transport's pickup (M206m).
     enum class PickupPhase : u8 { None, Holding, Flying, Landing, Waiting };
     /// A ferry's cycle (M206f, Moho's CUnitFerryTask).
-    enum class FerryPhase : u8 { Load, Out, Unload, Back };
+    enum class FerryPhase : u8 { Load, Out, Unload, Back, Loading, Home };
     /// Diving and surfacing (M206o).
     enum class VertMotion : u8 { None, Down, Up };
     /// Vertical motion event (1 byte vs 32 B std::string).

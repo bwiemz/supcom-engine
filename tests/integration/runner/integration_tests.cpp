@@ -17710,6 +17710,10 @@ void test_ferry(TestContext& ctx) {
                         return t:IsUnitState('WaitForFerry') and __osc_from(t, 610, 100) <= 5 end) then
                     g.waited = GetGameTick()
                 end
+                if not g.called and __osc_all(g.tanks, function(t) return t:IsUnitState('TransportLoading') end) then
+                    g.called = GetGameTick()
+                    g.called_away = __osc_all(g.tanks, function(t) return __osc_from(t, 610, 100) > 5 end)
+                end
                 if not g.boarded and __osc_all(g.tanks, function(t) return t:IsUnitState('Attached') end) then
                     g.boarded = GetGameTick()
                 end
@@ -17778,8 +17782,9 @@ void test_ferry(TestContext& ctx) {
         end
     )");
 
-    // A tank that comes later goes on the next trip: the first trip's tanks
-    // stand at the drop-off, so its unload settles a ring out from it.
+    // A tank that comes later goes on the next trip: the ferry, back at its
+    // beacon, takes it on its way there. The first trip's tanks stand at the
+    // drop-off, so its unload settles a ring out from it.
     lua_check("setup: a latecomer", R"(
         __osc_late = {__osc_spawn('uel0201', 'ARMY_1', 585, 98)}
         IssueTransportLoad(__osc_late, __osc_beacon)
@@ -17787,12 +17792,13 @@ void test_ferry(TestContext& ctx) {
     )");
     tick_until([&] { run(1); }, "the ferry sets the latecomer down", 800,
                [&] { return lua_true(ctx.lua_state, "__osc_groups.late.dropped"); });
-    lua_check("Test 5: a unit that comes later goes on the next trip", R"(
+    lua_check("Test 5: a unit that comes later goes on the next trip, taken on its way", R"(
         local g = __osc_groups.late
-        if not (g.waited and g.boarded and g.dropped) then
-            error(string.format('waited %s, boarded %s, dropped %s', tostring(g.waited),
+        if not (g.called and g.boarded and g.dropped) then
+            error(string.format('called %s, boarded %s, dropped %s', tostring(g.called),
                                 tostring(g.boarded), tostring(g.dropped)))
         end
+        if not g.called_away then error('it called the ferry at the beacon') end
         for _, f in __osc_first do
             local p = f:GetPosition()
             if __osc_from(__osc_late[1], p[1], p[3]) < 1 then
