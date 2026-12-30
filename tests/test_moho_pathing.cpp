@@ -2354,3 +2354,28 @@ TEST_CASE("A ferry order that ends for want of a beacon stops its transport",
     CHECK((carrier.position().x > at.x) == moving);
     CHECK_FALSE(carrier.moved_last_tick());
 }
+
+TEST_CASE("A unit whose teleport is called off stands on the ground again",
+          "[moho_pathing][orders]") {
+    const bool teleported = GENERATE(true, false);
+    INFO((teleported ? "teleport called off" : "no teleport"));
+    World w(true);
+    REQUIRE(w.state.do_string("Plain.OnTeleportUnit = function() end").ok());
+    Unit& tank = *w.make("tank", 20.5f, 20.5f);
+    for (int t = 0; t < 3; ++t) {
+        w.sim.tick();
+    }
+    const f32 ground = tank.position().y;
+    if (teleported) {
+        tank.push_command(order(osc::sim::CommandType::Teleport, 100.5f, 100.5f), true);
+        w.sim.tick();
+        REQUIRE(tank.teleporting());
+    }
+    tank.set_position({20.5f, ground + 1.0f, 20.5f});
+    tank.clear_commands();
+    for (int t = 0; t < 3; ++t) {
+        w.sim.tick();
+    }
+    CHECK_FALSE(tank.teleporting());
+    CHECK((tank.position().y == ground) == teleported);
+}

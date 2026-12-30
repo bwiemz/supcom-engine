@@ -2155,15 +2155,14 @@ void Unit::take_step(f64 dt, SimContext& ctx, bool known_stationary) {
     if (!in_registry()) {
         return;
     }
-    if (structure_cold_ && (on_water_path() || (!meets && pending_position().x == from.x &&
-                                                pending_position().z == from.z))) {
+    const bool crossed = crossing != 0.0f || in_layer_transition();
+    if (structure_cold_ && keeps_raised_platform(meets, crossed, from)) {
         structure_cold_->raised_platform_id = structure_cold_->last_raised_platform_id;
     }
     if (goes_on && ctx.sim) {
         tick_hover(ctx.terrain, ctx.sim->tick_count(), ctx.sim->random(), ctx.sim->moho_pathing(),
                    meets);
     }
-    const bool crossed = crossing != 0.0f || in_layer_transition();
     if (crossed) {
         set_motion_step(motion_fx_ ? motion_fx_->layer_transition_step
                                    : Vector3{}); // its velocity, kept while it crosses
@@ -3115,6 +3114,7 @@ void Unit::end_transport_tasks(SimContext& ctx) {
         }
     }
     if (std::exchange(teleporting_, false)) {
+        surface_collision_ = true;
         call_lua_method(ctx.L, "OnFailedTeleport");
     }
 }
@@ -5073,7 +5073,7 @@ bool Unit::coast_moho(const map::Terrain* terrain) {
         if (const StepPrepass* pre = g_step_prepass;
             pre && pre->unit == this && pre->has_coast_moho && pre->terrain_epoch &&
             *pre->terrain_epoch == pre->snapshot_terrain_epoch && !turned_in_place_ &&
-            pre->snapshot_snaps_to_ground == snaps_to_ground() &&
+            !in_teleport_state() && pre->snapshot_snaps_to_ground == snaps_to_ground() &&
             unit_same_f32(pre->coast_accel_mult, accel_mult_) &&
             pre->coast_platform == active_raised_platform_id() &&
             unit_same_vec3(pre->snapshot_motion_vel, v) &&
@@ -5095,7 +5095,9 @@ bool Unit::coast_moho(const map::Terrain* terrain) {
     motion_pos_ = {p.x, p.y + v.y, p.z}; // where it coasted to, before the ground snap
     const f32 heading = quat_yaw(pending_orientation());
     ground_speed_ = (v.x * osc::dmath::sin(heading) + v.z * osc::dmath::cos(heading)) * 10.0f;
-    if (terrain && !is_hover()) {
+    if (terrain && !is_hover() && in_teleport_state() && !surface_collision_) {
+        set_position(motion_pos_);
+    } else if (terrain && !is_hover()) {
         stand_on_ground(terrain, p, pending_orientation(), false);
     } else {
         set_position(p);
@@ -5410,7 +5412,7 @@ void Unit::tick_hover(const map::Terrain* terrain, u32 tick, SimRandom& random, 
     fx.wobble_offset.y = fx.wobble_offset.y * 0.98f + fx.wobble_velocity.y;
     fx.wobble_offset.z = fx.wobble_offset.z * 0.98f + fx.wobble_velocity.z;
 
-    if (terrain && (!teleporting_ || surface_collision)) {
+    if (terrain && (!in_teleport_state() || surface_collision)) {
         // With Moho pathing the tilt is left for MoveTo to normalize, once, after it.
         stand_on_ground(terrain, pending_position(), pending_orientation(), !moho);
     }
@@ -5447,6 +5449,20 @@ const Unit* Unit::raised_platform() const {
 EntityId Unit::active_raised_platform_id() const {
     const Unit* rp = raised_platform();
     return (rp && !rp->is_dying()) ? rp->entity_id() : EntityId{};
+}
+
+bool Unit::keeps_raised_platform(bool meets, bool crossed, const Vector3& from) const {
+    if (on_water_path()) {
+        return true;
+    }
+    if (snaps_to_ground() && (crossed || immobile_ || is_stunned())) {
+        return true;
+    }
+    if (snaps_to_ground() && common_move_ != CommonMove::None) {
+        return !meets &&
+               (common_move_ == CommonMove::Stood || (!is_hover() && in_teleport_state()));
+    }
+    return !meets && pending_position().x == from.x && pending_position().z == from.z;
 }
 
 void Unit::find_raised_platform() {
@@ -7560,6 +7576,7 @@ void Unit::settle_interrupted_orders(lua_State* L) {
     const UnitCommand* head = command_queue_.empty() ? nullptr : &command_queue_.front();
     if (teleporting_ && !(head && head->type == CommandType::Teleport && head->started)) {
         teleporting_ = false;
+        surface_collision_ = true;
         call_lua_method(L, "OnFailedTeleport");
     }
 }

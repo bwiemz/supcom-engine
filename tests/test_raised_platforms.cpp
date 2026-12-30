@@ -1,5 +1,6 @@
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include "blueprints/blueprint_store.hpp"
 #include "blueprints/footprint.hpp"
@@ -241,6 +242,97 @@ TEST_CASE("A hover unit stands on the deck its box met where it stood before its
         was = x;
     }
     CHECK(crossed);
+}
+
+namespace {
+
+Unit* turner(SimState& sim, f32 x, f32 z, const char* motion) {
+    Unit* u = tank(sim, x, z, motion);
+    u->navigator().set_sim_state(&sim, u);
+    Unit::Drive drive;
+    drive.max_accel = 50.0f;
+    drive.max_brake = 50.0f;
+    drive.turn_rate = 12.0f;
+    drive.turn_degrees = 720.0f;
+    u->set_drive(drive);
+    return u;
+}
+
+} // namespace
+
+TEST_CASE("A unit on the land or hovering looks its deck up as it turns in place, not as it stands",
+          "[platforms]") {
+    const auto [motion, turns] = GENERATE(table<const char*, bool>({{"RULEUMT_Land", true},
+                                                                    {"RULEUMT_Land", false},
+                                                                    {"RULEUMT_Hover", true},
+                                                                    {"RULEUMT_Hover", false}}));
+    INFO(motion << (turns ? ", turning" : ", standing"));
+    LuaGuard g;
+    SimState sim(g.L, nullptr);
+    flat(sim);
+    const Unit* f = factory(sim, 64.0f, 64.0f);
+    Unit* u = turner(sim, 64.0f, 64.5f, motion);
+    for (int t = 0; t < 3; ++t) {
+        sim.tick();
+    }
+    REQUIRE(u->raised_platform() == f);
+    u->set_raised_platform_candidates({});
+    if (turns) {
+        u->set_attack_facing({1.0f, 0.0f, 0.0f});
+    }
+    int turning = 0;
+    for (int t = 0; t < 5; ++t) {
+        sim.tick();
+        turning += u->turned_in_place() ? 1 : 0;
+    }
+    CHECK((turning > 0) == turns);
+    CHECK((u->raised_platform() == nullptr) == turns);
+}
+
+TEST_CASE("Teleporting, a unit on the land keeps its deck as it turns in place; hovering, it "
+          "looks it up",
+          "[platforms]") {
+    const auto [motion, teleporting] = GENERATE(table<const char*, bool>(
+        {{"RULEUMT_Land", true}, {"RULEUMT_Land", false}, {"RULEUMT_Hover", true}}));
+    INFO(motion << (teleporting ? ", teleporting" : ""));
+    LuaGuard g;
+    SimState sim(g.L, nullptr);
+    flat(sim);
+    const Unit* f = factory(sim, 64.0f, 64.0f);
+    Unit* u = turner(sim, 64.0f, 64.5f, motion);
+    for (int t = 0; t < 3; ++t) {
+        sim.tick();
+    }
+    REQUIRE(u->raised_platform() == f);
+    u->set_raised_platform_candidates({});
+    u->set_unit_state(osc::sim::UnitState::Teleporting, teleporting);
+    u->set_attack_facing({1.0f, 0.0f, 0.0f});
+    int turning = 0;
+    for (int t = 0; t < 5; ++t) {
+        sim.tick();
+        turning += u->turned_in_place() ? 1 : 0;
+    }
+    REQUIRE(turning > 0);
+    CHECK((u->raised_platform() == f) == (teleporting && std::strcmp(motion, "RULEUMT_Land") == 0));
+}
+
+TEST_CASE("Teleporting, a unit coasting on the land isn't stood on the ground", "[platforms]") {
+    const bool teleporting = GENERATE(true, false);
+    INFO((teleporting ? "teleporting" : "not teleporting"));
+    LuaGuard g;
+    SimState sim(g.L, nullptr);
+    flat(sim);
+    Unit* u = turner(sim, 40.0f, 40.0f, "RULEUMT_Land");
+    for (int t = 0; t < 3; ++t) {
+        sim.tick();
+    }
+    REQUIRE(u->position().y == kGround);
+    u->set_unit_state(osc::sim::UnitState::Teleporting, teleporting);
+    u->set_position({40.0f, kGround + 1.0f, 40.0f});
+    u->set_motion_velocity({0.3f, 0.0f, 0.0f});
+    sim.tick();
+    CHECK(u->position().x != 40.0f);
+    CHECK((u->position().y == kGround + 1.0f) == teleporting);
 }
 
 TEST_CASE("A unit stands on no mobile unit's deck", "[platforms]") {

@@ -2208,6 +2208,9 @@ public:
     }
     /// Moho's CUnitMotion::FindIntersectingRaisedPlatform, from where it stood before its move.
     void find_raised_platform();
+    /// Whether its motion keeps the platform it had: CalcMoveLand looks it up after a move (not
+    /// while teleporting) or on a surface collision, CalcMoveHover after a move or on one.
+    bool keeps_raised_platform(bool meets, bool crossed, const Vector3& from) const;
     /// Physics.LayerChangeOffsetHeight: how far above (+) or below (-) the
     /// water's surface the ground must lie for it to count as under water.
     f32 layer_change_offset() const { return layer_change_offset_; }
@@ -2279,6 +2282,11 @@ public:
     /// mTorque): drawn as it starts to fall.
     const Vector3& tumble_torque() const { return tumble_torque_; }
     bool teleporting() const { return teleporting_; }
+    /// UNITSTATE_Teleporting: Moho's beam-up sets it, and its teleport task, whose part here is
+    /// `teleporting_`.
+    bool in_teleport_state() const {
+        return teleporting_ || has_unit_state(UnitState::Teleporting);
+    }
 
     // Misc flags
     EntityId creator_id() const { return creator_id_; }
