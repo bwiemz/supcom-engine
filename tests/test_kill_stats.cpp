@@ -9,6 +9,7 @@
 #include "map/terrain.hpp"
 #include "sim/army_brain.hpp"
 #include "sim/projectile.hpp"
+#include "sim/prop.hpp"
 #include "sim/sim_state.hpp"
 #include "sim/unit.hpp"
 
@@ -429,4 +430,24 @@ TEST_CASE("GetParent answers what an entity is attached to, its transport for a 
         REQUIRE(w.run("shot:AttachTo(u, -1)"));
         CHECK(w.run("assert(shot:GetParent() == u)"));
     }
+}
+
+TEST_CASE("A prop's Kill hands it to its OnKilled each time until its destruction is carried out",
+          "[kill][props]") {
+    const bool queued = GENERATE(false, true);
+    CAPTURE(queued);
+    DeathWorld w;
+    auto owned = std::make_unique<osc::sim::Prop>();
+    owned->set_position({40, 10, 60});
+    w.script("p", *owned, "prop_methods");
+    w.sim.entity_registry().register_entity(std::move(owned));
+    REQUIRE(w.run("function p:OnKilled() table.insert(heard, 'p killed') self:Destroy() end"));
+    if (queued) {
+        REQUIRE(w.run("p:Destroy()"));
+    }
+    REQUIRE(w.run("p:Kill() p:Kill()"));
+    CHECK(w.run("assert(heard_as_text() == 'p killed, p killed', heard_as_text())"));
+    w.sim.run_deletion_queue();
+    REQUIRE(w.run("p:Kill()"));
+    CHECK(w.run("assert(heard_as_text() == 'p killed, p killed, p destroyed', heard_as_text())"));
 }

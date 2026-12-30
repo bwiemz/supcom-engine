@@ -1562,7 +1562,9 @@ static int prop_SetMaxReclaimValues(lua_State* L) {
 // (Prop.OnKilled destroys it; a tree's dies).
 static int prop_Kill(lua_State* L) {
     auto* e = check_entity(L);
-    if (!e || e->destroyed()) return 0;
+    if (!e || e->script_destroy_notified()) {
+        return 0;
+    }
     lua_settop(L, 4);
     lua_pushstring(L, "OnKilled");
     lua_gettable(L, 1);
