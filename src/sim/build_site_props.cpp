@@ -169,7 +169,7 @@ BuildSiteProp find_build_site_prop(lua_State* L, const EntityRegistry& registry,
     const Prop* nearest = nullptr;
     f32 nearest_d2 = std::numeric_limits<f32>::infinity();
     for (const Entity* e : near) {
-        if (e->destroyed() || !e->is_prop()) {
+        if (!e->is_prop()) {
             continue;
         }
         const auto& prop = static_cast<const Prop&>(*e);

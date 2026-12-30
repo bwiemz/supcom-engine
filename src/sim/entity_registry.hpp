@@ -401,8 +401,9 @@ public:
             const_cast<void*>(static_cast<const void*>(&visit)));
     }
 
-    /// Into `out`, in ascending id order: every live prop with a collision
-    /// shape that could reach the rectangle [x0, x1] x [z0, z1].
+    /// Into `out`, in ascending id order: every prop with a collision shape
+    /// that could reach the rectangle [x0, x1] x [z0, z1], one destroyed this
+    /// tick too (it is removed at the tick's end).
     void props_touching(f32 x0, f32 z0, f32 x1, f32 z1, std::vector<Entity*>& out) const;
 
     /// Called by Entity::set_collision_shape.

@@ -1613,7 +1613,7 @@ void EntityRegistry::props_touching(f32 x0, f32 z0, f32 x1, f32 z1,
                                     std::vector<Entity*>& out) const {
     out.clear();
     const auto consider = [&](Entity& e, f32 reach) {
-        if (e.destroyed() || e.collision_shape().type == CollisionShapeType::NONE) {
+        if (e.collision_shape().type == CollisionShapeType::NONE) {
             return;
         }
         const Vector3& p = e.position();
