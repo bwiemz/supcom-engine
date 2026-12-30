@@ -394,6 +394,10 @@ struct UnitCommand {
     Vector3 prepared_for;
 };
 
+inline EntityId load_transport(const UnitCommand& c) {
+    return c.assigned_id ? c.assigned_id : c.target_id;
+}
+
 /// Moho's UNITCOMMAND number of order `c` (see the CommandType overload): an
 /// unload of chosen cargo is TransportUnloadSpecificUnits. The engine has no
 /// order Moho numbers 9 (BuildAssist: a build helped is a Repair here), 26,

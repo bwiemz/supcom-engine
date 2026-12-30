@@ -1347,7 +1347,8 @@ bool Unit::end_gone_loading(SimContext& ctx) {
     // a land unit it took boards under it.
     const bool assist = head && head->type == CommandType::AssistMove;
     const bool ferrying = head && head->type == CommandType::Ferry;
-    if (pickup_phase_ != PickupPhase::None && !(loading_head && head->target_id == entity_id()) &&
+    if (pickup_phase_ != PickupPhase::None &&
+        !(loading_head && load_transport(*head) == entity_id()) &&
         !(reverse && head->target_id != entity_id()) &&
         !(assist && head->assist_phase == AssistPhase::Loading) &&
         !(ferrying && ferry_phase_ == FerryPhase::Loading)) {
