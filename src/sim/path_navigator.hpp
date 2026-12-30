@@ -111,8 +111,9 @@ public:
     Cell current() const { return current_; }
     /// The cell it heads for now.
     Cell target() const { return target_; }
-    /// GetTargetPos: the target cell's centre for its footprint.
+    /// GetTargetPos: the target cell's centre for its footprint, on the ground there.
     f32 target_x() const;
+    f32 target_y() const;
     f32 target_z() const;
     /// The path ahead, the target first once it has one.
     std::span<const Cell> path() const { return std::span<const Cell>(path_).subspan(path_head_); }
@@ -140,6 +141,9 @@ private:
     bool can_occupy(Cell from, Cell to, const NavQueryCtx* ctx = nullptr) const;
     bool can_transition(Cell from, Cell to, NavQueryCtx* ctx = nullptr) const;
     bool can_reach_from_current(Cell to, NavQueryCtx* ctx = nullptr) const;
+    /// COORDS_ToWorldPos's height for its footprint: the seabed for one that takes it or on a
+    /// dry map, else the higher of the ground and the water's surface.
+    f32 ground_at(f32 x, f32 z) const;
     bool update_forward_probe(NavQueryCtx* ctx = nullptr);
     i32 direct_prefix_span(NavQueryCtx* ctx = nullptr);
     i32 consume_prefix(i32 count);
