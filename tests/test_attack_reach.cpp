@@ -639,3 +639,87 @@ TEST_CASE("A guard's or a patrol's fight whose target dies on the way goes on, a
         }
     }
 }
+
+namespace {
+
+/// Gives `w` a script that notes in the global `heard` its being switched on and off.
+void hear_switching(lua_State* L, Weapon& w) {
+    REQUIRE(lua_dostring(L, "heard = ''"
+                            " oc = {OnEnableWeapon = function() heard = heard .. 'on ' end,"
+                            " OnDisableWeapon = function() heard = heard .. 'off ' end}") == 0);
+    lua_pushstring(L, "oc");
+    lua_gettable(L, LUA_GLOBALSINDEX);
+    w.lua_table_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+}
+
+} // namespace
+
+TEST_CASE("An OverCharge switches its weapon on as its order starts, and once it has fired holds "
+          "9 ticks, then switches it off and lets the next order start",
+          "[attack-reach][overcharge]") {
+    for (const bool near : {true, false}) {
+        CAPTURE(near);
+        LuaGuard g;
+        SimState sim(g.L, nullptr);
+        land(sim);
+        sim.con_vars().weapon_terrain_blockage_test = false;
+        Unit* u = attacker(sim, 20.0f, 64.0f, {{10.0f, kSurface}, {10.0f, kSurface}});
+        u->weapons()[0]->enabled = false;
+        Weapon& oc = *u->weapons()[1];
+        oc.overcharge = true;
+        oc.manual_fire = true;
+        hear_switching(g.L, oc);
+        Unit* target = foe(sim, near ? 26.0f : 60.0f, 64.0f);
+        UnitCommand c;
+        c.type = CommandType::Overcharge;
+        c.target_id = target->entity_id();
+        c.target_pos = target->position();
+        u->push_command(c, true);
+        UnitCommand move;
+        move.type = CommandType::Move;
+        move.target_pos = {20.0f, 7.8f, 100.0f};
+        u->push_command(move, false);
+        sim.tick();
+        CHECK(heard(g.L) == "on ");
+        CHECK(u->attacking());
+        tick_until([&] { sim.tick(); }, "it fires", 300,
+                   [&] { return u->command_queue().front().launched; });
+        for (int t = 1; t < 9; ++t) {
+            sim.tick();
+            REQUIRE(u->command_queue().front().type == CommandType::Overcharge);
+            CHECK(u->attacking());
+        }
+        sim.tick();
+        CHECK(u->command_queue().front().type == CommandType::Move);
+        CHECK_FALSE(u->attacking());
+        CHECK(heard(g.L) == "on off ");
+    }
+}
+
+TEST_CASE("An OverCharge on an ally makes no task: the order goes, its weapon left off",
+          "[attack-reach][overcharge]") {
+    LuaGuard g;
+    SimState sim(g.L, nullptr);
+    land(sim);
+    Unit* u = attacker(sim, 20.0f, 64.0f, {{10.0f, kSurface}, {10.0f, kSurface}});
+    Weapon& oc = *u->weapons()[1];
+    oc.overcharge = true;
+    oc.manual_fire = true;
+    hear_switching(g.L, oc);
+    auto own = std::make_unique<Unit>();
+    own->set_army(0);
+    own->set_position({26.0f, 7.8f, 64.0f});
+    own->set_max_health(100.0f);
+    own->set_health(100.0f);
+    Unit* friend_unit = own.get();
+    sim.entity_registry().register_entity(std::move(own));
+    UnitCommand c;
+    c.type = CommandType::Overcharge;
+    c.target_id = friend_unit->entity_id();
+    c.target_pos = friend_unit->position();
+    u->push_command(c, true);
+    sim.tick();
+    CHECK(u->command_queue().empty());
+    CHECK(heard(g.L).empty());
+    CHECK_FALSE(u->attacking());
+}

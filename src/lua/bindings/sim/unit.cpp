@@ -288,8 +288,7 @@ static int unit_IsUnitState(lua_State* L) {
                       u->command_queue().front().type == sim::CommandType::AggressiveMove ||
                       u->command_queue().front().from_patrol);
         } else if (std::strcmp(state, "Attacking") == 0)
-            result = !u->command_queue().empty() &&
-                     u->command_queue().front().type == sim::CommandType::Attack;
+            result = !u->command_queue().empty() && u->command_queue().front().attack_task();
         else if (std::strcmp(state, "Capturing") == 0)
             result = u->is_capturing();
         else if (std::strcmp(state, "BeingCaptured") == 0)
