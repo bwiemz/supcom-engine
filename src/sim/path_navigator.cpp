@@ -108,8 +108,22 @@ f32 PathNavigator::target_x() const {
     return static_cast<f32>(target_.x) + static_cast<f32>(footprint_.size_x) * 0.5f;
 }
 
+f32 PathNavigator::target_y() const {
+    return ground_at(target_x(), target_z());
+}
+
 f32 PathNavigator::target_z() const {
     return static_cast<f32>(target_.z) + static_cast<f32>(footprint_.size_z) * 0.5f;
+}
+
+f32 PathNavigator::ground_at(f32 x, f32 z) const {
+    if (!world_.terrain) {
+        return 0.0f;
+    }
+    const map::Terrain& t = *world_.terrain;
+    const f32 ground = t.get_terrain_height(x, z);
+    const bool seabed = (footprint_.caps & blueprints::occupancy::kSeabed) != 0;
+    return seabed || !t.has_water() ? ground : std::max(t.water_elevation(), ground);
 }
 
 bool PathNavigator::cell_in_goal(Cell c) const {
@@ -170,16 +184,12 @@ bool PathNavigator::can_transition(Cell from, Cell to, NavQueryCtx* ctx) const {
 
 bool PathNavigator::can_reach_from_current(Cell to, NavQueryCtx* ctx) const {
     // Moho's CanReachCellFromCurrent: no mobile unit across the way from
-    // where the unit stands to the cell's centre (on the ground there: the
-    // seabed for a footprint that takes it or on a dry map, else the
-    // water's surface), then the cell's own transition.
+    // where the unit stands to the cell's centre on the ground there, then
+    // the cell's own transition.
     if (world_.blockers && world_.terrain) {
-        const map::Terrain& t = *world_.terrain;
         const f32 x = static_cast<f32>(to.x) + static_cast<f32>(footprint_.size_x) * 0.5f;
         const f32 z = static_cast<f32>(to.z) + static_cast<f32>(footprint_.size_z) * 0.5f;
-        const f32 ground = t.get_terrain_height(x, z);
-        const bool seabed = (footprint_.caps & blueprints::occupancy::kSeabed) != 0;
-        const f32 y = seabed || !t.has_water() ? ground : std::max(t.water_elevation(), ground);
+        const f32 y = ground_at(x, z);
         const i32 mode = extended_probe_ ? 2 : 1;
         const WorldPoint from{unit_.x, unit_.y, unit_.z};
         const WorldPoint dest{x, y, z};

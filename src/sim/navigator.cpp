@@ -372,12 +372,14 @@ Navigator::ParallelNavResult Navigator::navigate_moho_deferred(Unit& unit, ArmyB
     const State st = moho_.state();
     // Caller guarantees !may_stop(), so st is never Idle or Failed here.
     const path::Cell target = moho_.target();
-    if (st != State::Thinking && (target != moho_waypoint_cell_ || waypoints_.empty())) {
+    const f32 target_y = moho_.target_y();
+    if (st != State::Thinking &&
+        (target != moho_waypoint_cell_ || waypoints_.empty() || waypoints_.back().y != target_y)) {
         const bool first = !moho_steering_;
         moho_waypoint_cell_ = target;
         moho_steering_ = true;
         waypoint_refresh_ = true;
-        waypoints_.assign(1, Vector3{moho_.target_x(), pos.y, moho_.target_z()});
+        waypoints_.assign(1, Vector3{moho_.target_x(), target_y, moho_.target_z()});
         waypoint_index_ = 0;
         sidestep_ = false;
         force_top_speed_ = moho_.cell_in_goal(target);
@@ -512,7 +514,9 @@ void Navigator::navigate(Unit& unit, PrepareMoveCache* cache) {
     // Then the steering, at the target: a new target replaces its waypoint
     // (and any sidestep); one outside the goal it drives through.
     const path::Cell target = moho_.target();
-    if (st != State::Thinking && (target != moho_waypoint_cell_ || waypoints_.empty())) {
+    const f32 target_y = moho_.target_y();
+    if (st != State::Thinking &&
+        (target != moho_waypoint_cell_ || waypoints_.empty() || waypoints_.back().y != target_y)) {
         if (target != moho_waypoint_cell_ && sim_->steer_log()) {
             *sim_->steer_log() << "STEER t=" << sim_->tick_count() << ' ' << unit.blueprint_id()
                                << " waypoints " << moho_.target_x() << ',' << moho_.target_z()
@@ -525,7 +529,7 @@ void Navigator::navigate(Unit& unit, PrepareMoveCache* cache) {
         // CAiSteeringImpl::DriveToNextWaypoint takes it after this tick's spline: its
         // destination, but no motion target when the unit is at it (Unit::IsAtPosition).
         waypoint_refresh_ = true;
-        waypoints_.assign(1, Vector3{moho_.target_x(), pos.y, moho_.target_z()});
+        waypoints_.assign(1, Vector3{moho_.target_x(), target_y, moho_.target_z()});
         waypoint_index_ = 0;
         sidestep_ = false;
         // UseTopSpeed(IsCellInGoal) picks the flag GetVal reads: in the goal, the

@@ -2586,3 +2586,41 @@ TEST_CASE("A one-cell tank passes a gap in a wall of blocking ground two cells w
     }
     CHECK((furthest > 61.0f) == (gap == 2));
 }
+
+TEST_CASE("With Moho pathing a waypoint is handed again when the ground under its target changes "
+          "height, and the steering takes it at the new height",
+          "[moho_pathing][parallel]") {
+    const bool under_targets = GENERATE(false, true);
+    const bool with_pool = GENERATE(false, true);
+    CAPTURE(under_targets, with_pool);
+    struct PoolRestore {
+        ~PoolRestore() { osc::WorkerPool::instance().set_enabled(true); }
+    } restore;
+    osc::WorkerPool::instance().set_enabled(with_pool);
+    World w(true);
+    w.sim.build_spatial_grid();
+    std::vector<Unit*> tanks;
+    for (int i = 0; i < 20; ++i) {
+        const f32 x = 20.5f + static_cast<f32>(i) * 4.0f;
+        tanks.push_back(w.make("tank", x, 20.5f));
+        World::move(*tanks.back(), x, 40.5f);
+    }
+    const auto steering = [&] {
+        return std::all_of(tanks.begin(), tanks.end(), [](const Unit* u) {
+            const osc::sim::Vector3* wp = u->navigator().waypoint();
+            return wp && wp->z == 40.5f;
+        });
+    };
+    tick_until([&] { w.sim.tick(); }, "every tank steers for its goal", 60, steering);
+    REQUIRE(w.sim.flatten_map_rect(18, under_targets ? 39 : 100, 82, 4, 10.25f));
+    w.sim.tick();
+    for (const Unit* u : tanks) {
+        const osc::sim::Vector3* wp = u->navigator().waypoint();
+        REQUIRE(wp);
+        const f32 ground = w.sim.terrain()->get_terrain_height(wp->x, wp->z);
+        CHECK(ground == (under_targets ? 10.25f : 10.0f));
+        CHECK(wp->y == ground);
+        REQUIRE(u->navigator().steer_destination());
+        CHECK(u->navigator().steer_destination()->y == ground);
+    }
+}
