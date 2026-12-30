@@ -948,6 +948,16 @@ void Unit::begin_order(UnitCommand& cmd, SimContext& ctx) {
     if (cmd.type == CommandType::Guard) {
         cmd.guard_ward_unfinished = guard_ward_unfinished(cmd, ctx.registry);
     }
+    // A transport's load and a call for one (CUnitLoadUnits, CUnitCallTransport) keep the transport
+    // they are made with
+    if (cmd.type == CommandType::TransportLoad) {
+        static const CategoryName kCarrier{"CARRIER"};
+        const Entity* e = cmd.target_id ? ctx.registry.find(cmd.target_id) : nullptr;
+        const auto* to = e && e->is_unit() ? static_cast<const Unit*>(e) : nullptr;
+        if (to && !to->has_category(kCarrier) && !to->is_staging_platform()) {
+            cmd.assigned_id = cmd.target_id;
+        }
+    }
     // Moho's capture task, and its wait at a ferry beacon, make the order's
     // target their unit's focus as they are made (CUnitCaptureTask's and
     // CUnitWaitForFerryTask's constructors), so its script hears
@@ -1413,6 +1423,10 @@ bool Unit::runs_move_task() const {
 bool Unit::walks_for(const UnitCommand& cmd, const EntityRegistry& registry) const {
     if (command_queue_.empty() || &command_queue_.front() != &cmd || !cmd.begun || !is_mobile()) {
         return false;
+    }
+    // CUnitCallTransport's walk is a move task under the unit's command
+    if (runs_call(cmd)) {
+        return cmd.reached && beam_up_ticks_ == 0 && navigator_.busy();
     }
     switch (cmd.type) {
     case CommandType::Move: return true;
@@ -4420,7 +4434,7 @@ Quaternion blend_orientation(const Quaternion& a, Quaternion b, f32 t) {
 }
 
 bool loads_itself(const UnitCommand& cmd, EntityId id) {
-    return cmd.type == CommandType::TransportLoad && cmd.target_id == id;
+    return cmd.type == CommandType::TransportLoad && load_transport(cmd) == id;
 }
 
 } // namespace
@@ -4432,7 +4446,7 @@ bool Unit::calls_transport(EntityId transport_id) const {
 EntityId Unit::awaited_transport() const {
     if (command_queue_.empty()) return {};
     const UnitCommand& head = command_queue_.front();
-    if (head.type == CommandType::TransportLoad) return head.target_id;
+    if (head.type == CommandType::TransportLoad) return load_transport(head);
     if (head.type == CommandType::TransportReverseLoad && head.target_id == entity_id()) {
         return head.assigned_id;
     }
@@ -4444,7 +4458,7 @@ EntityId Unit::awaited_transport() const {
 
 bool Unit::runs_call(const UnitCommand& head) const {
     switch (head.type) {
-    case CommandType::TransportLoad: return head.target_id != entity_id();
+    case CommandType::TransportLoad: return load_transport(head) != entity_id();
     case CommandType::TransportReverseLoad: return head.target_id == entity_id();
     case CommandType::AssistMove: return static_cast<bool>(head.assigned_id);
     case CommandType::WaitForFerry: return head.engaged && head.assigned_id;
@@ -4494,6 +4508,10 @@ OrderStep Unit::order_transport_load(UnitCommand& cmd, SimContext& ctx) {
     // platform the unit refuels (M206r); a carrier takes a load order's
     // units in to store them (M206s), and a Dock there refuels too. A Dock
     // at anything else ends.
+    if (cmd.type == CommandType::TransportLoad && cmd.assigned_id) {
+        return cmd.assigned_id == entity_id() ? order_transport_pickup(cmd, ctx)
+                                              : order_call_transport(cmd, ctx);
+    }
     static const CategoryName kCarrier{"CARRIER"};
     if (cmd.target_id != entity_id()) {
         const Entity* e = ctx.registry.find(cmd.target_id);
@@ -4905,7 +4923,7 @@ OrderStep Unit::order_call_transport(UnitCommand& cmd, SimContext& ctx) {
     }
     const bool assist = cmd.type == CommandType::AssistMove;
     const bool reverse = cmd.type == CommandType::TransportReverseLoad;
-    const EntityId called = assist || reverse || ferried ? cmd.assigned_id : cmd.target_id;
+    const EntityId called = assist || reverse || ferried ? cmd.assigned_id : load_transport(cmd);
     if (!called || transport_id_ || dying_) {
         return end();
     }

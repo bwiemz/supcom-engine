@@ -287,9 +287,10 @@ bool wakes_on_retarget(CommandType type) {
     }
 }
 
-void forget_target(UnitCommand& c) {
-    // CUnitWaitForFerryTask and the call it makes don't hear their command's events
-    if (c.type == CommandType::WaitForFerry) {
+void forget_target(const Unit& u, UnitCommand& c) {
+    // CUnitWaitForFerryTask, CUnitLoadUnits and CUnitCallTransport don't hear their command
+    if (c.type == CommandType::WaitForFerry || u.runs_call(c) ||
+        (c.type == CommandType::TransportLoad && c.assigned_id)) {
         return;
     }
     c.approached = c.type == CommandType::Move && c.approached; // its move task lives on
@@ -392,7 +393,7 @@ void set_command_type(SimState& sim, const SimCallbackEntry& cb) {
     for (const auto& [u, c] : orders_with_id(sim, static_cast<u32>(*command))) {
         if (c->type == CommandType::Move) {
             c->type = CommandType::Patrol;
-            forget_target(*c);
+            forget_target(*u, *c);
         }
     }
 }
@@ -622,7 +623,7 @@ bool SimState::retarget_command(const SimCallbackEntry& cb,
                                       to->is_unit() ? static_cast<const Unit*>(to) : nullptr);
                 entity_registry_.note_guard_order(*o.unit, to->entity_id());
             }
-            forget_target(*o.command);
+            forget_target(*o.unit, *o.command);
         }
         return true;
     }
@@ -641,7 +642,7 @@ bool SimState::retarget_command(const SimCallbackEntry& cb,
         to.y = terrain() ? terrain()->get_surface_height(to.x, to.z) : 0.0f;
         c->end_walk = o.front && o.unit->walks_to_work(*c);
         c->target_pos = to;
-        forget_target(*c);
+        forget_target(*o.unit, *c);
     }
     return true;
 }

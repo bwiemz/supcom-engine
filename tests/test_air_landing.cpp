@@ -2047,3 +2047,68 @@ TEST_CASE("An AssistMove's transport flies its last leg to where its order first
     CHECK(std::abs(ferry.navigator().goal().x - (on_leg ? 101.5f : 100.5f)) < 0.25f);
     CHECK(std::abs(ferry.navigator().goal().z - 64.5f) < 0.25f);
 }
+
+TEST_CASE("A unit walking to its transport goes where its order is dragged, and calls the "
+          "transport it began with",
+          "[air_landing][transport][ferry]") {
+    enum class By { Load, Ferry, Transport };
+    const By by = GENERATE(By::Load, By::Ferry, By::Transport);
+    CAPTURE(static_cast<int>(by));
+    Boarding w;
+    Unit& ferry = w.make("ferry", "ferry", 64.0f, 64.0f);
+    ferry.add_command_cap("RULEUCC_Transport");
+    Unit& other = w.make("other", "ferry", 64.0f, 110.0f);
+    other.add_command_cap("RULEUCC_Transport");
+    Unit& a = w.make("a", "tank", 24.5f, 64.5f);
+    osc::sim::EntityId to;
+    osc::sim::Vector3 point{40.5f, 0.0f, 30.5f};
+    u32 id = 0;
+    if (by == By::Ferry) {
+        Unit& b = w.make("b", "tank", 104.5f, 64.5f);
+        const Unit& beacon = ferry_route(w, ferry, {{64.5f, 64.5f}, {64.5f, 20.5f}});
+        to = ferry_route(w, other, {{64.5f, 110.5f}, {100.5f, 110.5f}}).entity_id();
+        const osc::sim::UnitCommand wait = wait_at(w, beacon);
+        a.push_command(wait, true);
+        b.push_command(wait, true);
+        id = wait.command_id;
+    } else if (by == By::Load) {
+        Unit& b = w.make("b", "tank", 104.5f, 64.5f);
+        w.board(a, ferry);
+        b.push_command(a.command_queue().front(), true);
+        id = a.command_queue().front().command_id;
+        to = other.entity_id();
+    } else {
+        osc::sim::UnitCommand order;
+        order.type = osc::sim::CommandType::AssistMove;
+        order.target_pos = {120.5f, 10.0f, 64.5f};
+        w.sim.number_command(order);
+        a.push_command(order, true);
+        w.make("c", "tank", 24.5f, 84.5f).push_command(order, true);
+        ferry.push_command(order, true);
+        id = order.command_id;
+    }
+    tick_until([&] { w.sim.tick(); }, "the unit walks to its transport", 300,
+               [&] {
+                   return !a.command_queue().empty() && a.command_queue().front().reached &&
+                          a.has_unit_state("WaitingForTransport") && a.navigator().busy() &&
+                          std::abs(a.position().x - 64.0f) > 10.0f;
+               });
+    drag(w, a, id, point.x, point.z, to);
+    w.sim.tick();
+    if (const osc::sim::Entity* there = to ? w.sim.entity_registry().find(to) : nullptr) {
+        point = there->position();
+    }
+    CHECK(std::hypot(a.navigator().goal().x - point.x, a.navigator().goal().z - point.z) < 2.0f);
+    if (to) {
+        CHECK(a.command_queue().front().target_id == to);
+    }
+    CHECK(a.awaited_transport() == ferry.entity_id());
+    CHECK(picks_up(ferry, a));
+    CHECK(a.has_unit_state("WaitingForTransport"));
+    CHECK_FALSE(other.pickup_running());
+    if (by != By::Transport) {
+        tick_until([&] { w.sim.tick(); }, "the call ends with its transport's load", 800,
+                   [&] { return a.command_queue().empty(); });
+        CHECK_FALSE(a.transport_id());
+    }
+}
