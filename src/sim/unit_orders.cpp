@@ -565,14 +565,19 @@ Vector3 Unit::build_place(const Vector3& site, const StructureSite& skirt, SimCo
 }
 
 Vector3 Unit::reclaim_place(const Entity& target, SimContext& ctx) const {
+    return reclaim_place(target.position(), target.footprint_size_x(), target.footprint_size_z(),
+                         ctx);
+}
+
+Vector3 Unit::reclaim_place(const Vector3& at, f32 footprint_x, f32 footprint_z,
+                            SimContext& ctx) const {
     if (!ctx.sim || !ctx.terrain) {
-        return approach_point(*this, target.position(), target.footprint_size_x() * 0.5f,
-                              target.footprint_size_z() * 0.5f);
+        return approach_point(*this, at, footprint_x * 0.5f, footprint_z * 0.5f);
     }
     // Its footprint's cells (COORDS_ToGridRect)
-    const f32 size_x = std::floor(target.footprint_size_x());
-    const f32 size_z = std::floor(target.footprint_size_z());
-    Vector3 place = target.position();
+    const f32 size_x = std::floor(footprint_x);
+    const f32 size_z = std::floor(footprint_z);
+    Vector3 place = at;
     const auto x0 = static_cast<f32>(std::lrint(place.x - size_x * 0.5f));
     const auto z0 = static_cast<f32>(std::lrint(place.z - size_z * 0.5f));
     const MoveExclusion cells{x0, z0, x0 + size_x, z0 + size_z};
@@ -2615,7 +2620,28 @@ OrderStep Unit::reclaim_work(UnitCommand& cmd, SimContext& ctx) {
         return OrderStep::Hold;
     }
     if (!cmd.target_id) {
-        return give_up();
+        if (!cmd.from_patrol) {
+            return give_up();
+        }
+        // CUnitReclaimTask with no target (a moved patrol's): done once the point is in sight, else
+        // after a walk up to its fallback 2x2 footprint there
+        if (cmd.approached) {
+            return approach_update(ctx) ? OrderStep::Hold : give_up();
+        }
+        if (!ctx.sim || (ctx.sim->recon_at(cmd.target_pos, static_cast<u32>(army())) &
+                         SimState::kReconLOS) != 0) {
+            return give_up();
+        }
+        cmd.approached = true;
+        const f32 dx = cmd.target_pos.x - position().x;
+        const f32 dz = cmd.target_pos.z - position().z;
+        if (effective_speed() > 0 && (work_gap(*this, cmd.target_pos, 2.0f) > max_build_distance_ ||
+                                      dx * dx + dz * dz < 1.0f)) {
+            set_task_goal(reclaim_place(cmd.target_pos, 2.0f, 2.0f, ctx), ctx);
+            air_move_task_made();
+            stage_orders();
+        }
+        return OrderStep::Hold;
     }
     auto* target = registry.find(cmd.target_id);
     // (Moho's Preparing state refuses the reclaimer itself, which its ward may be reclaiming.)

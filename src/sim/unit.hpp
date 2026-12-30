@@ -3120,6 +3120,8 @@ private:
     /// takes the place nearest the unit whose cell doesn't touch the
     /// target's cells (PrepareMove(1)), else the target's position.
     Vector3 reclaim_place(const Entity& target, SimContext& ctx) const;
+    Vector3 reclaim_place(const Vector3& at, f32 footprint_x, f32 footprint_z,
+                          SimContext& ctx) const;
     /// CUnitRepairTask's place: nearest the unit clear of `target`'s skirt
     /// grown by a cell (PrepareMove(1)).
     Vector3 repair_place(const Unit& target, SimContext& ctx) const;

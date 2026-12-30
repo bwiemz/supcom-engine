@@ -2952,3 +2952,86 @@ TEST_CASE("A patrol repairs what is under nine tenths of its health when it look
     }
     CHECK(took == wanted);
 }
+
+namespace {
+
+/// A player's drag of order `id` of `u` to (x, z).
+void move_order_to(SimState& sim, const Unit& u, osc::u32 id, osc::f32 x, osc::f32 z) {
+    osc::sim::SimCallbackEntry cb;
+    cb.func_name = osc::sim::kSetCommandTargetCallback;
+    cb.args["Command"] = static_cast<double>(id);
+    cb.args["X"] = static_cast<double>(x);
+    cb.args["Z"] = static_cast<double>(z);
+    cb.unit_ids = {u.entity_id()};
+    sim.run_sim_callback(cb);
+}
+
+} // namespace
+
+TEST_CASE("A patrol's reclaim, its patrol point moved, ends with the point in sight, and walks "
+          "there first out of it; the patrol keeps the props it took up",
+          "[patrol][order_edit]") {
+    const bool in_sight = GENERATE(true, false);
+    CAPTURE(in_sight);
+    LuaGuard g;
+    SimState sim(g.L, nullptr);
+    flat(sim);
+    sim.add_army("ARMY_1", "ARMY_1");
+    sim.add_army("ARMY_2", "ARMY_2");
+    sim.set_fog_of_war(in_sight ? "none" : "explored");
+    sim.set_victory_condition("sandbox");
+    sim.build_intel_grids();
+    Unit* eng = engineer(sim, 10.0f, 10.0f);
+    eng->push_command(patrol(60.0f, 10.0f, 1), true);
+    eng->push_command(patrol(60.0f, 60.0f, 2), false);
+    tick_until([&] { sim.tick(); }, "the patrol reaches its first point", 400,
+               [&] { return eng->command_queue().front().command_id == 2; });
+    rock(sim, 62.0f, 40.0f, 1.0f, 0.0f);
+    tick_until([&] { sim.tick(); }, "the patrol breaks off for the rock", 24,
+               [&] { return eng->command_queue().front().from_patrol; });
+    REQUIRE(eng->command_queue().front().type == CommandType::Reclaim);
+    move_order_to(sim, *eng, 2, 20.0f, 100.0f);
+    const auto reclaims = [&] {
+        const auto& head = eng->command_queue().front();
+        return head.from_patrol && head.type == CommandType::Reclaim && !head.target_id;
+    };
+    REQUIRE(reclaims());
+    CHECK(eng->command_queue().front().target_pos.z == 100.0f);
+    if (in_sight) {
+        tick_until([&] { sim.tick(); }, "the reclaim ends", 10, [&] { return !reclaims(); });
+        CHECK(eng->position().z < 50.0f);
+        CHECK(break_offs(sim, *eng, CommandType::Reclaim, 20).empty());
+    } else {
+        tick_until([&] { sim.tick(); }, "the reclaim walks to the point", 10,
+                   [&] {
+                       const osc::sim::Vector3 goal = eng->navigator().goal();
+                       return reclaims() && eng->navigator().busy() &&
+                              std::hypot(goal.x - 20.0f, goal.z - 100.0f) < 3.0f;
+                   });
+        tick_until([&] { sim.tick(); }, "the reclaim ends there", 400, [&] { return !reclaims(); });
+        CHECK(std::hypot(eng->position().x - 20.0f, eng->position().z - 100.0f) < 4.0f);
+    }
+}
+
+TEST_CASE("A patrol's repair, its patrol point moved, ends", "[patrol][order_edit]") {
+    LuaGuard g;
+    SimState sim(g.L, nullptr);
+    flat(sim);
+    two_armies(sim);
+    Unit* eng = engineer(sim, 10.0f, 10.0f);
+    eng->push_command(patrol(90.0f, 10.0f, 1), true);
+    store(sim, 900.0, 900.0);
+    Unit* ally = still(sim, 0, 30.0f, 14.0f);
+    ally->set_health(50.0f);
+    tick_until([&] { sim.tick(); }, "the patrol breaks off to repair", 40,
+               [&] { return eng->command_queue().front().from_patrol; });
+    REQUIRE(eng->command_queue().front().type == CommandType::Repair);
+    move_order_to(sim, *eng, 1, 90.0f, 40.0f);
+    const auto repairs = [&] {
+        const auto& head = eng->command_queue().front();
+        return head.from_patrol && head.type == CommandType::Repair && !head.target_id;
+    };
+    REQUIRE(repairs());
+    tick_until([&] { sim.tick(); }, "the repair ends", 10, [&] { return !repairs(); });
+    CHECK_FALSE(eng->repair_target_id() == ally->entity_id());
+}
