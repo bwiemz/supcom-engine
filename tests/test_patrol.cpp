@@ -1646,6 +1646,37 @@ TEST_CASE("A weapon takes its attack order's target of a neutral army before an 
     CHECK(tank->weapons().front()->target_entity_id == aim->entity_id());
 }
 
+TEST_CASE("A weapon takes its attack order's cloaked target before an enemy in reach, and fires",
+          "[attack]") {
+    const bool ordered = GENERATE(true, false);
+    CAPTURE(ordered);
+    LuaGuard g;
+    SimState sim(g.L, nullptr);
+    flat(sim);
+    two_armies(sim);
+    Unit* tank = walker(sim, 10.0f, 10.0f);
+    auto gun = std::make_unique<osc::sim::Weapon>();
+    gun->target_priorities = {osc::sim::parse_category_list("ALLUNITS")};
+    gun->max_range = 5.0f;
+    tank->add_weapon(std::move(gun));
+    Unit* hidden = still(sim, 1, 13.0f, 10.0f);
+    hidden->set_cloaked(true);
+    const Unit* enemy = still(sim, 1, 10.0f, 13.0f);
+    if (ordered) {
+        osc::sim::UnitCommand attack;
+        attack.type = CommandType::Attack;
+        attack.target_id = hidden->entity_id();
+        attack.target_pos = hidden->position();
+        REQUIRE(sim.route_command({tank->entity_id()}, attack, true) != 0);
+    }
+    for (int t = 0; t < 10; ++t) {
+        sim.tick();
+    }
+    const Unit* aim = ordered ? hidden : enemy;
+    CHECK(tank->weapons().front()->target_entity_id == aim->entity_id());
+    CHECK(tank->weapons().front()->shots_at_target > 0);
+}
+
 TEST_CASE("A unit with no weapon takes an attack order and drops it when it comes up", "[attack]") {
     LuaGuard g;
     SimState sim(g.L, nullptr);

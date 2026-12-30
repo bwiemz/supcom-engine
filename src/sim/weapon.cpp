@@ -892,12 +892,13 @@ bool Weapon::can_pick(const Unit& owner, const Entity& target, const SimState* s
     if (target.army() < 0) {
         return false;
     }
-    if (!ordered &&
-        (sim ? !sim->is_enemy(owner.army(), target.army()) : target.army() == owner.army())) {
-        return false;
-    }
-    if (target.is_unit() && !is_weapon_targetable(owner, target, sim)) {
-        return false;
+    if (!ordered) {
+        if (sim ? !sim->is_enemy(owner.army(), target.army()) : target.army() == owner.army()) {
+            return false;
+        }
+        if (target.is_unit() && !is_weapon_targetable(owner, target, sim)) {
+            return false;
+        }
     }
     return can_attack(target, sim);
 }
@@ -1827,8 +1828,9 @@ void Weapon::aim(AimManipulator& controller, const Unit& owner) {
 bool Weapon::try_fire(Unit& owner, EntityRegistry& registry, lua_State* L, const SimState* sim) {
     // At a unit, or at its ground target.
     auto* target = target_entity_id ? registry.find(target_entity_id) : nullptr;
+    const bool ordered = target_entity_id == attack_order_target(owner);
     if (target_entity_id &&
-        (!target || is_gone(*target) || !is_weapon_targetable(owner, *target, sim) ||
+        (!target || is_gone(*target) || (!ordered && !is_weapon_targetable(owner, *target, sim)) ||
          (fire_target_layer_caps != 0xFF && target->is_unit() &&
           !(static_cast<Unit*>(target)->layer_bit() & fire_target_layer_caps)))) {
         target_entity_id = EntityId();

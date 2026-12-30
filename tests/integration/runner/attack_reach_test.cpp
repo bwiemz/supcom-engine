@@ -12,6 +12,8 @@
 // 3. A UEF tank ordered to attack a tank of a neutral army, with an enemy
 //    tank in its reach too, shoots the neutral one, which loses health: an
 //    order's target comes first whatever its army.
+// 4. So it does a cloaked enemy tank: the tank leaves it alone by itself,
+//    and shoots it when ordered to.
 //
 // Before, each stopped at its longest weapon's range (48, 60), where nothing
 // it had could hit its target, and never fired.
@@ -158,12 +160,14 @@ void test_attack_reach(TestContext& ctx) {
             end
         end
         if not x then error('no flat land') end
+        __osc_ar_land = {x, z}
         SetAlliance('ARMY_1', 'ARMY_3', 'Neutral')
         __osc_ar_tank = CreateUnitHPR('uel0201', 'ARMY_1', x, GetTerrainHeight(x, z), z, 0, 0, 0)
         __osc_ar_civ = CreateUnitHPR('uel0201', 'ARMY_3', x + 10, GetTerrainHeight(x + 10, z), z, 0, 0, 0)
         __osc_ar_civ:SetFireState('HoldFire')
         __osc_ar_foe = CreateUnitHPR('uel0201', 'ARMY_2', x - 10, GetTerrainHeight(x - 10, z), z, 0, 0, 0)
         __osc_ar_inert(__osc_ar_foe)
+        __osc_ar_foe:SetFireState(1)
         __osc_ar_cannon = __osc_ar_count(__osc_ar_tank, 'MainGun')
     )");
     tick_until(ctx, "the tank shoots the enemy tank", 60, "__osc_ar_cannon.__osc_shots > 0");
@@ -176,6 +180,23 @@ void test_attack_reach(TestContext& ctx) {
     lua("Test 3 (checked): its gun's target is the neutral tank", R"(
         if __osc_ar_cannon:GetCurrentTarget() ~= __osc_ar_civ then error('another target') end
     )");
+
+    lua("setup: a cloaked enemy tank in the neutral one's place", R"(
+        IssueClearCommands({__osc_ar_tank})
+        __osc_ar_civ:Destroy()
+        local x, z = __osc_ar_land[1] + 10, __osc_ar_land[2]
+        __osc_ar_cloaked = CreateUnitHPR('uel0201', 'ARMY_2', x, GetTerrainHeight(x, z), z, 0, 0, 0)
+        __osc_ar_cloaked:SetFireState(1)
+        __osc_ar_cloaked:InitIntel(__osc_ar_cloaked:GetArmy(), 'Cloak', 1)
+        __osc_ar_cloaked:EnableIntel('Cloak')
+    )");
+    tick_for(ctx, 30);
+    lua("Test 4a: by itself it leaves the cloaked tank alone", R"(
+        if __osc_ar_cloaked:GetHealth() < __osc_ar_cloaked:GetMaxHealth() then error('it shot it') end
+        IssueAttack({__osc_ar_tank}, __osc_ar_cloaked)
+    )");
+    tick_until(ctx, "Test 4: ordered to, the tank shoots the cloaked tank", 150,
+               "__osc_ar_cloaked:GetHealth() < __osc_ar_cloaked:GetMaxHealth()");
     spdlog::info("Attack reach test: {}/{} passed", t.pass, t.pass + t.fail);
 }
 
