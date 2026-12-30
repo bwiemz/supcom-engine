@@ -451,3 +451,27 @@ TEST_CASE("A prop's Kill hands it to its OnKilled each time until its destructio
     REQUIRE(w.run("p:Kill()"));
     CHECK(w.run("assert(heard_as_text() == 'p killed, p killed, p destroyed', heard_as_text())"));
 }
+
+TEST_CASE("Kill hands OnKilled its instigator only if that has an army", "[kill]") {
+    const std::string by = GENERATE("tree", "own", "enemy", "nil");
+    const bool prop_victim = GENERATE(false, true);
+    CAPTURE(by, prop_victim);
+    DeathWorld w;
+    auto place = [&](const char* global, float x) {
+        auto owned = std::make_unique<osc::sim::Prop>();
+        owned->set_position({x, 10, 60});
+        w.script(global, *owned, "prop_methods");
+        w.sim.entity_registry().register_entity(std::move(owned));
+    };
+    REQUIRE(w.run("own = make('tank', 1, 'own') enemy = make('tank', 2, 'enemy')"));
+    place("tree", 40.0f);
+    if (prop_victim) {
+        place("victim", 50.0f);
+    } else {
+        REQUIRE(w.run("victim = make('tank', 1, 'victim')"));
+    }
+    REQUIRE(w.run("function victim:OnKilled(instigator) told = instigator or 'nil' end"));
+    REQUIRE(w.run("victim:Kill(" + by + ", 'Fire', 0)"));
+    const std::string heard = by == "tree" || by == "nil" ? "'nil'" : by;
+    CHECK(w.run("assert(told == " + heard + ", tostring(told))"));
+}
