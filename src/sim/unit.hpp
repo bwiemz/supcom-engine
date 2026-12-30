@@ -3259,7 +3259,7 @@ private:
     OrderStep order_attack_ground(UnitCommand& cmd, SimContext& ctx);
     /// `behind`: the unit still behind the lost target, if any.
     OrderStep order_attack_lost(UnitCommand& cmd, const Unit* behind, const ReconBlip* blip,
-                                bool mobile_target, SimContext& ctx);
+                                bool mobile_target, const Weapon* task_weapon, SimContext& ctx);
     /// CAiTarget::GetTargetPosGun for an attack's target, while it has one.
     std::optional<Vector3> attack_aim(const UnitCommand& cmd, const SimContext& ctx) const;
     /// The attack task's back-off from a target too close (TaskTick's Starting state).
@@ -3658,8 +3658,7 @@ private:
     EntityId ferry_beacon(SimContext& ctx, UnitCommand& head);
     /// Fly a ferry leg toward `to`; true while under way.
     bool ferry_fly(SimContext& ctx, const Vector3& to, bool through = false);
-    /// A teleport or an OverCharge whose order went unfinished: the script
-    /// hears OnFailedTeleport, or the weapon OnDisableWeapon.
+    /// A teleport whose order went unfinished: the script hears OnFailedTeleport.
     void settle_interrupted_orders(lua_State* L);
     bool end_gone_loading(SimContext& ctx);
     bool end_gone_tasks(SimContext& ctx);

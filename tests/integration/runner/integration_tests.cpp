@@ -12525,6 +12525,72 @@ void test_charge(TestContext& ctx) {
         if __osc_victim2:IsDead() then error('it fired anyway') end
     )");
 
+    // CUnitAttackTargetTask with the OverCharge weapon as its own
+    lua_check("setup: an OverCharge with a move after it", R"(
+        for _, p in GetReclaimablesInRect(Rect(572, 117, 603, 133)) or {} do
+            if IsProp(p) then
+                p:Destroy()
+            end
+        end
+        local acu = __osc_spawn('uel0001', 'ARMY_1', 580, 125)
+        acu:SetFireState(1)
+        local foe = __osc_spawn('uel0201', 'ARMY_2', 595, 125)
+        foe:SetFireState(1)
+        foe:SetCanTakeDamage(false)
+        __osc_occ = {acu = acu, events = {}}
+        local oc = acu:GetWeaponByLabel('OverCharge')
+        for _, m in {'OnEnableWeapon', 'OnDisableWeapon', 'OnLostTarget', 'CreateProjectileAtMuzzle'} do
+            local was = oc[m]
+            local name = m
+            oc[m] = function(self, a, b)
+                table.insert(__osc_occ.events, {name, GetGameTick()})
+                return was(self, a, b)
+            end
+        end
+        __osc_occ.given = GetGameTick()
+        IssueOvercharge({acu}, foe)
+        IssueMove({acu}, __osc_at(580, 140))
+        ForkThread(function()
+            while not __osc_occ.left do
+                if acu:IsUnitState('Attacking') then
+                    __osc_occ.attacking = __osc_occ.attacking or GetGameTick()
+                    __osc_occ.attacked = GetGameTick()
+                end
+                if table.getn(acu:GetCommandQueue()) == 1 then
+                    __osc_occ.left = GetGameTick()
+                end
+                WaitTicks(1)
+            end
+        end)
+    )");
+    tick_until(ctx, "the OverCharge's order ends", 120, "__osc_occ.left ~= nil");
+    lua_check("Test 4b: an OverCharge switches its weapon on as it starts, holds 9 ticks after its "
+              "shot, then switches it off and lets the target go",
+              R"(
+        local first = {}
+        local count = {}
+        for _, e in __osc_occ.events do
+            first[e[1]] = first[e[1]] or e[2]
+            count[e[1]] = (count[e[1]] or 0) + 1
+        end
+        local shot = first.CreateProjectileAtMuzzle
+        if not shot then error('it never fired') end
+        if first.OnEnableWeapon ~= __osc_occ.given + 1 then
+            error('OnEnableWeapon at ' .. tostring(first.OnEnableWeapon) .. ', given at ' .. __osc_occ.given)
+        end
+        if __osc_occ.left - shot ~= 9 then
+            error('the order ended ' .. (__osc_occ.left - shot) .. ' ticks after the shot')
+        end
+        if __osc_occ.attacking ~= first.OnEnableWeapon or __osc_occ.attacked ~= __osc_occ.left - 1 then
+            error(string.format('Attacking from %s to %s', tostring(__osc_occ.attacking),
+                                tostring(__osc_occ.attacked)))
+        end
+        if count.OnDisableWeapon ~= 2 or count.OnLostTarget ~= 1 then
+            error(string.format('OnDisableWeapon %s, OnLostTarget %s', tostring(count.OnDisableWeapon),
+                                tostring(count.OnLostTarget)))
+        end
+    )");
+
     // Teleports: an engineer's costs 91 energy over 0.91 s.
     lua_check("setup: a teleport with a move queued behind it", R"(
         __osc_porter = __osc_spawn('uel0105', 'ARMY_1', 560, 180)
