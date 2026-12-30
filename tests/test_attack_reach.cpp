@@ -6,6 +6,7 @@
 // weapon that can't hit the target, or comes later, doesn't stop it short.
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include "blueprints/footprint.hpp"
 #include "lua/lua_state.hpp"
@@ -13,6 +14,7 @@
 #include "lua/sim_bindings.hpp"
 #include "map/heightmap.hpp"
 #include "map/terrain.hpp"
+#include "sim/army_brain.hpp"
 #include "sim/manipulator.hpp"
 #include "sim/sim_state.hpp"
 #include "sim/unit.hpp"
@@ -305,6 +307,35 @@ TEST_CASE("Closing in, a unit keeps its goal till a MOBILE target is more than 1
         CHECK(u->navigator().goal().x == (mobile ? 100.0f : first.x));
         CHECK(u->navigator().goal().z == (mobile ? 76.0f : first.z));
     }
+}
+
+TEST_CASE("Closing in, a unit keeps its goal when its MOBILE target moves out of where its army "
+          "may go",
+          "[attack-reach]") {
+    const bool whole_map = GENERATE(true, false);
+    INFO((whole_map ? "whole map" : "playable area"));
+    LuaGuard g;
+    SimState sim(g.L, nullptr);
+    land(sim);
+    sim.set_playable_rect(0.0f, 0.0f, 128.0f, 74.0f);
+    sim.get_army(0)->set_use_whole_map(whole_map);
+    Unit* u = attacker(sim, 20.0f, 64.0f, {{10.0f, kSurface}});
+    osc::blueprints::UnitFootprints footprints;
+    footprints.main.size_x = 1;
+    footprints.main.size_z = 1;
+    footprints.main.caps = osc::blueprints::occupancy::kLand;
+    u->set_footprints(footprints);
+    Unit* target = foe(sim, 100.0f, 64.0f);
+    target->add_category("MOBILE");
+    attack(*u, *target);
+    tick(sim, *u);
+    REQUIRE(u->navigator().busy());
+    const osc::sim::Vector3 first = u->navigator().goal();
+    target->set_position({100.0f, 7.8f, 76.0f});
+    target->place_now();
+    tick(sim, *u);
+    CHECK(u->navigator().goal().x == (whole_map ? 100.0f : first.x));
+    CHECK(u->navigator().goal().z == (whole_map ? 76.0f : first.z));
 }
 
 TEST_CASE("A ManualFire weapon with the target inside its minimum range has its unit back off "

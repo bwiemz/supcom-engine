@@ -1740,8 +1740,7 @@ OrderStep Unit::order_attack(UnitCommand& cmd, SimContext& ctx) {
             const f32 az = cmd.goal_aim.z - aim.z;
             const f32 apart = can_fly() ? 2.0f : 10.0f;
             const bool moved = mobile_target && std::sqrt(az * az + ay * ay + ax * ax) > apart;
-            return !moved ||
-                   (ctx.sim && ctx.sim->footprint_fits_at(footprint(), aim.x, aim.z) == 0);
+            return !moved || (ctx.sim && ctx.sim->unit_wont_fit_at(*this, aim.x, aim.z));
         };
         if (cmd.has_slot) {
             if (looked) {
