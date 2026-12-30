@@ -4314,6 +4314,9 @@ struct UnitStepPrepass {
     bool drive_near_target = false;
     Unit::MotionTurn drive_turning = Unit::MotionTurn::Straight;
     EntityId drive_platform{};
+    UnitLayer drive_layer = UnitLayer::Land;
+    bool drive_alt_footprint = false;
+    MoveArea drive_area{};
     path::Node drive_node{};
     Vector3 drive_steer_dest{};
     f32 drive_ground_speed = 0.0f;

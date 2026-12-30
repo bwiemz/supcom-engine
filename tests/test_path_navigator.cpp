@@ -16,6 +16,7 @@
 #include "sim/path_walk.hpp"
 #include "support/tick_until.hpp"
 
+#include <array>
 #include <cmath>
 #include <cstdlib>
 #include <memory>
@@ -224,6 +225,30 @@ TEST_CASE("A footprint sweep refuses a corner cut and a wall across the way", "[
     const NamedFootprint three = land_class(3);
     CHECK(path::cell_step_clear(one, false, *terrain, grid, {15, 31}, {25, 31}));
     CHECK_FALSE(path::cell_step_clear(three, false, *terrain, grid, {15, 29}, {25, 29}));
+}
+
+TEST_CASE("A one-cell footprint's sweep is refused where a corner of its cell is on blocking "
+          "ground",
+          "[path_navigator]") {
+    auto terrain = flat_terrain(64);
+    std::vector<u8> types(static_cast<size_t>(64) * 64, 1);
+    types[static_cast<size_t>(10) * 64 + 20] = 7;
+    std::array<bool, 256> blocking{};
+    blocking[7] = true;
+    terrain->set_terrain_types(std::move(types));
+    terrain->set_blocking_types(blocking);
+    const OccupancyGrid grid(64, 64);
+    const NamedFootprint one = land_class(1);
+    CHECK_FALSE(path::cell_step_clear(one, false, *terrain, grid, {15, 9}, {25, 9}));
+    CHECK_FALSE(path::cell_step_clear(one, false, *terrain, grid, {19, 5}, {19, 15}));
+    CHECK_FALSE(path::cell_step_clear(one, false, *terrain, grid, {15, 10}, {25, 10}));
+    CHECK(path::cell_step_clear(one, false, *terrain, grid, {15, 8}, {25, 8}));
+    CHECK(path::cell_step_clear(one, false, *terrain, grid, {15, 11}, {25, 11}));
+    CHECK(path::cell_step_clear(one, false, *terrain, grid, {18, 5}, {18, 15}));
+    CHECK(path::cell_step_clear(one, false, *terrain, grid, {21, 5}, {21, 15}));
+    const NamedFootprint three = land_class(3);
+    CHECK_FALSE(path::cell_step_clear(three, false, *terrain, grid, {10, 8}, {30, 8}));
+    CHECK(path::cell_step_clear(three, false, *terrain, grid, {10, 6}, {30, 6}));
 }
 
 TEST_CASE("A navigator's search for a goal in water its land unit fits nowhere on is capped at "

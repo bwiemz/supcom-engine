@@ -71,7 +71,8 @@ bool footprint_clear_along_line(const blueprints::Footprint& fp, bool on_water,
     for (;;) {
         const Cell raw = line.cell();
         const Cell c{static_cast<i16>(raw.x), static_cast<i16>(raw.z)};
-        u8 caps = entry ? entry->get(c.x, c.z) : map_caps(fp, terrain, c.x, c.z);
+        u8 caps = mobile_caps(fp, terrain, c.x, c.z,
+                              entry ? entry->get(c.x, c.z) : map_caps(fp, terrain, c.x, c.z));
         if (on_water) caps = static_cast<u8>(caps & ~blueprints::occupancy::kSub);
         if (footprint_fits(fp, terrain, grid, c.x, c.z, caps) == 0) return false;
         line.advance();

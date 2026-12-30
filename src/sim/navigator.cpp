@@ -769,18 +769,9 @@ f32 nav_spline_ground(const void* raw, f32 x, f32 z) {
     return static_cast<const NavigatorSplineCtx*>(raw)->terrain->get_terrain_height(x, z);
 }
 
-u8 nav_footprint_fits_at(const SimState& sim, const blueprints::Footprint& fp, f32 x, f32 z) {
-    if (const PathTables* tables = sim.path_tables()) {
-        if (const map::Terrain* t = sim.terrain()) {
-            return tables->caps_cache().footprint_fits_at(fp, *t, sim.occupancy(), x, z);
-        }
-    }
-    return sim.footprint_fits_at(fp, x, z);
-}
-
 bool nav_spline_wont_fit(const void* raw, f32 x, f32 z) {
     const auto& c = *static_cast<const NavigatorSplineCtx*>(raw);
-    return nav_footprint_fits_at(*c.sim, c.unit->footprint(), x, z) == 0;
+    return c.sim->unit_wont_fit_at(*c.unit, x, z);
 }
 
 bool nav_spline_blocked(const void* raw, f32 x, f32 z) {
@@ -913,12 +904,14 @@ void Navigator::compute_drive_spline_prepass(const Unit& unit, f64 dt, const map
                                      : turn >= max_turn * 0.99f ? Unit::MotionTurn::SharpTurn
                                                                 : Unit::MotionTurn::Turn;
 
-    const bool refused = moho_active_ && sim_ &&
-                         nav_footprint_fits_at(*sim_, unit.footprint(), pos.x, pos.z) == 0 &&
-                         nav_footprint_fits_at(*sim_, unit.footprint(), from.x, from.z) != 0;
+    const bool refused = sim_ && sim_->unit_wont_fit_at(unit, pos.x, pos.z) &&
+                         !sim_->unit_wont_fit_at(unit, from.x, from.z);
 
     out.has_drive_spline = true;
     out.drive_refused = refused;
+    out.drive_layer = unit.layer_enum();
+    out.drive_alt_footprint = unit.uses_alt_footprint();
+    out.drive_area = sim_ ? sim_->move_area(unit.army()) : MoveArea{};
     out.drive_through_target = through_target_;
     const Vector3* dest = steer_destination();
     out.drive_has_steer_dest = dest != nullptr;
@@ -968,7 +961,10 @@ void Navigator::drive_spline(Unit& unit, f32 max_speed, f64 dt, const map::Terra
         const EntityId rp_id = unit.active_raised_platform_id();
         const Vector3* dest = steer_destination();
         if (pre->snapshot_snaps_to_ground == unit.snaps_to_ground() &&
-            rp_id == pre->drive_platform && pre->drive_through_target == through_target_ &&
+            rp_id == pre->drive_platform && pre->drive_layer == unit.layer_enum() &&
+            pre->drive_alt_footprint == unit.uses_alt_footprint() &&
+            (!sim_ || pre->drive_area == sim_->move_area(unit.army())) &&
+            pre->drive_through_target == through_target_ &&
             pre->drive_has_steer_dest == (dest != nullptr) &&
             (!dest || same_v(*dest, pre->drive_steer_dest)) &&
             same_v(unit.pending_position(), pre->snapshot_pending_pos) &&
@@ -1050,8 +1046,8 @@ void Navigator::drive_spline(Unit& unit, f32 max_speed, f64 dt, const map::Terra
                                                                 : Unit::MotionTurn::Turn;
     // A step onto ground it won't fit leaves it where it was (CalcMoveCommon), and
     // its steering asks for the way afresh.
-    if (moho_active_ && sim_ && nav_footprint_fits_at(*sim_, unit.footprint(), pos.x, pos.z) == 0 &&
-        nav_footprint_fits_at(*sim_, unit.footprint(), from.x, from.z) != 0) {
+    if (sim_ && sim_->unit_wont_fit_at(unit, pos.x, pos.z) &&
+        !sim_->unit_wont_fit_at(unit, from.x, from.z)) {
         // It stays, its velocity gone, and is pushed back toward where it was
         // (CalcMoveCommon: AddImpulse at a hundredth of its top speed).
         unit.set_motion_velocity({});
@@ -1114,9 +1110,8 @@ bool Navigator::drive(Unit& unit, f32 max_speed, f64 dt, const map::Terrain* ter
     // Moho's CUnitMotion refuses a move onto ground the unit won't fit (it
     // did where it was).
     const auto refused = [&](const Vector3& to) {
-        return moho_active_ && sim_ &&
-               nav_footprint_fits_at(*sim_, unit.footprint(), to.x, to.z) == 0 &&
-               nav_footprint_fits_at(*sim_, unit.footprint(), from.x, from.z) != 0;
+        return moho_active_ && sim_ && sim_->unit_wont_fit_at(unit, to.x, to.z) &&
+               !sim_->unit_wont_fit_at(unit, from.x, from.z);
     };
 
     // Held still (a weapon unpacking, a teleport): it keeps its orders.
@@ -1344,9 +1339,8 @@ bool Navigator::drive(Unit& unit, f32 max_speed, f64 dt, const map::Terrain* ter
         } else if (gear_ == Gear::Reverse) {
             const f32 reach = std::max(unit.size_x(), unit.size_z()) + braking;
             const bool blocked =
-                sim_ && nav_footprint_fits_at(*sim_, unit.footprint(),
-                                              pos.x - osc::dmath::sin(heading) * reach,
-                                              pos.z - osc::dmath::cos(heading) * reach) == 0;
+                sim_ && sim_->unit_wont_fit_at(unit, pos.x - osc::dmath::sin(heading) * reach,
+                                               pos.z - osc::dmath::cos(heading) * reach);
             const bool keep =
                 backup_ ? braking <= left
                         : osc::dmath::cos(wrap_angle(osc::dmath::atan2(rx, rz) - heading)) <= 0.15f;
