@@ -8,10 +8,13 @@
 #include "map/heightmap.hpp"
 #include "map/terrain.hpp"
 #include "sim/army_brain.hpp"
+#include "sim/projectile.hpp"
+#include "sim/prop.hpp"
 #include "sim/sim_state.hpp"
 #include "sim/unit.hpp"
 
 extern "C" {
+#include <lauxlib.h>
 #include <lua.h>
 }
 
@@ -55,6 +58,9 @@ struct DeathWorld {
                  "{BlueprintId = 'lift', Categories = {'AIR', 'MOBILE'},"
                  " Defense = {MaxHealth = 100}, Physics = {MotionType = 'RULEUMT_Air', MaxSpeed = "
                  "10}}",
+                 "{BlueprintId = 'acu', Categories = {'COMMAND', 'LAND', 'MOBILE'},"
+                 " Defense = {MaxHealth = 100}, Economy = {BuildCostMass = 50},"
+                 " Physics = {MotionType = 'RULEUMT_Land', MaxSpeed = 1}}",
              }) {
             REQUIRE(state.do_string(std::string("return ") + bp).ok());
             store.register_blueprint(L, osc::blueprints::BlueprintType::Unit, lua_gettop(L));
@@ -91,6 +97,19 @@ struct DeathWorld {
                 end,
             }, {__index = function(_, k) return moho.unit_methods[k] or moho.entity_methods[k] end})
             Kept.__index = Kept
+            function Thing(methods, name)
+                return setmetatable({
+                    name = name,
+                    OnKilled = Kept.OnKilled,
+                    OnAttachedKilled = Kept.OnAttachedKilled,
+                    OnParentKilled = function(self, parent)
+                        table.insert(heard, self.name .. ': parent ' .. parent.name .. ' killed')
+                    end,
+                    OnDestroy = function(self)
+                        table.insert(heard, self.name .. ' destroyed')
+                    end,
+                }, {__index = function(_, k) return methods[k] or moho.entity_methods[k] end})
+            end
             placed = 0
             function make(bp, army, name)
                 placed = placed + 1
@@ -104,7 +123,7 @@ struct DeathWorld {
         )"));
         lua_pushstring(L, "__osc_unit_script_classes");
         lua_newtable(L);
-        for (const char* id : {"tank", "pgen", "lift"}) {
+        for (const char* id : {"tank", "pgen", "lift", "acu"}) {
             lua_pushstring(L, id);
             lua_getglobal(L, "Kept");
             lua_rawset(L, -3);
@@ -117,6 +136,29 @@ struct DeathWorld {
         auto r = state.do_string(code);
         UNSCOPED_INFO((r.ok() ? std::string() : r.error().message));
         return r.ok();
+    }
+
+    void shot(const char* global, int army, bool benign) {
+        auto owned = std::make_unique<osc::sim::Projectile>();
+        owned->set_army(army - 1);
+        owned->set_position({40, 60, 60});
+        if (benign) {
+            auto info = std::make_shared<osc::sim::ProjectileBlueprintInfo>();
+            info->categories.insert("BENIGN");
+            owned->set_blueprint_info(std::move(info));
+        }
+        script(global, *owned, "projectile_methods");
+        sim.entity_registry().register_entity(std::move(owned));
+    }
+
+    void script(const std::string& global, osc::sim::Entity& e, const std::string& methods) {
+        REQUIRE(run(global + " = Thing(moho." + methods + ", '" + global + "')"));
+        lua_State* L = state.raw();
+        lua_getglobal(L, global.c_str());
+        lua_pushstring(L, "_c_object");
+        lua_pushlightuserdata(L, &e);
+        lua_rawset(L, -3);
+        e.set_lua_table_ref(luaL_ref(L, LUA_REGISTRYINDEX));
     }
 
     osc::sim::Unit* unit(const char* global) {
@@ -205,6 +247,28 @@ TEST_CASE("Kill hands OnKilled its damage type and excess ratio as Moho's Kill d
     CHECK(w.run("assert(victim.ratio == " + std::to_string(row.ratio) + ", victim.ratio)"));
 }
 
+TEST_CASE("Kill asks the unit's script whether it can die, and a commander outside the playable "
+          "area dies anyway",
+          "[kill]") {
+    const std::string refusal = GENERATE(as<std::string>{}, "", "a.killable = false",
+                                         "function a:CheckCanBeKilled() error('no') end");
+    const bool commander = GENERATE(false, true);
+    const bool outside = GENERATE(false, true);
+    CAPTURE(refusal, commander, outside);
+    DeathWorld w;
+    REQUIRE(w.run(std::string("a = make('") + (commander ? "acu" : "tank") + "', 1, 'a')"));
+    REQUIRE(w.run(refusal));
+    const float x = w.unit("a")->position().x;
+    w.sim.set_playable_rect(outside ? x + 1.0f : x - 1.0f, 0.0f, x + 50.0f, 256.0f);
+    CHECK(w.run("assert(moho.unit_methods.SetCanBeKilled == nil)"));
+
+    REQUIRE(w.run("a:Kill()"));
+    const bool dies = refusal.empty() || (commander && outside);
+    CHECK(w.run(std::string("assert(heard_as_text() == '") + (dies ? "a dead, a killed" : "") +
+                "', heard_as_text())"));
+    CHECK(w.unit("a")->is_dying() == dies);
+}
+
 TEST_CASE("A transport's passengers die in its Kill after its SetDead, each let go first and "
           "with an excess ratio of 10, unless they cannot be killed",
           "[kill][transport]") {
@@ -231,6 +295,41 @@ TEST_CASE("A transport's passengers die in its Kill after its SetDead, each let 
         CHECK_FALSE(w.unit("a")->is_dying());
         CHECK_FALSE(w.unit("a")->transport_id());
     }
+}
+
+TEST_CASE("A passenger killed after its destruction was queued is let go first, as any passenger",
+          "[kill][transport]") {
+    const bool queued = GENERATE(false, true);
+    CAPTURE(queued);
+    DeathWorld w;
+    REQUIRE(w.run("t = make('lift', 1, 't') a = make('tank', 1, 'a')"));
+    osc::sim::Unit& lift = *w.unit("t");
+    lift.set_transport_capacity(4);
+    w.unit("a")->attach_to_transport(&lift, w.sim.entity_registry(), w.state.raw());
+    REQUIRE(w.run(queued ? "a:Destroy() a:Kill()" : "a:Kill()"));
+    CHECK(w.run("assert(heard_as_text() == 't drops a, a dead, a killed', heard_as_text())"));
+    CHECK(w.run("assert(a.ratio == 10, a.ratio)"));
+    CHECK(lift.cargo_ids().empty());
+    CHECK_FALSE(w.unit("a")->transport_id());
+    w.sim.run_deletion_queue();
+    CHECK(w.run("assert(heard_as_text() == 't drops a, a dead, a killed', heard_as_text())"));
+}
+
+TEST_CASE("A transport killed after its destruction was queued takes its passengers with it",
+          "[kill][transport]") {
+    DeathWorld w;
+    REQUIRE(w.run("t = make('lift', 1, 't') a = make('tank', 1, 'a') b = make('tank', 1, 'b')"));
+    osc::sim::Unit& lift = *w.unit("t");
+    lift.set_transport_capacity(4);
+    for (const char* name : {"a", "b"}) {
+        w.unit(name)->attach_to_transport(&lift, w.sim.entity_registry(), w.state.raw());
+    }
+    REQUIRE(w.run("t:Destroy() t:Kill()"));
+    const char* expected =
+        "t dead, t drops a, a dead, a killed, t drops b, b dead, b killed, t killed";
+    CHECK(w.run(std::string("assert(heard_as_text() == '") + expected + "', heard_as_text())"));
+    w.sim.run_deletion_queue();
+    CHECK(w.run(std::string("assert(heard_as_text() == '") + expected + "', heard_as_text())"));
 }
 
 TEST_CASE("A transport killed where its passengers cannot stand keeps those its kill spares, "
@@ -303,4 +402,52 @@ TEST_CASE("A unit killed in its carrier's storage leaves it unheard, but stays i
     CHECK(w.run("assert(a.ratio == 10, a.ratio)"));
     CHECK(carrier.is_stored_unit(stored.entity_id()) == aircraft);
     CHECK(stored.transport_id() == (aircraft ? carrier.entity_id() : osc::sim::EntityId()));
+}
+
+TEST_CASE("GetParent answers what an entity is attached to, its transport for a carried unit, else "
+          "itself",
+          "[attach][transport]") {
+    DeathWorld w;
+    REQUIRE(w.run("u = make('pgen', 1, 'u') t = make('lift', 1, 't') a = make('tank', 1, 'a')"));
+    osc::sim::Unit& lift = *w.unit("t");
+    lift.set_transport_capacity(4);
+    w.shot("shot", 1, false);
+    CHECK(w.run("assert(a:GetParent() == a and shot:GetParent() == shot)"));
+
+    SECTION("a unit a script attached, as a factory does the unit it builds") {
+        REQUIRE(w.run("a:AttachBoneTo(-2, u, 0)"));
+        CHECK(w.run("assert(a:GetParent() == u and u:GetParent() == u)"));
+        REQUIRE(w.run("u:Destroy()"));
+        CHECK(w.run("assert(a:GetParent() == u)"));
+        REQUIRE(w.run("a:DetachFrom()"));
+        CHECK(w.run("assert(a:GetParent() == a)"));
+    }
+    SECTION("a carried unit") {
+        w.unit("a")->attach_to_transport(&lift, w.sim.entity_registry(), w.state.raw());
+        CHECK(w.run("assert(a:GetParent() == t and t:GetParent() == t)"));
+    }
+    SECTION("a projectile") {
+        REQUIRE(w.run("shot:AttachTo(u, -1)"));
+        CHECK(w.run("assert(shot:GetParent() == u)"));
+    }
+}
+
+TEST_CASE("A prop's Kill hands it to its OnKilled each time until its destruction is carried out",
+          "[kill][props]") {
+    const bool queued = GENERATE(false, true);
+    CAPTURE(queued);
+    DeathWorld w;
+    auto owned = std::make_unique<osc::sim::Prop>();
+    owned->set_position({40, 10, 60});
+    w.script("p", *owned, "prop_methods");
+    w.sim.entity_registry().register_entity(std::move(owned));
+    REQUIRE(w.run("function p:OnKilled() table.insert(heard, 'p killed') self:Destroy() end"));
+    if (queued) {
+        REQUIRE(w.run("p:Destroy()"));
+    }
+    REQUIRE(w.run("p:Kill() p:Kill()"));
+    CHECK(w.run("assert(heard_as_text() == 'p killed, p killed', heard_as_text())"));
+    w.sim.run_deletion_queue();
+    REQUIRE(w.run("p:Kill()"));
+    CHECK(w.run("assert(heard_as_text() == 'p killed, p killed, p destroyed', heard_as_text())"));
 }

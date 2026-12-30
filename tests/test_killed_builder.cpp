@@ -356,6 +356,107 @@ TEST_CASE("A building killed as it upgrades takes the unfinished upgrade with it
     CHECK(w.sim.occupancy().ground_at(39, 39));
 }
 
+TEST_CASE("An unfinished upgrade already queued for deletion dies as its building's OnKilled kills "
+          "it, and is deleted once",
+          "[kill][upgrade]") {
+    World w;
+    w.run(R"(
+        function Plain:OnStartBuild(target) self.UnitBeingBuilt = target end
+        local killed = Plain.OnKilled
+        function Plain:OnKilled(...)
+            killed(self)
+            if self.UnitBeingBuilt then
+                assert(moho.entity_methods.BeenDestroyed(self.UnitBeingBuilt))
+                self.UnitBeingBuilt:Kill()
+            end
+        end
+    )");
+    Unit& a = w.make("a", "mex1", 1, 40.0f, 40.0f);
+    w.order(a, CommandType::Upgrade, "mex2", 40.0f, 40.0f);
+    w.until("the upgrade begins", [&] { return a.is_building(); });
+    const EntityId frame = a.build_target_id();
+
+    w.run("a:Kill()");
+    CHECK(w.heard() == "a OnKilled; frame OnKilled; ");
+    CHECK(w.sim.get_army(0)->get_stat("Units_Killed", 0) == 2);
+    REQUIRE(w.unit(frame));
+    CHECK(w.unit(frame)->is_dying());
+    w.sim.tick();
+    w.sim.tick();
+    CHECK(w.heard() == "a OnKilled; frame OnKilled; frame OnDestroy; ");
+    CHECK_FALSE(w.unit(frame));
+    CHECK(w.unit(a.entity_id()));
+}
+
+TEST_CASE("Kill asks whether a unit is dead, not whether its destruction is queued", "[kill]") {
+    const bool queued = GENERATE(false, true);
+    CAPTURE(queued);
+    World w;
+    const EntityId id = w.make("a", "builder", 1, 20.5f, 20.5f).entity_id();
+    if (queued) {
+        w.run("moho.entity_methods.Destroy(a) assert(moho.entity_methods.BeenDestroyed(a))");
+    }
+    w.run("a:Kill()");
+    CHECK(w.heard() == "a OnKilled; ");
+    w.run("a:Kill()");
+    CHECK(w.heard() == "a OnKilled; ");
+    CHECK(w.sim.get_army(0)->get_stat("Units_Killed", 0) == 1);
+    w.sim.tick();
+    w.sim.tick();
+    CHECK(w.heard() == (queued ? "a OnKilled; a OnDestroy; " : "a OnKilled; "));
+    CHECK((w.unit(id) == nullptr) == queued);
+}
+
+TEST_CASE("Kill does nothing in a unit's OnDestroy, but still kills a unit further down the "
+          "deletion queue",
+          "[kill]") {
+    World w;
+    w.make("a", "builder", 1, 20.5f, 20.5f);
+    w.make("b", "builder", 1, 30.5f, 20.5f);
+    w.run(R"(
+        local gone = Plain.OnDestroy
+        function Plain:OnDestroy()
+            gone(self)
+            a:Kill()
+            b:Kill()
+        end
+        moho.entity_methods.Destroy(a)
+        moho.entity_methods.Destroy(b)
+    )");
+    w.sim.tick();
+    w.sim.tick();
+    CHECK(w.heard() == "a OnDestroy; b OnKilled; b OnDestroy; ");
+}
+
+TEST_CASE("A builder killed after its destruction was queued ends its work in the kill, once",
+          "[kill][build]") {
+    const bool captor = GENERATE(false, true);
+    CAPTURE(captor);
+    World w;
+    Unit& a = w.make("a", "builder", 1, 20.5f, 20.5f);
+    const EntityId id = a.entity_id();
+    if (captor) {
+        Unit& target = w.make("target", "pgen", 2, 24.0f, 20.0f);
+        w.order(a, CommandType::Capture, target);
+        w.until("the capture begins", [&] { return target.is_being_captured(); });
+    } else {
+        w.order(a, CommandType::BuildMobile, "pgen", 24.0f, 20.0f);
+        w.until("the build begins", [&] { return a.is_building(); });
+    }
+    w.order(a, CommandType::Move, EntityId(), {60.0f, 10.0f, 60.0f});
+
+    w.run("moho.entity_methods.Destroy(a) a:Kill()");
+    const std::string told = captor
+                                 ? "target OnFailedBeingCaptured; a OnFailedCapture; a OnKilled; "
+                                 : "a OnFailedToBuild; a OnKilled; ";
+    CHECK(w.heard() == told);
+    CHECK(a.command_queue().empty());
+    w.sim.tick();
+    CHECK(w.heard() == told + "a OnDestroy; ");
+    CHECK_FALSE(w.unit(id));
+    w.sim.tick();
+}
+
 TEST_CASE("A factory killed at a build lets its unfinished unit go, and neither hears of it",
           "[kill][build]") {
     World w;

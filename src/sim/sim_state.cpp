@@ -644,7 +644,7 @@ void SimState::transport_detach_unit(Unit& transport, Unit& unit, const map::Ter
         unit.set_unit_state("Attached", false);
         return;
     }
-    transport.detach_cargo({unit.entity_id()}, entity_registry_, L_, terrain);
+    transport.detach_cargo({unit.entity_id()}, entity_registry_, L_, terrain, true, false, true);
 }
 
 void SimState::record_unit_death(Unit& unit, i32 killer_army) {
