@@ -612,10 +612,6 @@ public:
     /// Drain entity IDs that need kill_cleanup (rebuilt lazily after StateIO::load).
     std::vector<EntityId> take_pending_kill_cleanup() const;
 
-    /// Registered units holding non-zero storage, in exact registry_seq_ order.
-    const std::vector<Unit*>& storage_units() const;
-    void note_storage_unit_changed(Unit& unit, bool holds_nonzero_storage) const;
-
     /// Registered units with jammer_blips() > 0.
     const std::vector<Unit*>& jammer_units() const;
     void note_jammer_unit_changed(Unit& unit) const;
@@ -1080,8 +1076,6 @@ private:
     mutable bool rally_units_dirty_ = false;
     mutable std::vector<EntityId> pending_kill_cleanup_;
     mutable bool pending_kill_cleanup_dirty_ = false;
-    mutable std::vector<Unit*> storage_units_;
-    mutable bool storage_units_dirty_ = false;
     mutable std::vector<Unit*> jammer_units_;
     mutable bool jammer_units_dirty_ = false;
     mutable std::array<std::vector<EntityId>, kReconVisArmies> gone_recon_entities_;
@@ -1128,7 +1122,6 @@ private:
     void index_add_live_command_ref(u32 command_id) const;
     void index_remove_live_command_ref(u32 command_id) const;
     void ensure_rally_units() const;
-    void ensure_storage_units() const;
     void ensure_jammer_units() const;
 
     bool any_unit_collider_impl(f32 x0, f32 z0, f32 x1, f32 z1, bool (*visit)(const Entity&, void*),

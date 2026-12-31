@@ -11,6 +11,7 @@
 #include "sim/replay.hpp"
 #include "sim/saved_game.hpp"
 #include "sim/shield.hpp"
+#include "sim/sim_snapshot.hpp"
 #include "sim/sim_state.hpp"
 #include "sim/unit.hpp"
 #include "lua/lua_state.hpp"
@@ -529,6 +530,95 @@ TEST_CASE("Each storage adds its whole number to the army's", "[army][economy]")
     sim.tick();
     CHECK(most == held);
     CHECK(brain.get_stat(mass ? "Economy_MaxStorage_Mass" : "Economy_MaxStorage_Energy") == held);
+}
+
+TEST_CASE("A unit's storage joins and leaves its army's total at the unit's own step",
+          "[army][economy]") {
+    enum class Next { Produces, Paused, Dying, BeingBuilt };
+    const Next next = GENERATE(Next::Produces, Next::Paused, Next::Dying, Next::BeingBuilt);
+    CAPTURE(next);
+    osc::sim::ArmyBrain brain;
+    brain.set_extra_storage(0.0, 100.0);
+    osc::sim::Unit store;
+    store.set_army(0);
+    store.economy().production_active = true;
+    store.economy().storage_mass = 650.0;
+    store.economy().storage_energy = 4000.0;
+    store.manage_resources(&brain);
+    CHECK(brain.economy().mass.max_storage == 650.0f);
+    CHECK(brain.economy().energy.max_storage == 4100.0f);
+
+    if (next == Next::Paused) {
+        store.economy().production_active = false;
+    } else if (next == Next::Dying) {
+        store.begin_dying();
+    } else if (next == Next::BeingBuilt) {
+        store.set_is_being_built(true);
+    }
+    store.manage_resources(&brain);
+    const bool holds = next == Next::Produces;
+    CHECK(brain.economy().mass.max_storage == (holds ? 650.0f : 0.0f));
+    CHECK(brain.economy().energy.max_storage == (holds ? 4100.0f : 100.0f));
+}
+
+TEST_CASE("A unit destroyed as a beat starts keeps its storage in its army's total until the "
+          "beat deletes it",
+          "[army][economy]") {
+    const bool destroyed = GENERATE(true, false);
+    CAPTURE(destroyed);
+    osc::lua::LuaState lua;
+    osc::sim::SimState sim{lua.raw(), nullptr};
+    sim.add_army("ARMY_1", "ARMY_1");
+    osc::sim::ArmyBrain& brain = *sim.get_army(0);
+    brain.set_extra_storage(200.0, 0.0);
+    auto store = std::make_unique<osc::sim::Unit>();
+    store->set_army(0);
+    store->economy().production_active = true;
+    store->economy().storage_mass = 800.0;
+    osc::sim::Unit* unit = store.get();
+    sim.entity_registry().register_entity(std::move(store));
+    sim.tick();
+    REQUIRE(brain.economy().mass.max_storage == 1000.0f);
+    brain.set_stored_resources(900.0, 0.0);
+
+    if (destroyed) {
+        sim.entity_registry().destroy(*unit);
+    }
+    sim.tick();
+    CHECK(brain.economy().mass.stored == 900.0f);
+    CHECK(brain.economy().mass.max_storage == (destroyed ? 200.0f : 1000.0f));
+    sim.tick();
+    CHECK(brain.economy().mass.stored == (destroyed ? 200.0f : 900.0f));
+}
+
+TEST_CASE("A save keeps each unit's storage in its army's total", "[army][economy][savegame]") {
+    osc::lua::LuaState lua;
+    osc::sim::SimState sim{lua.raw(), nullptr};
+    sim.add_army("ARMY_1", "ARMY_1");
+    sim.get_army(0)->set_extra_storage(0.0, 100.0);
+    auto store = std::make_unique<osc::sim::Unit>();
+    store->set_army(0);
+    store->economy().production_active = true;
+    store->economy().storage_energy = 4000.0;
+    const osc::sim::EntityId id = sim.entity_registry().register_entity(std::move(store));
+    sim.tick();
+
+    std::vector<osc::u8> snapshot;
+    lua_settop(lua.raw(), 0);
+    REQUIRE(osc::sim::save_snapshot(sim, snapshot).empty());
+    osc::lua::LuaState lua2;
+    lua_settop(lua2.raw(), 0);
+    osc::sim::SimState restored{lua2.raw(), nullptr};
+    restored.add_army("ARMY_1", "ARMY_1");
+    REQUIRE(osc::sim::load_snapshot(restored, snapshot).empty());
+    const osc::sim::ArmyBrain& army = *restored.get_army(0);
+    CHECK(army.economy().energy.max_storage == 4100.0f);
+
+    auto* unit = static_cast<osc::sim::Unit*>(restored.entity_registry().find(id));
+    REQUIRE(unit);
+    unit->economy().production_active = false;
+    restored.tick();
+    CHECK(army.economy().energy.max_storage == 100.0f);
 }
 
 TEST_CASE("The economy's stats are added up as floats", "[army][stats][economy]") {

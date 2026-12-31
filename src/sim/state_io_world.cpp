@@ -282,6 +282,8 @@ void StateIO::save(StateWriter& w, const ArmyBrain& a, const SimState& sim) {
     w.f64v(a.handicap_);
     w.f64v(a.extra_storage_mass_);
     w.f64v(a.extra_storage_energy_);
+    w.pod(a.storage_mass_);
+    w.pod(a.storage_energy_);
     w.f32v(a.pending_.mass);
     w.f32v(a.pending_.energy);
     w.f32v(a.bank_.mass);
@@ -390,6 +392,8 @@ void StateIO::load(StateReader& r, ArmyBrain& a, SimState& sim) {
     a.handicap_ = r.f64v();
     a.extra_storage_mass_ = r.f64v();
     a.extra_storage_energy_ = r.f64v();
+    a.storage_mass_ = r.pod<i64>();
+    a.storage_energy_ = r.pod<i64>();
     a.pending_.mass = r.f32v();
     a.pending_.energy = r.f32v();
     a.bank_.mass = r.f32v();

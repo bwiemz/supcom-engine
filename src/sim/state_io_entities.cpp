@@ -1742,6 +1742,8 @@ void StateIO::save(StateWriter& w, const Unit& u) {
     w.b(u.refuel_started_);
     w.b(u.dock_repair_asked_);
     w.b(u.holds_storage_);
+    w.f32v(u.held_storage_.mass);
+    w.f32v(u.held_storage_.energy);
     w.b(u.air_class_);
     w.i32v(u.docking_slots_);
     const StagingRules& st = u.staging_rules();
@@ -2523,6 +2525,8 @@ void StateIO::load(StateReader& r, Unit& u, SimState& sim) {
     u.refuel_started_ = r.b();
     u.dock_repair_asked_ = r.b();
     u.holds_storage_ = r.b();
+    u.held_storage_.mass = r.f32v();
+    u.held_storage_.energy = r.f32v();
     u.air_class_ = r.b();
     u.docking_slots_ = r.i32v();
     {
@@ -2706,12 +2710,12 @@ void StateIO::load(StateReader& r, Unit& u, SimState& sim) {
     // destroyed_this_tick_, live_queue_command_refs_, released_command_ids_,
     // live_queue_command_refs_dirty_,
     // rally_units_, rally_units_dirty_, pending_kill_cleanup_, pending_kill_cleanup_dirty_,
-    // storage_units_, storage_units_dirty_, jammer_units_, jammer_units_dirty_,
+    // jammer_units_, jammer_units_dirty_,
     // gone_recon_entities_, dirty_coords_, dirty_coords_batch_,
     // dirty_coords_all_, dirty_coords_has_dead_, destroy_epoch_, proj_shooter_epoch_)
     // and Unit's transient index / recon mask caches (intel_dirty_,
     // recon_any_mask_, recon_omni_mask_, los_ever_mask_, target_grid_cell_, target_grid_slot_,
-    // target_grid_army_slot_, in_storage_index_)
+    // target_grid_army_slot_)
     // follow from the loaded units and recon state and are rebuilt lazily / in build_intel_grids.
     sim.entity_registry().invalidate_unit_indexes();
 }

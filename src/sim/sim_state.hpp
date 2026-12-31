@@ -1316,7 +1316,6 @@ private:
     /// triggers and its unit-cap stats.
     void tick_army_economy(size_t index);
     void fire_stat_triggers(ArmyBrain& army);
-    void count_held_storage();
     /// Moho's CArmyImpl::OnTick, each army in turn: its economy, with Moho
     /// pathing its navigators and steering, its units' weapons, its path
     /// searches.

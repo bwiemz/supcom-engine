@@ -775,10 +775,8 @@ public:
     bool producing() const {
         return economy_ && economy_->production_active && !is_being_built_ && !dying_;
     }
-    /// Whether its last step kept its storage in its army's (Moho's CEconStorage).
-    bool holds_storage() const { return holds_storage_; }
-    bool in_storage_index() const { return in_storage_index_; }
-    void set_in_storage_index(bool on) const { in_storage_index_ = on; }
+    /// Its storage in its army's total (Moho's Unit::mExtraStorage), replaced by `amount`.
+    void hold_storage(ArmyBrain& army, EconValue amount);
 
     f32 max_speed() const { return max_speed_; }
     void set_max_speed(f32 s) { max_speed_ = s; }
@@ -4000,6 +3998,7 @@ private:
     bool using_alt_footprint_ = false;
     bool force_alt_footprint_ = false;
     bool holds_storage_ = false;
+    EconValue held_storage_;
     bool auto_mode_ = false;
     bool has_painted_intel_ = false;
     bool intel_dirty_ = true;
@@ -4206,7 +4205,6 @@ private:
     bool cloaked_ = false;
     bool radar_stealth_ = false;
     bool sonar_stealth_ = false;
-    mutable bool in_storage_index_ = false; // transient: tracked in EntityRegistry::storage_units_
     bool repeat_queue_ = false;
     bool auto_surface_mode_ = false;
     bool auto_overcharge_ = false;

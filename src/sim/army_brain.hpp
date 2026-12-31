@@ -65,13 +65,8 @@ struct ResourceState {
     f64 requested = 0.0;
     f32 stored = 0.0f;   ///< a float, as Moho's mTotals.mStored
     f32 reclaimed = 0.0f; ///< a float, as Moho's mTotals.mReclaimed
-    f32 max_storage = 200.0f;
+    f32 max_storage = 0.0f;
 };
-
-/// Moho's CEconStorage::Chng adds int64(float).
-inline i64 add_storage(i64 held, f64 amount) {
-    return held + static_cast<i64>(static_cast<f32>(amount));
-}
 
 struct EconomyState {
     ResourceState mass;
@@ -183,11 +178,12 @@ public:
         bank_.mass += tick.mass;
         bank_.energy += tick.energy;
     }
-    void count_storage(i64 held_mass, i64 held_energy) {
-        economy_.mass.max_storage =
-            static_cast<f32>(std::max(i64{0}, add_storage(held_mass, extra_storage_mass_)));
-        economy_.energy.max_storage =
-            static_cast<f32>(std::max(i64{0}, add_storage(held_energy, extra_storage_energy_)));
+    /// Moho's CEconStorage::Chng: int64 of each of a storage's floats, into or out of the total.
+    void change_storage(f64 mass, f64 energy, i64 direction) {
+        storage_mass_ += static_cast<i64>(static_cast<f32>(mass)) * direction;
+        storage_energy_ += static_cast<i64>(static_cast<f32>(energy)) * direction;
+        economy_.mass.max_storage = static_cast<f32>(std::max(i64{0}, storage_mass_));
+        economy_.energy.max_storage = static_cast<f32>(std::max(i64{0}, storage_energy_));
     }
     /// Units' production and an ally's overflow: also Moho's mPendingResources (Economy_Trend_*).
     void bank_pending(const EconValue& tick) {
@@ -210,19 +206,14 @@ public:
     /// replaces it whole, its amount in one resource and none in the other
     /// (cfunc_CAiBrainGiveStorageL), so GiveStorage('MASS', a) then
     /// GiveStorage('ENERGY', b) leaves b energy and no extra mass, as the
-    /// original game does. Kept apart because update_economy recounts the
-    /// units' part every tick; applied to max_storage at once too, so a
-    /// GiveResource in the same script call can fill it.
+    /// original game does.
     f64 extra_storage_mass() const { return extra_storage_mass_; }
     f64 extra_storage_energy() const { return extra_storage_energy_; }
     void set_extra_storage(f64 mass, f64 energy) {
-        const i64 held_mass =
-            add_storage(add_storage(0, economy_.mass.max_storage), -extra_storage_mass_);
-        const i64 held_energy =
-            add_storage(add_storage(0, economy_.energy.max_storage), -extra_storage_energy_);
+        change_storage(extra_storage_mass_, extra_storage_energy_, -1);
         extra_storage_mass_ = mass;
         extra_storage_energy_ = energy;
-        count_storage(held_mass, held_energy);
+        change_storage(mass, energy, 1);
     }
     /// The share of what it asked the economy's last tick granted each
     /// resource, as Moho reports it (mLastUseActual over the requests).
@@ -526,6 +517,8 @@ private:
     f64 handicap_ = 0.0;
     f64 extra_storage_mass_ = 0.0; // GiveStorage's pair
     f64 extra_storage_energy_ = 0.0;
+    i64 storage_mass_ = 0; // Moho's mTotals.mMaxStorage
+    i64 storage_energy_ = 0;
     EconValue pending_;
     EconValue bank_;
 
