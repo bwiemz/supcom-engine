@@ -42,7 +42,7 @@ set(OSC_DATA_TESTS_GATE
     enhance-wreck-test factory-assist-test factory-rally-test ferry-test fire-test flags-test formation-test font-test fow-test guard-engage-test guard-abort-test rebuilder-guard-test mobile-build-start-test build-site-join-test build-site-blocked-test assist-beam-test drown-test layer-transition-test spawn-layer-test warp-test
     feedback-render-test focus-army-test command-sources-test footfall-test full-smoke-test ghost-render-test mesh-texture-test mesh-load-test hull-facing-test
     input-test intel-field-test intel-overlay-test intel-test interp-test issue-checks-test itemlist-render-test
-    economy-overlay-test jammer-blip-test jammer-test keyboard-test keymap-test
+    economy-overlay-test attached-lifebar-test jammer-blip-test jammer-test keyboard-test keymap-test
     layercap-test lighting-test los-test map-parse-test wave-test material-test bloom-test build-shader-test effect-mesh-test dispatch-matrix-test skinning-test prop-material-test clipped-shadow-test shadow-map-test lowstub-test manip-test map-armies-test massstub-test massstub2-test missile-test
     lod-test massstub3-test massstub4-test medstub-test meshless-test move-test naval-depth-test need-unpack-test no-rush-test normal-test notify-upgrade-test
     onframe-test particle-render-test path-test phase2-test phase3-test placement-layers-test pod-rebuild-test phase4-test phase5-test
