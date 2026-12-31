@@ -121,6 +121,15 @@ public:
     PathFinder& finder() { return finder_; }
     const PathFinder& finder() const { return finder_; }
 
+    struct Probe {
+        bool reached = false;
+        Cell cell; ///< where its way ends: in the goal, or the nearest it got
+    };
+    /// Moho's CAiPathNavigator::CanPathTo, on a navigator made for the question.
+    static Probe can_path_to(const blueprints::Footprint& fp, i32 footprint_class, bool on_water,
+                             const PathWorld& world, PathTables& tables, const NavGoal& goal, f32 x,
+                             f32 z);
+
     // PathListener: Moho's OnEvent.
     void on_path_event(bool reached, const std::vector<Cell>& cells) override;
 

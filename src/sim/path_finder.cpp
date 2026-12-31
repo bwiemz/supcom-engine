@@ -117,6 +117,12 @@ void PathFinder::prepare(const PathWorld& world, SearchType type, Cell anchor, f
     history_.push_front(window);
 }
 
+void PathFinder::prepare_probe(const PathWorld& world, Cell anchor, f32 x, f32 z) {
+    footprint_.flags |= blueprints::kFootprintIgnoreStructures;
+    prepare(world, SearchType::None, anchor, x, z);
+    has_occupancy_mask_ = true;
+}
+
 f32 PathFinder::heuristic(Cell c) const {
     const OccupancyRect& o = goal_.outer;
     const i32 dx = std::max({0, o.x0 - c.x, c.x - o.x1 + 1});

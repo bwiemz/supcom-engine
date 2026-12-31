@@ -20,8 +20,9 @@ class Entity;
 ///
 /// An entity links when it is made and when its collision shape changes.
 /// One that moved or turned relinks as its move is committed (Moho's
-/// AdvanceCoords), and only if its cells changed. One without a
-/// shape is in no cell. An entity leaves when it is freed: Moho deletes a
+/// AdvanceCoords), and only if its cells changed. A unit's box is then
+/// widened to its skirt (Unit::UpdateCollision); set, a shape links as it
+/// is. One without a shape is in no cell. An entity leaves when it is freed: Moho deletes a
 /// destroyed one at the end of the beat, so until then a gather finds it.
 class CollisionCells {
 public:
@@ -51,7 +52,8 @@ public:
 
     /// Link `e` where its collision box is now, relinking it if its cells
     /// changed, or unlink it if it has no shape (Moho's UpdateRect).
-    void link(Entity& e);
+    /// `shape_set`: its shape was just set, so a unit's skirt doesn't count.
+    void link(Entity& e, bool shape_set = false);
     /// Take `e` out (Moho's CollisionShapeBase::Remove).
     void unlink(Entity& e);
 
@@ -90,7 +92,7 @@ public:
     /// after a load go on in the same order.
     u64 link_count() const { return seq_; }
     /// After a load: link each of `entities` with its saved order (its
-    /// CellLink's seq, its cells taken from where it is), then go on
+    /// CellLink's seq and by_shape, its cells taken from where it is), then go on
     /// counting from `count`.
     void restore(std::vector<Entity*> entities, u64 count);
 
@@ -159,7 +161,8 @@ private:
     u64 seq_ = 0;
     u64 units_epoch_ = 0;
 
-    /// The cells `e`'s collision box covers now, none without a shape. Sets `finite` to
+    /// The cells `e`'s collision box covers now (a unit's widened to its skirt, unless its
+    /// link is by_shape), none without a shape. Sets `finite` to
     /// whether all four world-space XZ bounds were finite.
     std::optional<Rect> cells_of(const Entity& e, bool& finite) const;
     BucketPool& pool_for(const Entity& e);

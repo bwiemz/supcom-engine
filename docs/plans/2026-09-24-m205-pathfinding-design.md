@@ -48,6 +48,9 @@ These findings come from counting a benchmark game's searches and profiling it w
 
 - **Regions and portals:** long paths are found over a coarse graph of regions and portals, and refined only near the unit.
 - **`CanPathTo`** answers from the same graph (it answers from grid connectivity since M185).
+  *Done (2026-12-31) — fix/spatial-queries: with Moho's pathing `CanPathTo` searches the path tables at once, as Moho's
+  `CAiPathNavigator::CanPathTo`: the footprint must fit at the place, structures don't count where it searches cell by
+  cell, and it gets 500 units of work.*
 - **The seabed** becomes a layer for amphibious units.
 
 ## Risks
