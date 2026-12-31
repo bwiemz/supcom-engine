@@ -1534,6 +1534,14 @@ TEST_CASE("A repair task made for an enhancing unit takes over its work as it is
     works_on_enhancement(w, enhancing);
     eng->manipulators().front()->set_enabled(false);
     if (given == CommandType::Patrol) {
+        // A patrol finds what it helps by its shape in the collision cells, as in a game.
+        w.sim.entity_registry().init_spatial_grid(64, 64);
+        osc::sim::CollisionShape shape;
+        shape.type = osc::sim::CollisionShapeType::BOX;
+        shape.sx = 0.5f;
+        shape.sy = 0.5f;
+        shape.sz = 0.5f;
+        w.site->set_collision_shape(shape);
         UnitCommand leg;
         leg.type = CommandType::Patrol;
         leg.target_pos = {0.0f, 0.0f, 20.0f};
