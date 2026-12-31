@@ -20,6 +20,7 @@
 #include "sim/bone_data.hpp"
 #include "sim/lua_bytes.hpp"
 #include "sim/lua_profile.hpp"
+#include "sim/manipulator.hpp"
 #include "sim/projectile.hpp"
 #include "sim/prop.hpp"
 #include "sim/replay.hpp"
@@ -3849,4 +3850,68 @@ TEST_CASE("A weapon takes the blip with another weapon's target, and passing ove
     CHECK(gun.aim_spot_target == nearest);
     tick_until([&] { w.sim.tick(); }, "the gun takes the blip again", 10,
                [&] { return gun.target_blip == blip_id; });
+}
+
+TEST_CASE("A turret aiming at a blip leads it by the blip's last move, a tick behind the step its "
+          "unit has just made; one aiming at the unit, by that step",
+          "[tick-phases][recon][blip][weapons]") {
+    const bool on_blip = GENERATE(true, false);
+    CAPTURE(on_blip);
+    Recon w(2);
+    w.eye("eye", 0, 100.0f, 100.0f, "Vision", 40.0f);
+    Unit& t = w.make("t", "tank", 2, 110.0f, 100.0f);
+    Unit& a = w.make("a", "tank", 1, 95.0f, 100.0f);
+    osc::sim::BoneData bones;
+    osc::sim::BoneInfo turret;
+    turret.name = "turret";
+    bones.bones.push_back(turret);
+    bones.index_names();
+    a.set_bone_data(&bones);
+    a.init_animated_bones();
+    auto* aim = static_cast<osc::sim::AimManipulator*>(
+        a.add_manipulator(std::make_unique<osc::sim::AimManipulator>()));
+    aim->set_weapon(0, "Gun");
+    aim->set_yaw_bone(0);
+    aim->set_firing_arc(-180.0f, 180.0f, 3600.0f, 0.0f, 0.0f, 0.0f);
+    Weapon& gun = w.arm(a, nullptr);
+    gun.enabled = false;
+    gun.lead_target = false;
+    gun.projectile_physics.reset();
+    gun.always_recheck_target = false;
+    w.tick_to(4);
+    const osc::sim::ReconBlip* blip = w.sim.blip_of(t, 0);
+    REQUIRE(blip);
+    gun.set_target_entity(t.entity_id(), on_blip ? blip->id : osc::sim::EntityId());
+    gun.target_check_clock = 1000000;
+    t.set_max_speed(5.0f);
+    Unit::Drive drive;
+    drive.max_accel = 5.0f;
+    t.set_drive(drive);
+    UnitCommand move;
+    move.type = CommandType::Move;
+    move.target_pos = {110.0f, 10.0f, 130.0f};
+    t.push_command(move, false);
+    osc::sim::Vector3 before = t.position();
+    osc::sim::Vector3 last_step{};
+    int compared = 0;
+    for (int i = 0; i < 40 && compared < 10; ++i) {
+        w.sim.tick();
+        const osc::sim::Vector3 now = t.position();
+        const osc::sim::Vector3 step{now.x - before.x, now.y - before.y, now.z - before.z};
+        if (step.z != 0.0f) {
+            const osc::sim::Vector3 lead = on_blip ? last_step : t.tick_velocity();
+            const osc::sim::Vector3 at = t.target_point(-1);
+            const osc::sim::Vector3& from = aim->aim_from();
+            REQUIRE(osc::sim::has_direction(gun.aiming_at));
+            INFO("tick " << w.sim.tick_count() << ": step " << step.z << ", the one before "
+                         << last_step.z);
+            CHECK(std::atan2(gun.aiming_at.x, gun.aiming_at.z) ==
+                  Catch::Approx(std::atan2(at.x + lead.x - from.x, at.z + lead.z - from.z))
+                      .margin(1e-4));
+            ++compared;
+        }
+        last_step = step;
+        before = now;
+    }
+    REQUIRE(compared == 10);
 }

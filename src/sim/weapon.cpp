@@ -1880,10 +1880,20 @@ Vector3 Weapon::point_on(const Entity& target) const {
                             : collision_centre(target);
 }
 
+Vector3 Weapon::target_velocity(const Entity& target) const {
+    const SimState* sim = target_blip ? target.sim_state() : nullptr;
+    if (const ReconBlip* blip = sim ? sim->find_blip(target_blip) : nullptr) {
+        const Vector3& p = blip->position;
+        const Vector3& was = blip->last_position;
+        return {p.x - was.x, p.y - was.y, p.z - was.z};
+    }
+    return velocity_now(target);
+}
+
 Weapon::Lead Weapon::lead(const Entity& target, const Vector3& from,
                           const Vector3& muzzle_forward) const {
     Vector3 at = point_on(target);
-    const Vector3 v = velocity_now(target);
+    const Vector3 v = target_velocity(target);
     // Moho adds this even to a target that has made its step; FAF's exe doesn't (Aim.hook)
     const EntityRegistry* registry = target.registry();
     if (!registry || !registry->faf_exe() || !has_stepped(target)) {
