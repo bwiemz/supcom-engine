@@ -446,7 +446,8 @@ public:
     /// unit closer than its UseOOBTestZoom the cursor's ray, the one drawn
     /// nearest the cursor (Moho's CUIWorldView::UpdateSelection). For a
     /// world point the cursor isn't on (a script's click), the nearest box a
-    /// ray straight down onto (wx, wz) meets. 0 for none.
+    /// ray straight down onto (wx, wz) meets; a jammer's fake blip the player can't tell from real
+    /// by its blip's id, picked by the jammer's box. 0 for none.
     sim::EntityId unit_under(sim::SimState& sim, f32 wx, f32 wz, bool own_only = false) const;
     /// `id` as the player's session names it: another army's unit by the focus army's recon
     /// blip of it (Moho's ReconBlip::CreateInterface), anything else by its own id.

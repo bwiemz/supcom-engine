@@ -1189,18 +1189,21 @@ InputHandler::right_click_orders(sim::SimState& sim, f32 wx, f32 wz, bool* inval
     enum class On : u8 { Ground, Enemy, Ally, Wreck };
     On on = On::Ground;
     sim::EntityId target{};
-    if (const sim::Entity* e = live(unit_under(sim, wx, wz)); e && e->army() >= 0) {
-        target = e->entity_id();
-        on = allied(e->army()) ? On::Ally : On::Enemy;
+    const sim::EntityId under = unit_under(sim, wx, wz);
+    const sim::ReconBlip* fake = under && !live(under) ? sim.find_blip(under) : nullptr;
+    const sim::Entity* t = live(fake ? fake->source : under);
+    if (t && t->army() >= 0) {
+        target = under;
+        on = allied(t->army()) ? On::Ally : On::Enemy;
     } else {
         target = prop_under(sim, wx, wz);
+        t = target ? live(target) : nullptr;
         if (target) {
             on = On::Wreck;
         }
     }
 
     const f32 wy = sim.terrain() ? sim.terrain()->get_surface_height(wx, wz) : 0.0f;
-    const sim::Entity* t = target ? live(target) : nullptr;
     const auto* tu = t && t->is_unit() ? static_cast<const sim::Unit*>(t) : nullptr;
     const bool hits =
         on == On::Enemy && tu &&
@@ -1252,7 +1255,7 @@ InputHandler::right_click_orders(sim::SimState& sim, f32 wx, f32 wz, bool* inval
     if (mode) {
         cmd.type = *mode;
         cmd.target_id = session_id(sim, target);
-        cmd.target_pos = view_.position(*t);
+        cmd.target_pos = fake ? fake->position : view_.position(*t);
     }
     return {{cmd, std::move(ids)}};
 }
@@ -2009,24 +2012,8 @@ sim::EntityId InputHandler::unit_under(sim::SimState& sim, f32 wx, f32 wz, bool 
     const f32 reach = kReach + (tolerant ? cursor_reach_ : 0.0f);
     sim::EntityId best_id{};
     f32 best_t = std::numeric_limits<f32>::max();
-    for (sim::EntityId id :
-         sim.entity_registry().collect_in_rect(x0 - reach, z0 - reach, x1 + reach, z1 + reach)) {
-        const auto* e = sim.entity_registry().find(id);
-        if (!e || e->destroyed() || !e->is_unit() || !shown(*e) ||
-            static_cast<const sim::Unit&>(*e).is_dying()) {
-            continue;
-        }
-        const sim::Entity& hovered = *hover_entity(sim, e);
-        if (own_only && (hovered.army() != player_army_ || !selectable(hovered))) {
-            continue;
-        }
-        const auto& unit = static_cast<const sim::Unit&>(*e);
-        if (unit.has_category("UNTARGETABLE") && !unit.has_category("SELECTABLE") &&
-            !unit.has_category("FERRYBEACON")) {
-            continue;
-        }
-        const sim::Vector3 pos = view_.position(*e);
-        const sim::Quaternion orient = view_.orientation(*e);
+    const auto consider = [&](const sim::Unit& unit, const sim::Vector3& pos,
+                              const sim::Quaternion& orient, sim::EntityId name) {
         const auto [lo, hi] = mesh_box(unit);
         const sim::Vector3 half{(hi.x - lo.x) * 0.5f, (hi.y - lo.y) * 0.5f, (hi.z - lo.z) * 0.5f};
         const sim::Vector3 mid = sim::quat_rotate(
@@ -2060,18 +2047,48 @@ sim::EntityId InputHandler::unit_under(sim::SimState& sim, f32 wx, f32 wz, bool 
             }
         }
         if (!t) {
-            continue;
+            return;
         }
         if (tolerant) {
             const auto at = screen_point(cursor_view_proj_, pos, screen_size_[0], screen_size_[1]);
             if (!at) {
-                continue;
+                return;
             }
             t = std::hypot((*at)[0] - cursor_screen_[0], (*at)[1] - cursor_screen_[1]);
         }
         if (*t < best_t) {
             best_t = *t;
-            best_id = hovered.entity_id();
+            best_id = name;
+        }
+    };
+    for (sim::EntityId id :
+         sim.entity_registry().collect_in_rect(x0 - reach, z0 - reach, x1 + reach, z1 + reach)) {
+        const auto* e = sim.entity_registry().find(id);
+        if (!e || e->destroyed() || !e->is_unit() || !shown(*e) ||
+            static_cast<const sim::Unit&>(*e).is_dying()) {
+            continue;
+        }
+        const sim::Entity& hovered = *hover_entity(sim, e);
+        if (own_only && (hovered.army() != player_army_ || !selectable(hovered))) {
+            continue;
+        }
+        const auto& unit = static_cast<const sim::Unit&>(*e);
+        if (unit.has_category("UNTARGETABLE") && !unit.has_category("SELECTABLE") &&
+            !unit.has_category("FERRYBEACON")) {
+            continue;
+        }
+        consider(unit, view_.position(*e), view_.orientation(*e), hovered.entity_id());
+    }
+    if (own_only || player_army_ < 0) {
+        return best_id;
+    }
+    for (const sim::SimState::HeldFake& fake : sim.held_fakes(player_army_)) {
+        const sim::Entity* jammer = sim.entity_registry().find(fake.jammer);
+        if (fake.sensed && !fake.known_fake && jammer && jammer->is_unit() &&
+            fake.position.x >= x0 - reach && fake.position.x <= x1 + reach &&
+            fake.position.z >= z0 - reach && fake.position.z <= z1 + reach) {
+            consider(static_cast<const sim::Unit&>(*jammer), fake.position, jammer->orientation(),
+                     fake.blip);
         }
     }
     return best_id;
@@ -2185,6 +2202,9 @@ sim::EntityId InputHandler::target_under(sim::SimState& sim, f32 wx, f32 wz,
         unit ? static_cast<const sim::Unit*>(sim.entity_registry().find(unit)) : nullptr;
     if (u && (!reclaim || sim::reclaim_target_valid(*u)) &&
         (type != sim::CommandType::Capture || capture_target(*u))) {
+        return unit;
+    }
+    if (!u && unit && !reclaim && type != sim::CommandType::Capture) {
         return unit;
     }
     return reclaim ? prop_under(sim, wx, wz) : sim::EntityId();

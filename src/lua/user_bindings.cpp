@@ -741,6 +741,11 @@ static int l_AddCommandFeedbackBlip(lua_State* L) {
     return 0;
 }
 
+sim::EntityId blinky_box_unit(const sim::SimState& sim, sim::EntityId id) {
+    const sim::ReconBlip* blip = sim.find_blip(id);
+    return blip && !blip->fake ? blip->source : id;
+}
+
 /// AddBlinkyBox(entityId, onTime, offTime, totalTime): the unit's brackets
 /// flash in its army's colour for the player, from off, `onTime` seconds on
 /// and `offTime` off, until `totalTime` seconds have passed or it is gone
@@ -770,9 +775,8 @@ static int l_AddBlinkyBox(lua_State* L) {
         }
         times[arg - 2] = static_cast<f32>(lua_tonumber(L, arg));
     }
-    const sim::ReconBlip* blip = world->find_blip(id) ? sim->find_blip(id) : nullptr;
     if (auto* r = get_renderer(L)) {
-        r->add_blinky_box(blip ? blip->source : id, times[0], times[1], times[2]);
+        r->add_blinky_box(blinky_box_unit(*sim, id), times[0], times[1], times[2]);
     }
     return 0;
 }
@@ -2627,6 +2631,13 @@ static int l_GetRolloverInfo(lua_State* L) {
     auto* input = get_input_handler(L);
     const sim::Entity* hovered =
         sim && input && input->hovered() ? sim->entity_registry().find(input->hovered()) : nullptr;
+    if (const sim::ReconBlip* fake =
+            sim && input && !hovered ? sim->find_blip(input->hovered()) : nullptr) {
+        lua_newtable(L);
+        set_rollover_string(L, "blueprintId", "unknown");
+        set_rollover_number(L, "armyIndex", static_cast<lua_Number>(fake->army));
+        return 1;
+    }
     if (!hovered || !hovered->is_unit() || hovered->destroyed()) {
         lua_pushnil(L);
         return 1;
