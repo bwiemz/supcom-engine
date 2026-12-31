@@ -68,14 +68,20 @@ private:
 
 class ReliableUdp {
 public:
-    /// The most bytes a datagram carries; how many may be unacknowledged.
+    /// The most bytes a datagram carries; how many segments may be unacknowledged
+    /// (Moho's CNetUDPConnection window).
     static constexpr size_t kSegmentBytes = 1024;
-    static constexpr u32 kWindow = 256;
-    /// Resending: minimum adaptive wait, initial wait before RTT is measured,
-    /// doubling up to the cap; a joiner's hello.
-    static constexpr i64 kMinResendMs = 40;
-    static constexpr i64 kFirstResendMs = 200;
-    static constexpr i64 kMostResendMs = 2000;
+    static constexpr u32 kWindow = 32;
+    /// Resending, as Moho's CNetUDPConnection::CalcResendDelay.
+    static constexpr i64 kResendBiasMs = 25;
+    static constexpr u32 kMostResendDoublings = 3;
+    static constexpr i64 kMinResendMs = 100;
+    static constexpr i64 kMostResendMs = 1000;
+    /// Moho's net_MaxSendRate and net_MaxBacklog, as FAF's userInit.lua sets
+    /// them for the ICE adapter.
+    static constexpr i64 kSendBytesPerSecond = i64{1} << 20;
+    static constexpr i64 kMostBacklogBytes = i64{256} << 10;
+    /// A joiner's hello.
     static constexpr i64 kHelloEveryMs = 250;
     /// A stream closed here with no word from its peer this long is gone (an
     /// open one waits for its peer however long, as Moho's UDP connection
@@ -122,7 +128,7 @@ public:
     /// `now`: a monotonic clock in milliseconds.
     void pump(i64 now);
 
-    /// Send bytes on an open stream (at once, as far as its window allows),
+    /// Send bytes on an open stream (at once, as far as its window and backlog allow),
     /// or queue them on one still connecting. False if neither.
     bool send(u32 id, const u8* data, size_t len);
     /// The bytes that came in order since the last call.
@@ -164,7 +170,8 @@ private:
     void pump_locked(i64 now);
     void on_datagram(const UdpAddress& from, const std::vector<u8>& d);
     void flush(Stream& s);
-    void send_control(const Stream& s, u8 type) const;
+    void send_datagram(Stream& s, const std::vector<u8>& d);
+    void send_control(Stream& s, u8 type);
     /// Goodbye again to one who sends on, on a stream that ended here.
     void answer_ended(const UdpAddress& from, u32 tag) const;
     /// What a hello from `a` with `tag` must bring back to be answered.
