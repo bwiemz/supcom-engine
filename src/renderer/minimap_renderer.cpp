@@ -172,6 +172,38 @@ MapArea fit_map_area(f32 x, f32 y, f32 w, f32 h, f32 map_w, f32 map_h) {
     return {x + (w - aw) * 0.5f, y + (h - ah) * 0.5f, aw, ah};
 }
 
+MinimapWorld whole_map_world(f32 w, f32 h, f32 map_w, f32 map_h) {
+    if (w <= 0 || h <= 0 || map_w <= 0 || map_h <= 0) {
+        return {};
+    }
+    const f32 scale = std::min(w / map_w, h / map_h);
+    const f32 across = w / scale;
+    const f32 down = h / scale;
+    return {(map_w - across) * 0.5f, (map_h - down) * 0.5f, (map_w + across) * 0.5f,
+            (map_h + down) * 0.5f};
+}
+
+MinimapWorld camera_world(const Camera& camera) {
+    const f32 across = camera.zoom();
+    const f32 down = across * camera.viewport_height() / camera.viewport_width();
+    const f32 x0 = camera.focus_x() - across * 0.5f +
+                   across * 0.5f / static_cast<f32>(std::max(static_cast<int>(across), 1));
+    const f32 z0 = camera.focus_z() - down * 0.5f +
+                   down * 0.5f / static_cast<f32>(std::max(static_cast<int>(down), 1));
+    return {x0, z0, x0 + across, z0 + down};
+}
+
+MapArea map_area(f32 x, f32 y, f32 w, f32 h, const MinimapWorld& world, f32 map_w, f32 map_h) {
+    const f32 across = world.x1 - world.x0;
+    const f32 down = world.z1 - world.z0;
+    if (!(across > 0) || !(down > 0) || w <= 0 || h <= 0) {
+        return {};
+    }
+    const f32 sx = w / across;
+    const f32 sz = h / down;
+    return {x - world.x0 * sx, y - world.z0 * sz, map_w * sx, map_h * sz};
+}
+
 std::optional<CartographicMinimap> cartographic_minimap(f32 x, f32 y, f32 w, f32 h, f32 map_w,
                                                         f32 map_h, f32 scale) {
     if (!(map_w > 0) || !(map_h > 0) || !std::isfinite(x) || !std::isfinite(y) ||
@@ -378,11 +410,11 @@ void MinimapRenderer::paint(const sim::FrameView& view, const Camera& camera,
                             u32 viewport_h, const std::unordered_set<sim::EntityId>* selected_ids,
                             lua_State* L, std::vector<UIQuad>& out,
                             const std::optional<PlayableRect>& resources,
-                            VkDescriptorSet cartographic) {
+                            VkDescriptorSet cartographic, const std::optional<MapArea>& map) {
     quads_.clear();
     if (map_w_ <= 0 || map_h_ <= 0) return;
     view_ = {x, y, w, h};
-    area_ = fit_map_area(x, y, w, h, map_w_, map_h_);
+    area_ = map ? *map : fit_map_area(x, y, w, h, map_w_, map_h_);
     if (area_.w <= 0 || area_.h <= 0) return;
     build(view, camera, tex_cache, viewport_w, viewport_h, /*framed=*/false, selected_ids, L,
           resources, cartographic);

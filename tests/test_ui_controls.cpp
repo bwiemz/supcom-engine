@@ -495,6 +495,36 @@ TEST_CASE("forget_ui_controls drops the old UI's world views", "[ui][lua][render
     CHECK(renderer.scene_views().empty());
 }
 
+TEST_CASE("A minimap's SetCartographic turns its own camera orthographic, not the WorldCamera",
+          "[ui][lua][renderer][minimap]") {
+    osc::lua::LuaState lua;
+    osc::sim::SimState sim(lua.raw(), nullptr);
+    osc::ui::UIControlRegistry registry;
+    osc::lua::register_moho_bindings(lua, sim);
+    osc::lua::register_ui_bindings(lua, registry);
+    osc::lua::register_user_bindings(lua);
+    osc::renderer::Renderer renderer;
+    lua_State* L = lua.raw();
+    lua_pushstring(L, "__osc_renderer");
+    lua_pushlightuserdata(L, &renderer);
+    lua_rawset(L, LUA_REGISTRYINDEX);
+
+    auto result = lua.do_string(R"(
+        mini = {}
+        setmetatable(mini, { __index = moho.UIWorldView })
+        moho.UIWorldView.__init(mini, GetFrame(0), 'MiniMap', 2, true, 'WorldCamera')
+        mini:SetCartographic(true)
+    )");
+    INFO((result.ok() ? std::string() : result.error().message));
+    REQUIRE(result.ok());
+    const osc::renderer::Camera* own = renderer.cameras().find("MiniMap");
+    REQUIRE(own);
+    CHECK(own->ortho());
+    CHECK_FALSE(renderer.camera().ortho());
+    REQUIRE(lua.do_string("mini:SetCartographic(false)").ok());
+    CHECK_FALSE(own->ortho());
+}
+
 TEST_CASE("Hiding a control hides its children, each told by OnHide, as Moho's", "[ui][lua]") {
     osc::lua::LuaState lua;
     osc::sim::SimState sim(lua.raw(), nullptr);

@@ -96,10 +96,10 @@ void Camera::set_max_zoom_mult(f32 mult) {
 }
 
 f32 Camera::max_zoom() const {
-    // GetMaxZoom (ren_BorderSize 0): the wider of the rect's width and its
-    // height at the view's aspect
-    const f32 across = (rect_[2] - rect_[0]) * max_zoom_mult_;
-    const f32 down = (rect_[3] - rect_[1]) * max_zoom_mult_ * (viewport_w_ / viewport_h_);
+    // CameraImpl::GetMaxZoom.
+    const f32 across = (rect_[2] - rect_[0] + kBorderSize) * max_zoom_mult_;
+    const f32 down =
+        (rect_[3] - rect_[1] + kBorderSize) * max_zoom_mult_ * (viewport_w_ / viewport_h_);
     return std::max(std::max(across, down), kNearZoom);
 }
 
@@ -548,6 +548,12 @@ void Camera::update_basis(f32 seconds) {
     // UpdateBasis: the target zoom glides toward the zoom asked for in log2
     // space, by at most (|delta| * 5 + 0.5) a second
     const f32 start = target_zoom_;
+    const bool anchored =
+        target_type_ == CameraTarget::Location || target_type_ == CameraTarget::Hermite;
+    f32 o[3];
+    f32 d[3];
+    // CameraImpl::UpdateBasis.
+    const bool ray = anchored && screen_ray(pivot_x_, pivot_y_, viewport_w_, viewport_h_, o, d);
     const f32 log_start = std::log2(start);
     const f32 delta = std::log2(near_zoom_) - log_start;
     const f32 step =
@@ -557,16 +563,11 @@ void Camera::update_basis(f32 seconds) {
 
     // Closing in on a place, the ground under the pivot keeps its place on
     // the screen: the target is drawn toward it by the zoom's ratio
-    const bool anchored =
-        target_type_ == CameraTarget::Location || target_type_ == CameraTarget::Hermite;
-    if (anchored && start > target_zoom_ && start > 0.0f) {
-        f32 o[3];
-        f32 d[3];
-        f32 hit[3];
-        if (screen_ray(pivot_x_, pivot_y_, viewport_w_, viewport_h_, o, d) &&
-            surface_hit(o, d, kReach, hit)) {
-            const f32 scale = std::max(0.0f, std::min(target_zoom_, start)) / start;
-            for (int i = 0; i < 3; ++i) target_[i] = (target_[i] - hit[i]) * scale + hit[i];
+    f32 hit[3];
+    if (ray && start > target_zoom_ && start > 0.0f && surface_hit(o, d, kReach, hit)) {
+        const f32 scale = std::max(0.0f, std::min(target_zoom_, start)) / start;
+        for (int i = 0; i < 3; ++i) {
+            target_[i] = (target_[i] - hit[i]) * scale + hit[i];
         }
     }
     if (!free_) clamp_target();

@@ -458,11 +458,10 @@ static int worldview_SetCartographic(lua_State* L) {
     if (wv && lua_isboolean(L, 2)) {
         const bool on = lua_toboolean(L, 2) != 0;
         wv->set_cartographic(on);
-        // CUIWorldView::SetOrthographic: the view's camera goes orthographic
-        // and stops shaking. The minimap draws its own frame
-        // (cartographic_minimap) and holds the WorldCamera, so only a main
-        // view's turns it.
-        if (!wv->is_minimap() && wv->camera()) wv->camera()->set_ortho(on);
+        // CUIWorldView::SetOrthographic.
+        if (wv->own_camera()) {
+            wv->own_camera()->set_ortho(on);
+        }
     }
     return 0;
 }

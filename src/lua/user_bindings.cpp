@@ -85,7 +85,8 @@ namespace {
 // Headless (no renderer) the camera methods answer with the renderer
 // camera's defaults, so UI scripts run the same in tests.
 // A 1024 map's farthest zoom at 4:3 (the renderer camera's defaults)
-constexpr f32 kHeadlessMaxZoom = 1024.0f * 1.4f * (1024.0f / 768.0f);
+constexpr f32 kHeadlessMaxZoom =
+    (1024.0f + renderer::Camera::kBorderSize) * 1.4f * (1024.0f / 768.0f);
 
 /// Add methods to a moho class table (moho[cls]) that register_moho_bindings
 /// made. Missing, it is a setup error: the UI's classes would lack them.
@@ -260,18 +261,13 @@ static void bind_world_view(lua_State* L, ui::WorldView* wv, const std::string& 
     }
     auto* sim = get_sim(L);
     if (sim && sim->terrain()) wv->set_terrain(sim->terrain());
-    if (!wv->is_minimap()) {
-        // A new view's camera looks in perspective (CameraImpl's mIsOrtho
-        // starts 0), its Register then restoring a saved cartographic mode;
-        // one bound late keeps the mode it was given meanwhile
-        if (wv->camera()) {
-            wv->camera()->set_ortho(wv->is_cartographic());
-        }
-        if (name == renderer::CameraSet::kWorldCamera) {
-            lua_pushstring(L, "__osc_world_view");
-            lua_pushlightuserdata(L, wv);
-            lua_rawset(L, LUA_REGISTRYINDEX);
-        }
+    if (wv->own_camera()) {
+        wv->own_camera()->set_ortho(wv->is_cartographic());
+    }
+    if (!wv->is_minimap() && name == renderer::CameraSet::kWorldCamera) {
+        lua_pushstring(L, "__osc_world_view");
+        lua_pushlightuserdata(L, wv);
+        lua_rawset(L, LUA_REGISTRYINDEX);
     }
     spdlog::debug("WorldView bound: camera='{}', viewport={}x{}", wv->camera_name(),
                   wv->viewport_width(), wv->viewport_height());
