@@ -721,6 +721,9 @@ void SimState::on_entity_unregistered(Entity& entity) {
     }
     if (entity.is_unit()) {
         auto& unit = static_cast<Unit&>(entity);
+        if (ArmyBrain* army = get_army(unit.army())) {
+            unit.hold_storage(*army, {});
+        }
         // Moho's Unit::OnDestroy: a structure on the ground gives its reserved
         // cells back; unless it died, the structures they overlap take theirs again.
         if (unit.reserves_skirt() && on_ground) {
@@ -3653,7 +3656,6 @@ void SimState::advance_tick() {
     }
 
     update_entities();
-    count_held_storage();
     sweep_ferry_beacons();
 
     // "No Rush": pin units that strayed beyond their confinement radius.
@@ -3867,31 +3869,6 @@ void SimState::fire_stat_triggers(ArmyBrain& army) {
             lua_pop(L_, 1);
         }
         lua_pop(L_, 1);
-    }
-}
-
-void SimState::count_held_storage() {
-    const size_t n = armies_.size();
-    std::array<std::pair<i64, i64>, 32> small_held{};
-    std::vector<std::pair<i64, i64>> large_held;
-    std::pair<i64, i64>* held = small_held.data();
-    if (n > small_held.size()) {
-        large_held.resize(n);
-        held = large_held.data();
-    }
-    for (const Unit* unit : entity_registry_.storage_units()) {
-        const i32 army = unit->army();
-        if (unit->destroyed() || !unit->holds_storage() || !unit->has_economy() || army < 0 ||
-            static_cast<size_t>(army) >= n) {
-            continue;
-        }
-        const auto& ec = unit->economy_ro();
-        auto& [mass, energy] = held[static_cast<size_t>(army)];
-        mass = add_storage(mass, ec.storage_mass);
-        energy = add_storage(energy, ec.storage_energy);
-    }
-    for (size_t i = 0; i < n; ++i) {
-        armies_[i]->count_storage(held[i].first, held[i].second);
     }
 }
 

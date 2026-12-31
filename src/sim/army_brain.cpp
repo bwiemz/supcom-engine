@@ -280,10 +280,6 @@ void ArmyBrain::update_economy(EntityRegistry& registry, f64 dt,
                                const std::vector<ArmyBrain*>& allies) {
     EconValue income = std::exchange(bank_, {});
     const EconValue pending = std::exchange(pending_, {});
-    // The units' storage and GiveStorage's pair: an army has none of its
-    // own (the original's starts with its commander's 4000 and 650)
-    i64 held_mass = 0;
-    i64 held_energy = 0;
 
     // Moho's two classes of request (ProcessArmyEconomy), by what each is
     // still short of, in floats: those that want both resources, and those
@@ -310,11 +306,6 @@ void ArmyBrain::update_economy(EntityRegistry& registry, f64 dt,
         if (unit.economy_quiet() || unit.destroyed() || !unit.has_economy()) continue;
         auto& econ = unit.economy();
         econ.ask_consumption(dt);
-
-        if (unit.holds_storage()) {
-            held_mass = add_storage(held_mass, econ.storage_mass);
-            held_energy = add_storage(held_energy, econ.storage_energy);
-        }
 
         // Each its own request, as Moho's tasks each hold one: its
         // consumption, a silo's missile under way (M206), a repair on a
@@ -344,7 +335,6 @@ void ArmyBrain::update_economy(EntityRegistry& registry, f64 dt,
     economy_.energy.income = income.energy / dt;
     economy_.mass.requested = demand.mass / dt;
     economy_.energy.requested = demand.energy / dt;
-    count_storage(held_mass, held_energy);
 
     // ProcessArmyEconomy: what the army holds this tick against what is
     // asked, in floats. Both classes' demand bounds the pooled ratio, energy

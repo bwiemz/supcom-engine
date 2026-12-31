@@ -1779,7 +1779,7 @@ void Unit::update(f64 dt, SimContext& ctx, bool known_stationary) {
         if (economy_.quiet()) {
             // As manage_resources left it, but for what else the unit's producing hangs on.
             holds_storage_ = economy_.quiet_active() && !is_being_built_ && !dying_;
-        } else if (economy_ || in_storage_index_) {
+        } else if (economy_) {
             manage_resources(ctx.sim ? ctx.sim->get_army(army()) : nullptr);
         } else {
             holds_storage_ = false;
@@ -1791,12 +1791,6 @@ void Unit::update(f64 dt, SimContext& ctx, bool known_stationary) {
 void Unit::manage_resources(ArmyBrain* army) {
     if (!economy_) {
         holds_storage_ = false;
-        if (in_storage_index_) {
-            in_storage_index_ = false;
-            if (const EntityRegistry* reg = registry()) {
-                reg->note_storage_unit_changed(*this, false);
-            }
-        }
         return;
     }
     constexpr f64 dt = SimState::SECONDS_PER_TICK;
@@ -1810,13 +1804,10 @@ void Unit::manage_resources(ArmyBrain* army) {
             request.withdraw({request.requested.mass * rate, request.requested.energy * rate}), dt);
     }
     holds_storage_ = producing();
-    const bool want_storage =
-        holds_storage_ && (economy_->storage_mass != 0.0 || economy_->storage_energy != 0.0);
-    if (want_storage != in_storage_index_) {
-        in_storage_index_ = want_storage;
-        if (const EntityRegistry* reg = registry()) {
-            reg->note_storage_unit_changed(*this, want_storage);
-        }
+    if (army) {
+        const EconValue storage{static_cast<f32>(economy_->storage_mass),
+                                static_cast<f32>(economy_->storage_energy)};
+        hold_storage(*army, holds_storage_ ? storage : EconValue{});
     }
     economy_->produced_mass = 0;
     economy_->produced_energy = 0;
@@ -1828,6 +1819,15 @@ void Unit::manage_resources(ArmyBrain* army) {
                             static_cast<f32>(economy_->production_energy) * share * 0.1f});
     }
     economy_.note_step();
+}
+
+void Unit::hold_storage(ArmyBrain& army, EconValue amount) {
+    if (amount.mass == held_storage_.mass && amount.energy == held_storage_.energy) {
+        return;
+    }
+    army.change_storage(held_storage_.mass, held_storage_.energy, -1);
+    held_storage_ = amount;
+    army.change_storage(amount.mass, amount.energy, 1);
 }
 
 void Unit::set_consumption_active(bool on, ArmyBrain* army) {

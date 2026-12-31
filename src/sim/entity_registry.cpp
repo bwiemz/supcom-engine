@@ -474,15 +474,6 @@ EntityId EntityRegistry::register_entity(EntityPtr entity) {
         if (!pending_kill_cleanup_dirty_ && u.needs_kill_cleanup()) {
             pending_kill_cleanup_.push_back(id);
         }
-        if (!storage_units_dirty_) {
-            const bool want_storage =
-                u.holds_storage() && u.has_economy() &&
-                (u.economy_ro().storage_mass != 0.0 || u.economy_ro().storage_energy != 0.0);
-            u.set_in_storage_index(want_storage);
-            if (want_storage) {
-                storage_units_.push_back(&u);
-            }
-        }
         if (!jammer_units_dirty_ && u.jammer_blips() > 0) {
             jammer_units_.push_back(&u);
         }
@@ -611,15 +602,6 @@ void EntityRegistry::unregister_entity(EntityId id) {
             if (it != rally_units_.end() && *it == &u) {
                 rally_units_.erase(it);
             }
-        }
-        if (!storage_units_dirty_ && u.in_storage_index()) {
-            const auto it =
-                std::lower_bound(storage_units_.begin(), storage_units_.end(), seq,
-                                 [](const Unit* p, u64 s) { return p->registry_seq() < s; });
-            if (it != storage_units_.end() && *it == &u) {
-                storage_units_.erase(it);
-            }
-            u.set_in_storage_index(false);
         }
         if (!jammer_units_dirty_ && !jammer_units_.empty() && u.jammer_blips() > 0) {
             const auto it =
@@ -1810,8 +1792,6 @@ void EntityRegistry::invalidate_unit_indexes() const {
     rally_units_dirty_ = true;
     pending_kill_cleanup_.clear();
     pending_kill_cleanup_dirty_ = true;
-    storage_units_.clear();
-    storage_units_dirty_ = true;
     jammer_units_.clear();
     jammer_units_dirty_ = true;
     for (auto& g : gone_recon_entities_) g.clear();
@@ -2426,41 +2406,6 @@ std::vector<EntityId> EntityRegistry::take_pending_kill_cleanup() const {
     std::vector<EntityId> out;
     out.swap(pending_kill_cleanup_);
     return out;
-}
-
-void EntityRegistry::ensure_storage_units() const {
-    if (!storage_units_dirty_) return;
-    storage_units_.clear();
-    storage_units_dirty_ = false;
-    for (const Slot& slot : unit_order_) {
-        if (!slot.entity) continue;
-        auto& u = static_cast<Unit&>(*slot.entity);
-        const bool want =
-            u.holds_storage() && u.has_economy() &&
-            (u.economy_ro().storage_mass != 0.0 || u.economy_ro().storage_energy != 0.0);
-        u.set_in_storage_index(want);
-        if (want) {
-            storage_units_.push_back(&u);
-        }
-    }
-}
-
-const std::vector<Unit*>& EntityRegistry::storage_units() const {
-    ensure_storage_units();
-    return storage_units_;
-}
-
-void EntityRegistry::note_storage_unit_changed(Unit& unit, bool holds_nonzero_storage) const {
-    if (storage_units_dirty_) return;
-    const u64 seq = unit.registry_seq();
-    const auto it = std::lower_bound(storage_units_.begin(), storage_units_.end(), seq,
-                                     [](const Unit* p, u64 s) { return p->registry_seq() < s; });
-    const bool present = it != storage_units_.end() && *it == &unit;
-    if (holds_nonzero_storage && !present) {
-        storage_units_.insert(it, &unit);
-    } else if (!holds_nonzero_storage && present) {
-        storage_units_.erase(it);
-    }
 }
 
 void EntityRegistry::ensure_jammer_units() const {
