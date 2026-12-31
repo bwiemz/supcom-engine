@@ -60,6 +60,7 @@ void flat(SimState& sim) {
     osc::map::Heightmap hm(128, 128, 1.0f / 128.0f, std::move(heights));
     sim.set_terrain(std::make_unique<osc::map::Terrain>(std::move(hm), 0.0f, false));
     sim.build_pathfinding_grid();
+    sim.build_spatial_grid();
 }
 
 Unit* walker(SimState& sim, osc::f32 x, osc::f32 z) {
@@ -100,10 +101,20 @@ Unit* engineer(SimState& sim, osc::f32 x, osc::f32 z) {
     return u;
 }
 
+osc::sim::CollisionShape box_shape(osc::f32 half_x, osc::f32 half_z) {
+    osc::sim::CollisionShape s;
+    s.type = osc::sim::CollisionShapeType::BOX;
+    s.sx = half_x;
+    s.sy = 0.25f;
+    s.sz = half_z;
+    return s;
+}
+
 Unit* still(SimState& sim, int army, osc::f32 x, osc::f32 z) {
     auto u = std::make_unique<Unit>();
     u->set_army(army);
     u->set_position({x, 0.0f, z});
+    u->set_default_collision_shape(box_shape(0.25f, 0.25f));
     u->set_max_health(100.0f);
     u->set_health(100.0f);
     auto* raw = u.get();
@@ -112,9 +123,11 @@ Unit* still(SimState& sim, int army, osc::f32 x, osc::f32 z) {
 }
 
 Prop* rock(SimState& sim, osc::f32 x, osc::f32 z, osc::f32 mass, osc::f32 energy,
-           bool reclaimable = true) {
+           bool reclaimable = true,
+           const osc::sim::CollisionShape& shape = box_shape(0.25f, 0.25f)) {
     auto p = std::make_unique<Prop>();
     p->set_position({x, 0.0f, z});
+    p->set_default_collision_shape(shape);
     p->reclaimable_category = reclaimable;
     p->reclaim_mass_max = mass;
     p->reclaim_energy_max = energy;
@@ -594,6 +607,7 @@ TEST_CASE("A patrol's chase ends at GuardReturnRadius from where it broke off", 
     tank->set_guard_return_radius(30.0f);
     Unit* runner = walker(sim, 22.0f, 18.0f);
     runner->set_army(1);
+    runner->set_collision_shape(box_shape(0.25f, 0.25f));
     runner->set_max_speed(3.0f);
     osc::sim::UnitCommand away;
     away.type = CommandType::Move;
@@ -655,6 +669,49 @@ TEST_CASE("A patrolling engineer reclaims a RECLAIMABLE prop on its route once a
     eng->push_command(patrol(90.0f, 10.0f, 1), true);
     const auto seen = break_offs(sim, *eng, CommandType::Reclaim, 400);
     CHECK(seen == std::vector<EntityId>{stone});
+}
+
+TEST_CASE("A patrol's search finds a prop by its shape in the search box, not by where it stands",
+          "[patrol]") {
+    LuaGuard g;
+    SimState sim(g.L, nullptr);
+    flat(sim);
+    two_armies(sim);
+    Unit* eng = engineer(sim, 10.0f, 10.0f);
+    eng->set_guard_scan_radius(10.0f);
+    // The box reaches z = 20 at x = 50: a box 1.5 deep at z = 21 reaches into it; one at z = 18
+    // whose shape lies 4 beyond it doesn't.
+    const bool standing_inside = GENERATE(false, true);
+    CAPTURE(standing_inside);
+    osc::sim::CollisionShape offset = box_shape(1.0f, 1.0f);
+    offset.cz = 4.0f;
+    const EntityId stone =
+        (standing_inside ? rock(sim, 50.0f, 18.0f, 1.0f, 0.0f, true, offset)
+                         : rock(sim, 50.0f, 21.0f, 1.0f, 0.0f, true, box_shape(1.5f, 1.5f)))
+            ->entity_id();
+    eng->push_command(patrol(90.0f, 10.0f, 1), true);
+    const auto seen = break_offs(sim, *eng, CommandType::Reclaim, 400);
+    if (standing_inside) {
+        CHECK(seen.empty());
+    } else {
+        CHECK(seen == std::vector<EntityId>{stone});
+    }
+}
+
+TEST_CASE("Of two props as near, a patrol reclaims the one its search finds first", "[patrol]") {
+    LuaGuard g;
+    SimState sim(g.L, nullptr);
+    flat(sim);
+    two_armies(sim);
+    Unit* eng = engineer(sim, 10.0f, 10.0f);
+    // Mirrored about the leg; the later one's cells come first, a row nearer z = 0.
+    const EntityId upper = rock(sim, 60.0f, 12.0f, 1.0f, 0.0f)->entity_id();
+    const EntityId lower = rock(sim, 60.0f, 8.0f, 1.0f, 0.0f)->entity_id();
+    REQUIRE(upper < lower);
+    eng->push_command(patrol(90.0f, 10.0f, 1), true);
+    const auto seen = break_offs(sim, *eng, CommandType::Reclaim, 400);
+    REQUIRE_FALSE(seen.empty());
+    CHECK(seen.front() == lower);
 }
 
 TEST_CASE("A patrol back from reclaiming looks for the next prop at once", "[patrol]") {

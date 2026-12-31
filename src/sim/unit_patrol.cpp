@@ -3,78 +3,91 @@
 
 #include "sim/unit.hpp"
 
+#include "map/terrain.hpp"
 #include "sim/army_brain.hpp"
 #include "sim/category_set.hpp"
+#include "sim/collision.hpp"
+#include "sim/collision_cells.hpp"
 #include "sim/entity_registry.hpp"
+#include "sim/flight_math.hpp"
+#include "sim/pose.hpp"
 #include "sim/prop.hpp"
 #include "sim/sim_state.hpp"
 #include "sim/weapon.hpp"
 
 #include <algorithm>
 #include <cmath>
-#include <utility>
+#include <limits>
 #include <vector>
 
 namespace osc::sim {
 
 namespace {
 
-/// Moho's RecomputePatrolSearchBox.
-struct PatrolBox {
-    Vector3 center;
-    f32 along_x = 0;
-    f32 along_z = 1;
-    f32 half_width = 0;
-    f32 half_length = 0;
-
-    bool contains(const Vector3& p) const {
-        const f32 dx = p.x - center.x;
-        const f32 dz = p.z - center.z;
-        return std::fabs(dx * along_z - dz * along_x) <= half_width &&
-               std::fabs(dx * along_x + dz * along_z) <= half_length &&
-               std::fabs(p.y - center.y) <= 100.0f;
-    }
-
-    /// Each live entity in the box's bounds (the units alone if
-    /// `units_only`), in no fixed order.
-    template <typename F>
-    void for_each(const EntityRegistry& registry, bool units_only, F&& fn) const {
-        const f32 reach_x = std::fabs(along_z) * half_width + std::fabs(along_x) * half_length;
-        const f32 reach_z = std::fabs(along_x) * half_width + std::fabs(along_z) * half_length;
-        registry.for_each_in_rect(center.x - reach_x, center.z - reach_z, center.x + reach_x,
-                                  center.z + reach_z, units_only, std::forward<F>(fn));
-    }
-    /// Within its bounds, the rectangle about it, as EntityRegistry::units_in_rect tests a unit.
-    bool in_bounds(const Vector3& p) const {
-        const f32 reach_x = std::fabs(along_z) * half_width + std::fabs(along_x) * half_length;
-        const f32 reach_z = std::fabs(along_x) * half_width + std::fabs(along_z) * half_length;
-        return p.x >= center.x - reach_x && p.x <= center.x + reach_x &&
-               p.z >= center.z - reach_z && p.z <= center.z + reach_z;
-    }
-};
-
-PatrolBox patrol_box(const Unit& unit, const UnitCommand& leg) {
-    // The box runs to the leg from the queue's tail when that is another
-    // patrol point, else from where the leg began. Moho reads only the tail,
-    // whatever the leg: an attack-move with a patrol queued after it measures
-    // from that patrol's point too (faf-re RecomputePatrolSearchBox).
+/// Moho's RecomputePatrolSearchBox. Its ends are the leg's point and the queue's tail when that
+/// is another patrol point, each the centre of the cell CUnitCommand::GetPosition gives
+/// (COORDS_ToWorldPos), else where the leg began.
+OrientedBox patrol_box(const Unit& unit, const UnitCommand& leg, const SimState& sim) {
+    const blueprints::Footprint& fp = unit.footprint();
+    const f32 half_x = static_cast<f32>(fp.size_x) * 0.5f;
+    const f32 half_z = static_cast<f32>(fp.size_z) * 0.5f;
+    const auto cell_centre = [&](const Vector3& at) {
+        Vector3 c{static_cast<f32>(static_cast<i32>(std::lrint(at.x - half_x))) + half_x, 0.0f,
+                  static_cast<f32>(static_cast<i32>(std::lrint(at.z - half_z))) + half_z};
+        if (const map::Terrain* map = sim.terrain()) {
+            const bool seabed = (fp.caps & blueprints::occupancy::kSeabed) != 0;
+            c.y = seabed || !map->has_water() ? map->get_terrain_height(c.x, c.z)
+                                              : map->get_surface_height(c.x, c.z);
+        }
+        return c;
+    };
     const auto& queue = unit.command_queue();
     const UnitCommand& last = queue.back();
-    const Vector3 to = order_position(leg);
-    const Vector3 from =
-        &last != &leg && last.type == CommandType::Patrol ? order_position(last) : leg.patrol_from;
-    PatrolBox box;
-    const f32 dx = to.x - from.x;
-    const f32 dz = to.z - from.z;
-    const f32 length = std::sqrt(dx * dx + dz * dz);
-    if (length >= 0.001f) {
-        box.along_x = dx / length;
-        box.along_z = dz / length;
+    const Vector3 start = cell_centre(order_position(leg));
+    const Vector3 end = &last != &leg && last.type == CommandType::Patrol
+                            ? cell_centre(order_position(last))
+                            : leg.patrol_from;
+    Vector3 dir{start.x - end.x, 0.0f, start.z - end.z};
+    const f32 length = std::sqrt((dir.z * dir.z + 0.0f * 0.0f) + dir.x * dir.x);
+    if (!(0.001f > length)) {
+        wm3_normalize(dir);
+    } else {
+        dir = {0.0f, 0.0f, 1.0f};
     }
-    box.center = {(to.x + from.x) * 0.5f, from.y, (to.z + from.z) * 0.5f};
-    box.half_width = unit.guard_scan_radius();
-    box.half_length = unit.guard_scan_radius() + length * 0.5f;
+    constexpr Quaternion kQuarterTurn{0.0f, 0.70710677f, 0.0f, 0.70710677f};
+    OrientedBox box;
+    box.centre = {(start.x + end.x) * 0.5f, (end.y * 2.0f) * 0.5f, (start.z + end.z) * 0.5f};
+    box.axis[0] = mult_quad_vec(kQuarterTurn, dir);
+    box.axis[1] = {0.0f, 1.0f, 0.0f};
+    box.axis[2] = dir;
+    box.extent[0] = unit.guard_scan_radius();
+    box.extent[1] = 100.0f;
+    box.extent[2] = unit.guard_scan_radius() + length * 0.5f;
     return box;
+}
+
+/// Moho's COGrid::CollectEntitiesInBox for units, and props with `props`.
+template <typename F>
+void for_each_meeting(const EntityRegistry& registry, const OrientedBox& box, bool props, F&& fn) {
+    Vector3 lo;
+    Vector3 hi;
+    box_bounds(box, lo, hi);
+    const auto test = [&](Entity& e) {
+        if (e.destroyed() || !e.in_registry()) {
+            return;
+        }
+        Vector3 e_lo;
+        Vector3 e_hi;
+        if (!e.cached_world_aabb(e_lo, e_hi) || lo.x > e_hi.x || e_lo.x > hi.x || lo.y > e_hi.y ||
+            e_lo.y > hi.y || lo.z > e_hi.z || e_lo.z > hi.z) {
+            return;
+        }
+        if (shape_meets_box(e, box)) {
+            fn(e);
+        }
+    };
+    registry.collision_cells().for_each_in_rect(CollisionCells::box_rect(lo.x, lo.z, hi.x, hi.z),
+                                                true, props, false, test);
 }
 
 bool off_map(const SimState& sim, const Vector3& p, f32 margin) {
@@ -85,6 +98,69 @@ bool off_map(const SimState& sim, const Vector3& p, f32 margin) {
 
 bool nearly_full(const ResourceState& r) {
     return r.stored > r.max_storage * 0.75;
+}
+
+/// Moho's CUnitPatrolTask::EvaluatePatrolReclaimAttack.
+Entity* patrol_work_pick(const Unit& unit, const UnitCommand& cmd, const SimState& sim,
+                         const EntityRegistry& registry, bool energy_full, bool mass_full) {
+    static const CategoryName kReclaim{"RECLAIM"};
+    static const CategoryName kReclaimable{"RECLAIMABLE"};
+    const bool reclaims = unit.has_category(kReclaim);
+    const i32 own_army = unit.army();
+    const Vector3& at = unit.position();
+    Entity* best = nullptr;
+    f32 best_dist2 = std::numeric_limits<f32>::infinity();
+    for_each_meeting(registry, patrol_box(unit, cmd, sim), reclaims, [&](Entity& e) {
+        f32 weight = 1.0f;
+        if (!e.is_unit() || static_cast<const Unit&>(e).is_dying()) {
+            if (!e.is_prop() || !reclaims) {
+                return;
+            }
+            const auto& prop = static_cast<const Prop&>(e);
+            if (!prop.reclaimable_category) {
+                return;
+            }
+            if ((energy_full || mass_full) && (energy_full || prop.reclaim_energy_max <= 0) &&
+                (mass_full || prop.reclaim_mass_max <= 0)) {
+                return;
+            }
+            const auto& claimed = cmd.patrol_claimed;
+            if (std::find(claimed.begin(), claimed.end(), e.entity_id()) != claimed.end()) {
+                return;
+            }
+        } else {
+            const auto& other = static_cast<const Unit&>(e);
+            if (&other == &unit || other.velocity().x != 0 || other.velocity().y != 0 ||
+                other.velocity().z != 0 || other.is_air_unit() ||
+                sim.is_neutral(own_army, other.army())) {
+                return;
+            }
+            if (sim.is_enemy(own_army, other.army())) {
+                if (!other.has_category(kReclaimable)) {
+                    return;
+                }
+                weight = 0.5f;
+            } else {
+                if (!energy_full || !mass_full || !other.worth_repairing() ||
+                    other.has_unit_state(UnitState::BeingReclaimed)) {
+                    return;
+                }
+                weight = 2.0f;
+            }
+        }
+        if (off_map(sim, e.position(), 1.0f) || sim.outside_no_rush(own_army, e.position())) {
+            return;
+        }
+        const f32 dx = at.x - e.position().x;
+        const f32 dy = at.y - e.position().y;
+        const f32 dz = at.z - e.position().z;
+        const f32 dist2 = (dx * dx + dy * dy + dz * dz) * weight;
+        if (best_dist2 > dist2) {
+            best = &e;
+            best_dist2 = dist2;
+        }
+    });
+    return best;
 }
 
 thread_local const Unit::SpeculativeOrderPlan* g_speculative_order_plan = nullptr;
@@ -121,8 +197,6 @@ bool Unit::speculate_order_scan(const EntityRegistry& registry, const SimState& 
     static const CategoryName kCommand{"COMMAND"};
     static const CategoryName kSubcommander{"SUBCOMMANDER"};
     static const CategoryName kSacuBehavior{"SACU_BEHAVIOR"};
-    static const CategoryName kReclaim{"RECLAIM"};
-    static const CategoryName kReclaimable{"RECLAIMABLE"};
     const bool in_formation = cmd.type == CommandType::AggressiveMove && !cmd.formed;
     const bool can_work_scan =
         is_patrol && has_category(kPatrolHelper) &&
@@ -168,55 +242,7 @@ bool Unit::speculate_order_scan(const EntityRegistry& registry, const SimState& 
         const ArmyBrain* brain = sim.army_at(static_cast<size_t>(own_army));
         const bool energy_full = brain && nearly_full(brain->economy().energy);
         const bool mass_full = brain && nearly_full(brain->economy().mass);
-        const bool reclaims = has_category(kReclaim);
-        const PatrolBox box = patrol_box(*this, cmd);
-        Entity* best = nullptr;
-        f32 best_dist2 = 0.0f;
-        box.for_each(registry, !reclaims, [&](Entity& entity) {
-            Entity* e = &entity;
-            const EntityId id = e->entity_id();
-            if (!box.contains(e->position())) return;
-            f32 weight = 1.0f;
-            if (!e->is_unit() || static_cast<const Unit&>(*e).is_dying()) {
-                if (!e->is_prop() || !reclaims) return;
-                const auto& prop = static_cast<const Prop&>(*e);
-                if (!prop.reclaimable_category) return;
-                if ((energy_full || mass_full) && (energy_full || prop.reclaim_energy_max <= 0) &&
-                    (mass_full || prop.reclaim_mass_max <= 0)) {
-                    return;
-                }
-                const auto& claimed = cmd.patrol_claimed;
-                if (std::find(claimed.begin(), claimed.end(), id) != claimed.end()) return;
-            } else {
-                const auto& other = static_cast<const Unit&>(*e);
-                if (&other == this || other.velocity().x != 0 || other.velocity().y != 0 ||
-                    other.velocity().z != 0 || other.is_air_unit() ||
-                    sim.is_neutral(own_army, other.army())) {
-                    return;
-                }
-                if (sim.is_enemy(own_army, other.army())) {
-                    if (!other.has_category(kReclaimable)) return;
-                    weight = 0.5f;
-                } else {
-                    if (!energy_full || !mass_full || !other.worth_repairing() ||
-                        other.has_unit_state(UnitState::BeingReclaimed)) {
-                        return;
-                    }
-                    weight = 2.0f;
-                }
-            }
-            if (off_map(sim, e->position(), 1.0f) || sim.outside_no_rush(own_army, e->position())) {
-                return;
-            }
-            const f32 dx = position().x - e->position().x;
-            const f32 dy = position().y - e->position().y;
-            const f32 dz = position().z - e->position().z;
-            const f32 dist2 = (dx * dx + dy * dy + dz * dz) * weight;
-            if (!best || dist2 < best_dist2 || (dist2 == best_dist2 && id < best->entity_id())) {
-                best = e;
-                best_dist2 = dist2;
-            }
-        });
+        const Entity* best = patrol_work_pick(*this, cmd, sim, registry, energy_full, mass_full);
         out.has_work_scan = true;
         out.best_work_id = best ? best->entity_id() : EntityId{};
         out.work_energy_full = energy_full;
@@ -330,7 +356,7 @@ Entity* Unit::best_near_enemy(const UnitCommand& cmd, const Weapon& weapon, cons
     }
     // The box runs the whole leg, often across the map, but find_best_enemy takes no unit
     // farther than the scan radius from this one.
-    const PatrolBox box = patrol_box(*this, cmd);
+    const OrientedBox box = patrol_box(*this, cmd, sim);
     const f32 radius = guard_scan_radius();
     const u32 enemy_mask = sim.enemy_army_mask(army());
     thread_local std::vector<Entity*> candidates;
@@ -345,8 +371,7 @@ Entity* Unit::best_near_enemy(const UnitCommand& cmd, const Weapon& weapon, cons
         const f32 dz = enemy.position().z - position().z;
         const auto side = static_cast<u32>(enemy.army());
         if (enemy.is_dying() || dx * dx + dz * dz > radius * radius ||
-            (side < 32 && ((enemy_mask >> side) & 1u) == 0) || !box.in_bounds(enemy.position()) ||
-            !box.contains(enemy.position()) ||
+            (side < 32 && ((enemy_mask >> side) & 1u) == 0) || !shape_meets_box(enemy, box) ||
             !weapon.passes_enemy_filters(*this, enemy, &sim, registry)) {
             continue;
         }
@@ -383,8 +408,6 @@ Entity* Unit::find_patrol_work(const UnitCommand& cmd, SimContext& ctx) {
     static const CategoryName kSubcommander{"SUBCOMMANDER"};
     // FAF's exe names it SACU_BEHAVIOR (FA-Binary-Patches hooks/CategoryRenames.cpp).
     static const CategoryName kSacuBehavior{"SACU_BEHAVIOR"};
-    static const CategoryName kReclaim{"RECLAIM"};
-    static const CategoryName kReclaimable{"RECLAIMABLE"};
     const SimState* sim = ctx.sim;
     if (!sim || !has_category(kPatrolHelper)) {
         return nullptr;
@@ -410,70 +433,7 @@ Entity* Unit::find_patrol_work(const UnitCommand& cmd, SimContext& ctx) {
         plan->entry->work_claimed_size == cmd.patrol_claimed.size()) {
         return plan->entry->best_work_id ? ctx.registry.find(plan->entry->best_work_id) : nullptr;
     }
-    const bool reclaims = has_category(kReclaim);
-    const PatrolBox box = patrol_box(*this, cmd);
-    // The nearest (weighted), ties to the lowest id: Moho's walk in id order
-    // keeps the first nearest. The box's entities come in any order, with no
-    // list made of them (a long leg's box holds thousands of props); one
-    // that reclaims nothing needs only the units.
-    Entity* best = nullptr;
-    f32 best_dist2 = 0;
-    box.for_each(ctx.registry, !reclaims, [&](Entity& entity) {
-        Entity* e = &entity;
-        const EntityId id = e->entity_id();
-        if (!box.contains(e->position())) {
-            return;
-        }
-        f32 weight = 1.0f;
-        if (!e->is_unit() || static_cast<const Unit&>(*e).is_dying()) {
-            if (!e->is_prop() || !reclaims) {
-                return;
-            }
-            const auto& prop = static_cast<const Prop&>(*e);
-            if (!prop.reclaimable_category) {
-                return;
-            }
-            if ((energy_full || mass_full) && (energy_full || prop.reclaim_energy_max <= 0) &&
-                (mass_full || prop.reclaim_mass_max <= 0)) {
-                return;
-            }
-            const auto& claimed = cmd.patrol_claimed;
-            if (std::find(claimed.begin(), claimed.end(), id) != claimed.end()) {
-                return;
-            }
-        } else {
-            const auto& other = static_cast<const Unit&>(*e);
-            if (&other == this || other.velocity().x != 0 || other.velocity().y != 0 ||
-                other.velocity().z != 0 || other.is_air_unit() ||
-                sim->is_neutral(army(), other.army())) {
-                return;
-            }
-            if (sim->is_enemy(army(), other.army())) {
-                if (!other.has_category(kReclaimable)) {
-                    return;
-                }
-                weight = 0.5f;
-            } else {
-                if (!energy_full || !mass_full || !other.worth_repairing() ||
-                    other.has_unit_state(UnitState::BeingReclaimed)) {
-                    return;
-                }
-                weight = 2.0f;
-            }
-        }
-        if (off_map(*sim, e->position(), 1.0f) || sim->outside_no_rush(army(), e->position())) {
-            return;
-        }
-        const f32 dx = position().x - e->position().x;
-        const f32 dy = position().y - e->position().y;
-        const f32 dz = position().z - e->position().z;
-        const f32 dist2 = (dx * dx + dy * dy + dz * dz) * weight;
-        if (!best || dist2 < best_dist2 || (dist2 == best_dist2 && id < best->entity_id())) {
-            best = e;
-            best_dist2 = dist2;
-        }
-    });
-    return best;
+    return patrol_work_pick(*this, cmd, *sim, ctx.registry, energy_full, mass_full);
 }
 
 } // namespace osc::sim
