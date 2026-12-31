@@ -33,6 +33,7 @@ class Unit;
 class Weapon;
 struct BoneData;
 struct EntityRecord;
+struct ReconBlip;
 struct UnitCommand;
 struct Vector3;
 struct WorldSnapshot;
@@ -48,6 +49,8 @@ namespace osc::lua {
 
 using sim::get_sim;
 sim::Entity* check_entity(lua_State* L, int idx = 1);
+/// The live recon blip a handle names, or null: Moho's blip is an entity of its own.
+const sim::ReconBlip* check_blip_handle(lua_State* L, int idx);
 ui::UIControl* check_control(lua_State* L, int idx = 1);
 /// Make `parent` a new control's parent, as Moho's CMauiControl constructor
 /// does: linked last among its children, then SetHidden(parent's flag),

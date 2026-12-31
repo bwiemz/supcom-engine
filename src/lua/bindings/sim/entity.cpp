@@ -288,6 +288,12 @@ static int entity_GetPosition(lua_State* L) {
 }
 
 static int entity_GetPositionXYZ(lua_State* L) {
+    if (const sim::ReconBlip* blip = check_blip_handle(L, 1)) {
+        lua_pushnumber(L, blip->position.x);
+        lua_pushnumber(L, blip->position.y);
+        lua_pushnumber(L, blip->position.z);
+        return 3;
+    }
     auto* e = check_entity(L);
     if (!e) {
         lua_pushnumber(L, 0);
