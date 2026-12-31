@@ -400,6 +400,7 @@ void capture_unit(const Unit& u, EntityRecord& r, SideLists& out) {
     r.hide_lifebars = u.life_bar().hide;
     r.being_upgraded = u.has_unit_state(UnitState::BeingUpgraded);
     r.attached = u.is_loaded();
+    r.attached_any = u.attached();
     r.build_rate = u.build_rate();
     r.creator_id = u.creator_id();
     const auto& econ = u.economy();

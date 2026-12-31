@@ -2320,7 +2320,10 @@ static int l_IssueDockCommand(lua_State* L) {
         const auto& pad = static_cast<const sim::Unit&>(e);
         if (pad.is_being_built() || pad.is_dying() || !pad.has_category(kStaging)) return;
         any_pad = true;
-        if (pad.layer() == "Sub" || pad.layer() == "Seabed" || !pad.command_queue().empty()) return;
+        if (pad.layer() == "Sub" || pad.layer() == "Seabed" || pad.attached() ||
+            !pad.command_queue().empty()) {
+            return;
+        }
         const i32 room = pad.storage_slots() != 0
                              ? pad.storage_slots() - static_cast<i32>(pad.stored_ids().size())
                              : pad.docking_slots();
@@ -3019,7 +3022,7 @@ struct CategorySelection {
     bool add = false;               ///< to the selection, not in its place
     bool in_view = false;           ///< only units in the world camera's view
     bool nearest = false;           ///< only the one nearest the cursor
-    bool idle = false;              ///< only units not busy and with no orders
+    bool idle = false;              ///< only idle units (user_idle_test)
     bool go_to = false;             ///< the camera goes to them
     bool exclude_engineers = false; ///< no ENGINEER or COMMAND unit
 };
@@ -3039,6 +3042,7 @@ void select_units_by_category(lua_State* L, const std::string& expression,
     const bool in_view = how.in_view;
     const bool nearest = how.nearest;
     const bool idle = how.idle;
+    const auto is_idle = idle ? user_idle_test(L) : std::function<bool(const sim::Unit&)>();
     const bool go_to = how.go_to;
     const bool exclude_engineers = how.exclude_engineers;
     const sim::CategoryExpr category = parse_entity_category(L, expression);
@@ -3064,7 +3068,9 @@ void select_units_by_category(lua_State* L, const std::string& expression,
         if (view && !renderer::in_view(*view, e)) {
             return;
         }
-        if (idle && (u.busy() || !u.command_queue().empty())) return;
+        if (idle && !is_idle(u)) {
+            return;
+        }
         if (!category.matches(u.category_bits())) return;
         if (exclude_engineers && (u.has_category(kEngineer) || u.has_category(kCommand))) return;
         if (nearest) {

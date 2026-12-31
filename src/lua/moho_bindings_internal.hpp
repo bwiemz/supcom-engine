@@ -9,6 +9,7 @@
 #include "sim/lua_keys.hpp"
 #include "sim/lua_sim.hpp"
 
+#include <functional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -143,6 +144,9 @@ int push_direction(lua_State* L, const sim::Vector3& v);
 /// A UI unit object for unit `id` of `army` (a handle by id; UserUnit's
 /// methods). push_unit_for_ui makes one from a live entity.
 void push_user_unit(lua_State* L, sim::EntityId id, i32 army);
+/// Moho's user-side idle test (UserUnit::Tick, SelectUnitsByCategory), with the orders given and
+/// not yet run.
+std::function<bool(const sim::Unit&)> user_idle_test(lua_State* L);
 /// The world as the UI sees it: the sim's current tick, captured the first
 /// time the UI asks after each tick (lua/bindings/ui/user_unit.cpp).
 const sim::WorldSnapshot* ui_world(lua_State* L);

@@ -268,7 +268,8 @@ struct EntityRecord {
     bool life_bar_render = true;
     bool hide_lifebars = false;
     bool being_upgraded = false; ///< unit state BeingUpgraded
-    bool attached = false;       ///< on a transport (Moho's IsBusy)
+    bool attached = false;       ///< on a transport
+    bool attached_any = false;   ///< Unit::attached, Moho's mIsBusy
     f32 build_rate = 0;
     EntityId creator_id{};
     f32 mass_produced = 0, energy_produced = 0;   ///< per second, when producing
