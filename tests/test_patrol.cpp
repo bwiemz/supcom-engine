@@ -1868,6 +1868,34 @@ TEST_CASE("A FormAttack's unit drops its slot once its weapon reaches the target
     CHECK(a->position().x > 15.0f);
 }
 
+TEST_CASE("Of a form order's units only its formation's lead, as last noted, takes the "
+          "speed-through flag",
+          "[formation][speed_through]") {
+    const bool form = GENERATE(false, true);
+    CAPTURE(form);
+    FormAttackWorld w;
+    Unit* a = w.tank(10.0f, 10.0f, 5.0f);
+    Unit* b = w.tank(10.0f, 14.0f, 5.0f);
+    for (Unit* u : {a, b}) {
+        u->add_command_cap("RULEUCC_Move");
+    }
+    w.global("a", a);
+    w.global("b", b);
+    w.run(form ? "IssueFormMove({a, b}, {60, 0, 12}, 'Line', 90)"
+               : "IssueMove({a, b}, {60, 0, 12})");
+    w.run("IssueMove({a, b}, {60, 0, 40})");
+    w.sim.tick();
+    const auto through = [](const Unit* u) { return u->navigator().speed_through_goal(); };
+    CHECK(through(a));
+    CHECK(through(b));
+    const EntityId lead = w.sim.formation_leader(*a, a->command_queue().front());
+    CHECK((lead == a->entity_id() || lead == b->entity_id()) == form);
+    w.run("IssueMove({a, b}, {60, 0, 60})");
+    for (const Unit* u : {a, b}) {
+        CHECK(through(u) == (!form || u->entity_id() == lead));
+    }
+}
+
 TEST_CASE(
     "A TARGETCHASER in a FormAttack heads for its gun's square about the target, not its slot",
     "[attack][lua][formation]") {

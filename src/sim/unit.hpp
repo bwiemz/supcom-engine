@@ -2047,6 +2047,10 @@ public:
     void step_aside(const Vector3& goal, const SimContext& ctx);
     /// Moho's Unit::UpdateSpeedThroughStatus.
     void update_speed_through();
+    /// Moho's Unit::UpdateInfoCache, for the lead
+    void note_formation_lead(const SimState* sim);
+    EntityId formation_lead() const { return formation_lead_; }
+    void set_formation_lead(EntityId lead) { formation_lead_ = lead; }
     /// CUnitMotion::SetTarget with no order at the head restarts mPreparationTick.
     void restart_idle_clock(u32 tick) {
         if (is_air_unit() && command_queue_.empty()) {
@@ -4011,6 +4015,8 @@ private:
     std::vector<std::unique_ptr<Weapon>> weapons_;
     std::unique_ptr<AirFlightCold> air_flight_;
     i32 stun_ticks_ = 0; ///< ticks of stun left (set_stunned)
+    /// Moho's mInfoCache.mFormationLeadRef, noted as its motion step begins (UpdateInfoCache)
+    EntityId formation_lead_{};
     i32 fire_state_ = 0; // 0=ReturnFire, 1=HoldFire, 2=HoldGround
     i32 beam_up_ticks_ = 0;
     f32 max_speed_ = 0;

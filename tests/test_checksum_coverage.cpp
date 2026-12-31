@@ -153,6 +153,7 @@ TEST_CASE("State that decides a unit's next move changes the sync checksum, in i
             {"a consumption grant held", "units",
              [&] { u.economy().consumption_request.granted.energy = 0.5f; }},
             {"unit state", "units", [&] { u.set_unit_state("Busy", true); }},
+            {"formation lead", "units", [&] { u.set_formation_lead(ids[1]); }},
             {"busy", "units", [&] { u.set_busy(true); }},
             {"blocked command queue", "units", [&] { u.set_block_command_queue(true); }},
             {"can't take damage", "units", [&] { u.set_can_take_damage(false); }},
@@ -811,6 +812,7 @@ TEST_CASE("Unit bitmask states, caps, layer/motion fields, and intel round-trip 
         u->enable_intel("Radar");
         u->init_intel("CustomModIntel", 15.0f);
         u->enable_intel("CustomModIntel");
+        u->set_formation_lead(ids_a[1]);
     }
 
     CHECK(changed_domains(a.checksum_parts(), b.checksum_parts()).empty());
@@ -842,6 +844,7 @@ TEST_CASE("Unit bitmask states, caps, layer/motion fields, and intel round-trip 
     CHECK(uc.is_intel_enabled(osc::sim::UnitIntelType::Radar));
     CHECK(uc.is_intel_enabled("CustomModIntel"));
     CHECK(uc.get_intel_radius("CustomModIntel") == 15.0f);
+    CHECK(uc.formation_lead() == ids_a[1]);
 
     // disable_maintenance_intel clears Radar but keeps Vision and custom intel intact.
     CHECK(uc.disable_maintenance_intel());

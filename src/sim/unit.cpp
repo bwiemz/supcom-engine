@@ -1144,8 +1144,11 @@ void Unit::update_speed_through() {
             const auto next = current == command_queue_.end()
                                   ? current
                                   : std::find_if(std::next(current), command_queue_.end(), order);
+            const EntityRegistry* reg = registry();
+            const bool led = formation_lead_ && formation_lead_ != entity_id() && reg &&
+                             reg->find(formation_lead_);
             through = next != command_queue_.end() && busy(current->type) && busy(next->type) &&
-                      !has_unit_state(UnitState::AssistMoving);
+                      !has_unit_state(UnitState::AssistMoving) && !led;
         }
     }
     navigator_.set_speed_through_goal(through);
@@ -2087,7 +2090,19 @@ void Unit::compute_step_terrain_prepass(const map::Terrain* terrain, bool moho_p
     }
 }
 
+void Unit::note_formation_lead(const SimState* sim) {
+    formation_lead_ = EntityId();
+    const auto order =
+        std::find_if(command_queue_.begin(), command_queue_.end(),
+                     [](const UnitCommand& c) { return !c.from_patrol && !c.from_guard; });
+    if (sim && order != command_queue_.end() &&
+        (order->formed || (order->type == CommandType::Attack && order->form_attack))) {
+        formation_lead_ = sim->formation_leader(*this, *order);
+    }
+}
+
 void Unit::take_step(f64 dt, SimContext& ctx, bool known_stationary) {
+    note_formation_lead(ctx.sim);
     if (!known_stationary) {
         if (parent_entity_id() && !attached() && !is_being_built()) {
             lose_holder(ctx.terrain, ctx.L);
