@@ -21177,6 +21177,16 @@ void test_gameui(TestContext& ctx, const std::function<void(int)>& pump_frames,
         if table.getn(avatars) < 1 then error('no avatar to select') end
         SelectUnits(avatars)
     )");
+    const auto hover = [&](osc::sim::EntityId id) {
+        lua_pushstring(L, "__osc_input_handler");
+        lua_rawget(L, LUA_REGISTRYINDEX);
+        auto* input = static_cast<osc::renderer::InputHandler*>(lua_touserdata(L, -1));
+        lua_pop(L, 1);
+        if (input) {
+            input->set_hovered(id);
+        }
+    };
+    hover(acu);
     tick_until([&] { play(1); }, "Test 10b: the unit view fades in on the selected commander", 60,
                [&] {
                    return lua_true(ctx.lua_state,
@@ -21259,6 +21269,26 @@ void test_gameui(TestContext& ctx, const std::function<void(int)>& pump_frames,
             osc::test_status::fail("[FAIL] Test 10b1: no UI registry or Vulkan device");
         }
     }
+
+    hover({});
+    lua_ok("Test 10b1a setup: the pointer on a build button", R"(
+        import('/lua/ui/game/unitviewdetail.lua').Show(__blueprints['ueb1101'], GetSelectedUnits()[1],
+                                                       'ueb1101')
+    )");
+    tick_until([&] { play(1); }, "Test 10b1a: the unit view fades out", 60,
+               [&] {
+                   return lua_true(
+                       ctx.lua_state,
+                       "import('/lua/ui/game/unitview.lua').controls.bg:GetAlpha() < 0.01");
+               });
+    lua_ok("Test 10b1a: with the pointer on a build button only the build's detail shows", R"(
+        local detail = import('/lua/ui/game/unitviewdetail.lua').View
+        if not detail or detail:IsHidden() then error('no build detail') end
+        local alpha = import('/lua/ui/game/unitview.lua').controls.bg:GetAlpha()
+        if alpha > 0.01 then error('the unit view shows too, alpha ' .. alpha) end
+        import('/lua/ui/game/unitviewdetail.lua').Hide()
+    )");
+    hover(acu);
 
     // 10b2. The avatars' click: UISelectAndZoomTo selects the unit alone; the
     //    attack reticle's GetValidAttackingUnits keeps the armed ones (a power
@@ -21666,26 +21696,35 @@ void test_gameui(TestContext& ctx, const std::function<void(int)>& pump_frames,
     play(2);
     sim_lua("IssueUpgrade({__osc_ui_mex}, 'ueb1202')");
     play(2);
-    lua_ok("Test 10g5: with its upgrade queued, the panel shows the upgrade's options", R"(
-        local shown = import('/lua/ui/game/construction.lua').controls.choices.DisplayData
+    lua_ok("Test 10g5: with its upgrade queued, the extractor offers the next upgrade, and the "
+           "panel shows nothing",
+           R"(
+        __osc_shown = function()
+            local ids = {}
+            for _, item in import('/lua/ui/game/construction.lua').controls.choices.DisplayData do
+                if item.id then table.insert(ids, item.id) end
+            end
+            return table.concat(ids, ' ')
+        end
         local _, _, buildable = GetUnitCommandData(GetSelectedUnits())
         local list = EntityCategoryGetUnitList(buildable)
-        SelectUnits({__osc_test_acu})
         if table.getn(list) ~= 1 or list[1] ~= 'ueb1302' then
             error('buildable: ' .. table.getn(list) .. ' blueprints, ' .. tostring(list[1]))
         end
-        local ids = {}
-        for _, item in shown do
-            if item.id then table.insert(ids, item.id) end
-        end
-        if table.getn(ids) ~= 1 or ids[1] ~= 'ueb1302' then
-            error('shown: ' .. table.concat(ids, ' '))
-        end
+        if __osc_shown() ~= '' then error('shown: ' .. __osc_shown()) end
+        SelectUnits(nil)
     )");
-    const std::string upgrade_rollover = fmt::format(R"(
-        SelectUnits({{GetUnitById({})}})
+    play(2);
+    lua_ok("Test 10g5b: the extractor selected again", reselect_mex.c_str());
+    play(2);
+    lua_ok("Test 10g5c: the panel shows the upgrade's options", R"(
+        local shown = __osc_shown()
+        SelectUnits({__osc_test_acu})
+        if shown ~= 'ueb1302' then error('shown: ' .. shown) end
+    )");
+    hover(mex_id);
+    lua_ok("Test 10g6: an upgrading extractor's rollover has its upgrade", R"(
         local info = GetRolloverInfo()
-        SelectUnits({{__osc_test_acu}})
         if info.focus then error('focus ' .. tostring(info.focus.blueprintId)) end
         if not info.focusUpgrade or info.focusUpgrade.blueprintId ~= 'ueb1202' then
             error('no focusUpgrade')
@@ -21693,10 +21732,8 @@ void test_gameui(TestContext& ctx, const std::function<void(int)>& pump_frames,
         if not info.focusUpgrade.maxHealth or info.focusUpgrade.maxHealth <= 0 then
             error('focusUpgrade without health')
         end
-    )",
-                                                     osc::sim::EntityRegistry::moho_id(mex_id));
-    lua_ok("Test 10g6: an upgrading extractor's rollover has its upgrade",
-           upgrade_rollover.c_str());
+    )");
+    hover(acu);
     sim_lua("__osc_ui_mex:Destroy()");
     play(2);
     // UserUnit:ProcessInfo reaches the sim through its input: the UI asks

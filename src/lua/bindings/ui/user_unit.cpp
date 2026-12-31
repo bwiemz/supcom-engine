@@ -10,6 +10,7 @@
 #include "lua/category_utils.hpp"
 #include "lua/lua_state.hpp"
 #include "lua/moho_bindings_internal.hpp"
+#include "lua/sim_sync.hpp"
 #include "blueprints/blueprint_store.hpp"
 #include "sim/blueprint_categories.hpp"
 #include "sim/sim_callback_queue.hpp"
@@ -97,12 +98,15 @@ const sim::EntityRecord* record(lua_State* L, int idx = 1) {
     return world ? world->find_unit(id) : nullptr;
 }
 
-/// The unit `id` if the UI's tick shows it, as a unit object; else nil.
+/// The unit `id` if the player's session holds it, as a unit object; else nil.
 void push_user_unit_or_nil(lua_State* L, sim::EntityId id) {
     const sim::WorldSnapshot* world = id ? ui_world(L) : nullptr;
     const sim::EntityRecord* r = world ? world->find_unit(id) : nullptr;
-    if (r) push_user_unit(L, id, r->army);
-    else lua_pushnil(L);
+    if (r && session_holds(*world, *r, focus_army(L))) {
+        push_user_unit(L, id, r->army);
+    } else {
+        lua_pushnil(L);
+    }
 }
 
 bool push_blueprint(lua_State* L, const std::string& bp_id) {
@@ -469,7 +473,7 @@ int uu_HasUnloadCommandQueuedUp(lua_State* L) {
 
 int uu_GetFocus(lua_State* L) {
     const auto* r = record(L);
-    push_user_unit_or_nil(L, r ? r->build_target_id : sim::EntityId());
+    push_user_unit_or_nil(L, r ? r->focus_id : sim::EntityId());
     return 1;
 }
 

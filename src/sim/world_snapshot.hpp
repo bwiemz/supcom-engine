@@ -234,6 +234,7 @@ struct EntityRecord {
     u32 los_now = 0, detected = 0;
     u32 held = 0;               ///< a recon blip's: the armies that hold it, bit per army
     EntityId build_target_id{}; ///< building when non-zero
+    EntityId focus_id{};        ///< Moho's focus entity: its build, repair, capture or reclaim
     EntityId reclaim_target_id{};
     EntityId repair_target_id{};
     EntityId capture_target_id{};

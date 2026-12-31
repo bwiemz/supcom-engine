@@ -372,6 +372,7 @@ void capture_unit(const Unit& u, EntityRecord& r, SideLists& out) {
     r.skirt_offset_z = u.skirt_offset_z();
     r.is_being_built = u.is_being_built();
     r.build_target_id = u.build_target_id();
+    r.focus_id = u.focus_id() ? u.focus_id() : u.focus_entity_id();
     r.reclaim_target_id = u.reclaim_target_id();
     r.repair_target_id = u.repair_target_id();
     r.capture_target_id = u.capture_target_id();

@@ -13,11 +13,13 @@
 #include "renderer/input_handler.hpp"
 #include "sim/army_brain.hpp"
 #include "sim/manipulator.hpp"
+#include "sim/prop.hpp"
 #include "sim/script_class.hpp"
 #include "sim/sim_callback_queue.hpp"
 #include "sim/sim_state.hpp"
 #include "sim/unit.hpp"
 #include "sim/unit_command.hpp"
+#include "sim/weapon.hpp"
 #include "sim/world_snapshot.hpp"
 #include "ui/ui_control.hpp"
 
@@ -25,6 +27,7 @@ extern "C" {
 #include <lua.h>
 }
 
+#include <map>
 #include <memory>
 #include <string>
 #include <utility>
@@ -267,4 +270,125 @@ TEST_CASE("AddBlinkyBox takes the id of a blip the player holds", "[ui][blip]") 
     CHECK(w.check("AddBlinkyBox(tonumber(blip), 0.1, 0.1, 1)"));
     w.focus(2);
     CHECK_FALSE(w.check("AddBlinkyBox(tonumber(blip), 0.1, 0.1, 1)"));
+}
+
+TEST_CASE("GetRolloverInfo answers for the unit under the cursor, and nil for a selection with "
+          "nothing under it",
+          "[ui][blip][rollover]") {
+    BlipWorld w;
+    CHECK(w.check("assert(GetRolloverInfo() == nil, 'the selection')"));
+    w.input.set_hovered(w.own->entity_id());
+    CHECK(w.check("assert(GetRolloverInfo().blueprintId == 'uel0105')"));
+}
+
+TEST_CASE("GetRolloverInfo of the player's unit: its custom name, and what it works on: its "
+          "target, else its focus, else the unit it guards, each one the session holds",
+          "[ui][blip][rollover]") {
+    const char* work =
+        GENERATE("named", "target", "build", "upgrade", "prop", "ally's", "guard", "guard ally");
+    CAPTURE(work);
+    BlipWorld w;
+    const std::string what = work;
+    Unit& extra = w.add(0, "uel0105", 100.0f, 104.0f);
+    auto prop = std::make_unique<osc::sim::Prop>();
+    prop->set_blueprint_id("/env/rock01_prop.bp");
+    prop->set_position({101.0f, 7.8f, 96.0f});
+    const EntityId rock = w.sim.entity_registry().register_entity(std::move(prop));
+    const auto guard = [&](const Unit& ward) {
+        osc::sim::UnitCommand order;
+        order.type = osc::sim::CommandType::Guard;
+        order.target_id = ward.entity_id();
+        w.sim.route_command({w.own->entity_id()}, order, true);
+        REQUIRE(w.own->guarded_unit_id() == ward.entity_id());
+    };
+    if (what == "named") {
+        w.own->set_custom_name("Bob");
+    } else if (what == "target") {
+        auto gun = std::make_unique<osc::sim::Weapon>();
+        gun->set_target_entity(w.foe->entity_id());
+        w.own->add_weapon(std::move(gun));
+    } else if (what == "build" || what == "upgrade") {
+        w.own->set_build_target_id(extra.entity_id());
+        w.own->set_unit_state(osc::sim::UnitState::Upgrading, what == "upgrade");
+    } else if (what == "prop") {
+        w.own->set_focus_entity_id(rock);
+    } else if (what == "ally's") {
+        w.own->set_focus_entity_id(w.mate->entity_id());
+    } else if (what == "guard") {
+        guard(extra);
+    } else {
+        guard(*w.mate);
+    }
+    w.input.set_hovered(w.own->entity_id());
+    w.name("extra", extra.entity_id());
+    const std::map<std::string, std::string> expect = {
+        {"named", "assert(info.customName == 'Bob' and not info.focus)"},
+        {"target", "local f = info.focus"
+                   " assert(f.blueprintId == 'uel0201' and f.health == 100 and f.maxHealth == 100)"
+                   " assert(f.userUnit == nil and f.entityId == nil and info.customName == nil)"},
+        {"build", "assert(info.focus.entityId == extra and info.focus.userUnit"
+                  " and not info.focusUpgrade)"},
+        {"upgrade", "assert(info.focusUpgrade.entityId == extra and not info.focus)"},
+        {"prop", "assert(info.focusProp.blueprintId == '/env/rock01_prop.bp'"
+                 " and info.focusProp.fractionComplete == 1)"},
+        {"ally's", "assert(not info.focus and not info.focusProp and not info.guarded)"},
+        {"guard", "assert(info.guarded.entityId == extra and info.guarded.userUnit"
+                  " and not info.focus)"},
+        {"guard ally", "assert(not info.guarded and not info.focus)"},
+    };
+    CHECK(w.check("local info = GetRolloverInfo() " + expect.at(what)));
+}
+
+TEST_CASE("A unit object's focus, guarded unit and creator are nil where the player's session "
+          "doesn't hold them, an ally's too; an observer's holds them",
+          "[ui][blip][units]") {
+    const bool ally = GENERATE(true, false);
+    const bool observer = GENERATE(false, true);
+    const char* link = GENERATE("GetFocus", "GetGuardedEntity", "GetCreator");
+    CAPTURE(ally, observer, link);
+    BlipWorld w;
+    Unit& extra = w.add(0, "uel0105", 100.0f, 104.0f);
+    const Unit& other = ally ? *w.mate : extra;
+    const std::string name = link;
+    if (name == "GetFocus") {
+        w.own->set_focus_entity_id(other.entity_id());
+    } else if (name == "GetCreator") {
+        w.own->set_creator_id(other.entity_id());
+    } else {
+        osc::sim::UnitCommand order;
+        order.type = osc::sim::CommandType::Guard;
+        order.target_id = other.entity_id();
+        w.sim.route_command({w.own->entity_id()}, order, true);
+    }
+    if (observer) {
+        w.focus(-1);
+    }
+    w.name("own", w.own->entity_id());
+    w.name("other", other.entity_id());
+    const bool held = observer || !ally;
+    CHECK(w.check("local u = GetUnitById(own):" + name + "()" +
+                  (held ? " assert(u and u:GetEntityId() == other, tostring(u))"
+                        : " assert(u == nil, u and u:GetEntityId())")));
+}
+
+TEST_CASE("The interface hands out one object for a unit or a blip, which keeps what a script "
+          "puts in it, until the unit is gone",
+          "[ui][blip][units]") {
+    BlipWorld w;
+    w.name("own", w.own->entity_id());
+    w.name("blip", w.blip(*w.foe));
+    CHECK(w.check(R"(
+        assert(GetUnitById(own) == GetUnitById(own), 'two objects of a unit')
+        assert(GetUnitById(blip) == GetUnitById(blip), 'two objects of a blip')
+        assert(GetSelectedUnits()[1] == GetUnitById(own), 'the selection has another')
+        GetUnitById(own).mark = 'kept'
+        kept = GetUnitById(own)
+    )"));
+    w.sim.tick();
+    CHECK(w.check("assert(GetUnitById(own).mark == 'kept')"));
+    w.input.set_selected({});
+    w.sim.entity_registry().destroy(*w.own);
+    w.sim.tick();
+    w.sim.tick();
+    CHECK(w.check("assert(GetUnitById(own) == nil and IsDestroyed(kept))"));
 }
