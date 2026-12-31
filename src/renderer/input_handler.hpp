@@ -402,6 +402,7 @@ public:
 
     /// The unit under the cursor, of any army (0: none)
     sim::EntityId hovered() const { return hovered_; }
+    void set_hovered(sim::EntityId id) { hovered_ = id; }
 
     /// The order whose command graph waypoint is under the cursor, while
     /// Shift shows the graph (0: none)

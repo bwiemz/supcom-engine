@@ -44,6 +44,7 @@
 #include "sim/unit.hpp"
 #include "sim/unit_command.hpp"
 #include "sim/waitable.hpp"
+#include "sim/weapon.hpp"
 #include "sim/work_range.hpp"
 #include "sim/world_snapshot.hpp"
 #include "ui/console.hpp"
@@ -2484,145 +2485,194 @@ static int l_IsKeyDown(lua_State* L) {
     return 1;
 }
 
-/// GetRolloverInfo() — returns a rich table describing the hovered or first-selected unit (M142a).
-static int l_GetRolloverInfo(lua_State* L) {
-    auto* sim = get_sim(L);
-    if (!sim) {
-        lua_pushnil(L);
-        return 1;
-    }
+namespace {
 
-    sim::Unit* unit = nullptr;
+void set_rollover_string(lua_State* L, const char* key, const char* value) {
+    lua_pushstring(L, key);
+    lua_pushstring(L, value);
+    lua_rawset(L, -3);
+}
 
-    auto* input = get_input_handler(L);
-    if (input && input->hovered()) {
-        auto* entity = sim->entity_registry().find(input->hovered());
-        if (entity && entity->is_unit() && !entity->destroyed()) {
-            unit = static_cast<sim::Unit*>(entity);
-        }
-    }
-    if (!unit) {
-        if (input && !input->selected().empty()) {
-            sim::EntityId first_id = *input->selected().begin();
-            auto* entity = sim->entity_registry().find(first_id);
-            if (entity && entity->is_unit() && !entity->destroyed())
-                unit = static_cast<sim::Unit*>(entity);
-        }
-    }
+void set_rollover_number(lua_State* L, const char* key, lua_Number value) {
+    lua_pushstring(L, key);
+    lua_pushnumber(L, value);
+    lua_rawset(L, -3);
+}
 
-    if (!unit) {
-        lua_pushnil(L);
-        return 1;
-    }
+renderer::Sight rollover_sight(const renderer::InputHandler* input, const sim::Unit& unit) {
+    return input ? input->sight(unit) : renderer::Sight::Seen;
+}
 
-    // Helper lambdas for building the result table
-    auto set_str = [&](const char* key, const char* val) {
-        lua_pushstring(L, key);
-        lua_pushstring(L, val);
-        lua_rawset(L, -3);
-    };
-    auto set_num = [&](const char* key, lua_Number val) {
-        lua_pushstring(L, key);
-        lua_pushnumber(L, val);
-        lua_rawset(L, -3);
-    };
-
-    // Moho's rollover of a blip, as a player's session holds another army's unit (faf-re
-    // BuildUserUnitRolloverInfo): unseen, only its army; else its blueprint, in sight its health.
-    const renderer::Sight sight = input ? input->sight(*unit) : renderer::Sight::Seen;
+/// Moho's BuildUserUnitRolloverInfo, of `unit` as the player's session holds it: another
+/// army's unit as a blip, never seen only its army; seen, its blueprint, in sight its health.
+void push_unit_rollover(lua_State* L, const sim::SimState& sim, const sim::Unit& unit,
+                        renderer::Sight sight, int focus) {
+    lua_newtable(L);
     if (sight == renderer::Sight::Blip) {
-        lua_newtable(L);
-        set_str("blueprintId", "unknown");
-        set_num("armyIndex", static_cast<lua_Number>(unit->army()));
-        return 1;
+        set_rollover_string(L, "blueprintId", "unknown");
+        set_rollover_number(L, "armyIndex", static_cast<lua_Number>(unit.army()));
+        return;
     }
-    const int focus = focus_army(L);
-    if (sight != renderer::Sight::Seen || (focus >= 0 && unit->army() != focus)) {
-        lua_newtable(L);
-        set_str("blueprintId", unit->blueprint_id().c_str());
-        set_num("armyIndex", static_cast<lua_Number>(unit->army()));
-        if (sight == renderer::Sight::Seen) {
-            set_num("health", static_cast<lua_Number>(unit->health()));
-            set_num("maxHealth", static_cast<lua_Number>(unit->max_health()));
-        }
+    set_rollover_string(L, "blueprintId", unit.blueprint_id().c_str());
+    set_rollover_number(L, "armyIndex", static_cast<lua_Number>(unit.army()));
+    if (sight == renderer::Sight::Seen) {
+        set_rollover_number(L, "health", static_cast<lua_Number>(unit.health()));
+        set_rollover_number(L, "maxHealth", static_cast<lua_Number>(unit.max_health()));
+    }
+    if (sight != renderer::Sight::Seen || (focus >= 0 && unit.army() != focus)) {
         for (const char* key :
              {"kills", "energyRequested", "massRequested", "tacticalSiloBuildCount",
               "tacticalSiloStorageCount", "tacticalSiloMaxStorageCount", "nukeSiloBuildCount",
               "nukeSiloStorageCount", "nukeSiloMaxStorageCount"}) {
-            set_num(key, 0);
+            set_rollover_number(L, key, 0);
         }
         for (const char* key : {"energyConsumed", "massConsumed", "energyProduced", "massProduced",
                                 "fuelRatio", "shieldRatio", "workProgress"}) {
-            set_num(key, -1);
+            set_rollover_number(L, key, -1);
         }
-        return 1;
+        return;
     }
-
-    lua_newtable(L); // result table
-
-    set_str("blueprintId", unit->blueprint_id().c_str());
     lua_pushstring(L, "entityId");
-    sim::push_entity_id(L, unit->entity_id());
+    sim::push_entity_id(L, unit.entity_id());
     lua_rawset(L, -3);
-    set_num("health", static_cast<lua_Number>(unit->health()));
-    set_num("maxHealth", static_cast<lua_Number>(unit->max_health()));
-    set_num("kills", static_cast<lua_Number>(unit->get_stat("KILLS", 0)));
-    set_num("armyIndex", static_cast<lua_Number>(unit->army()));
-    set_num("workProgress", static_cast<lua_Number>(unit->work_progress()));
-    set_num("shieldRatio", static_cast<lua_Number>(unit->shield_ratio()));
-    set_num("fuelRatio", static_cast<lua_Number>(unit->fuel_ratio()));
+    set_rollover_number(L, "kills", static_cast<lua_Number>(unit.get_stat("KILLS", 0)));
+    set_rollover_number(L, "workProgress", static_cast<lua_Number>(unit.work_progress()));
+    set_rollover_number(L, "shieldRatio", static_cast<lua_Number>(unit.shield_ratio()));
+    set_rollover_number(L, "fuelRatio", static_cast<lua_Number>(unit.fuel_ratio()));
 
     // Moho's rollover reports whole units a second (an int cast of each).
     // FAF's patched exe reports Moho's float instead (FA-Binary-Patches
     // hooks/GetRolloverInfoFix.cpp).
-    const auto& econ = unit->economy_ro();
-    const bool floats = sim->faf_exe();
+    const auto& econ = unit.economy_ro();
+    const bool floats = sim.faf_exe();
     const auto rate = [floats](f64 v) {
         return floats ? static_cast<lua_Number>(static_cast<f32>(v))
                       : static_cast<lua_Number>(static_cast<int>(v));
     };
-    set_num("massProduced", rate(econ.produced_mass));
-    set_num("massConsumed", rate(econ.mass_consumed()));
-    set_num("energyProduced", rate(econ.produced_energy));
-    set_num("energyConsumed", rate(econ.energy_consumed()));
-    set_num("massRequested", rate(econ.maintenance_mass_per_second()));
-    set_num("energyRequested", rate(econ.maintenance_energy_per_second()));
+    set_rollover_number(L, "massProduced", rate(econ.produced_mass));
+    set_rollover_number(L, "massConsumed", rate(econ.mass_consumed()));
+    set_rollover_number(L, "energyProduced", rate(econ.produced_energy));
+    set_rollover_number(L, "energyConsumed", rate(econ.energy_consumed()));
+    set_rollover_number(L, "massRequested", rate(econ.maintenance_mass_per_second()));
+    set_rollover_number(L, "energyRequested", rate(econ.maintenance_energy_per_second()));
 
-    set_num("tacticalSiloStorageCount", static_cast<lua_Number>(unit->silo_ammo(false)));
-    set_num("tacticalSiloMaxStorageCount", static_cast<lua_Number>(unit->silo_max_storage(false)));
-    set_num("nukeSiloStorageCount", static_cast<lua_Number>(unit->silo_ammo(true)));
-    set_num("nukeSiloMaxStorageCount", static_cast<lua_Number>(unit->silo_max_storage(true)));
-    set_num("tacticalSiloBuildCount", static_cast<lua_Number>(unit->silo_build_count(false)));
-    set_num("nukeSiloBuildCount", static_cast<lua_Number>(unit->silo_build_count(true)));
+    set_rollover_number(L, "tacticalSiloStorageCount", unit.silo_ammo(false));
+    set_rollover_number(L, "tacticalSiloMaxStorageCount", unit.silo_max_storage(false));
+    set_rollover_number(L, "nukeSiloStorageCount", unit.silo_ammo(true));
+    set_rollover_number(L, "nukeSiloMaxStorageCount", unit.silo_max_storage(true));
+    set_rollover_number(L, "tacticalSiloBuildCount", unit.silo_build_count(false));
+    set_rollover_number(L, "nukeSiloBuildCount", unit.silo_build_count(true));
 
-    // userUnit: full UI unit table with _c_object + metatable
     lua_pushstring(L, "userUnit");
-    push_unit_for_ui(L, unit);
+    push_user_unit(L, unit.entity_id(), unit.army());
     lua_rawset(L, -3);
+    if (!unit.custom_name().empty()) {
+        set_rollover_string(L, "customName", unit.custom_name().c_str());
+    }
+}
 
-    // focus: what the unit builds; "focusUpgrade" while it upgrades (faf-re
-    // cfunc_GetRolloverInfoL)
-    sim::EntityId focus_id = unit->build_target_id();
-    if (focus_id) {
-        auto* focus_entity = sim->entity_registry().find(focus_id);
-        if (focus_entity && focus_entity->is_unit() && !focus_entity->destroyed()) {
-            auto* focus_unit = static_cast<sim::Unit*>(focus_entity);
-            const bool upgrading = !unit->command_queue().empty() &&
-                                   unit->command_queue().front().type == sim::CommandType::Upgrade;
-            lua_pushstring(L, upgrading ? "focusUpgrade" : "focus");
-            lua_newtable(L); // focus sub-table
-            lua_pushstring(L, "blueprintId");
-            lua_pushstring(L, focus_unit->blueprint_id().c_str());
-            lua_rawset(L, -3);
-            lua_pushstring(L, "entityId");
-            sim::push_entity_id(L, focus_unit->entity_id());
-            lua_rawset(L, -3);
-            set_num("health", static_cast<lua_Number>(focus_unit->health()));
-            set_num("maxHealth", static_cast<lua_Number>(focus_unit->max_health()));
-            lua_rawset(L, -3); // result["focus"] = focus_sub_table
+/// Moho's BuildFocusUnitRolloverInfo: a target the player's army knows (a mobile unit in sight,
+/// a structure seen once), its blueprint and health; else "unknown".
+void push_target_rollover(lua_State* L, const sim::Unit& target, renderer::Sight sight) {
+    lua_newtable(L);
+    const bool known =
+        target.is_mobile() ? sight == renderer::Sight::Seen : sight != renderer::Sight::Blip;
+    if (!known) {
+        set_rollover_string(L, "blueprintId", "unknown");
+        return;
+    }
+    set_rollover_string(L, "blueprintId", target.blueprint_id().c_str());
+    set_rollover_number(L, "health", static_cast<lua_Number>(target.health()));
+    set_rollover_number(L, "maxHealth", static_cast<lua_Number>(target.max_health()));
+}
+
+/// The unit Moho's target blip lane names (Unit::SetTargetBlipEntity): what it captures, else
+/// the target of its first weapon no weapon before it could attack (MaintainTargetBlip, with
+/// CAiAttackerImpl::GetTargetWeapon), when its army holds a blip of it.
+const sim::Unit* target_of(const sim::SimState& sim, const sim::Unit& unit) {
+    const auto& registry = sim.entity_registry();
+    const auto unit_at = [&](sim::EntityId id) -> const sim::Unit* {
+        const sim::Entity* e = id ? registry.find(id) : nullptr;
+        return e && e->is_unit() && !e->destroyed() ? static_cast<const sim::Unit*>(e) : nullptr;
+    };
+    const sim::Unit* target = unit_at(unit.capture_target_id());
+    const auto& weapons = unit.weapons();
+    for (size_t i = 0; !target && i < weapons.size(); ++i) {
+        const sim::Weapon& weapon = *weapons[i];
+        const sim::Unit* aimed = unit_at(weapon.target_blip ? sim.blip_target(weapon.target_blip)
+                                                            : weapon.target_entity_id);
+        const bool controls =
+            aimed &&
+            std::none_of(weapons.begin(), weapons.begin() + static_cast<long>(i),
+                         [&](const auto& before) {
+                             return before->can_attack_target_of(unit, weapon, registry, &sim);
+                         });
+        if (controls) {
+            target = aimed;
         }
     }
+    return target && target->army() != unit.army() &&
+                   sim.blip_of(*target, static_cast<u32>(unit.army()))
+               ? target
+               : nullptr;
+}
 
+} // namespace
+
+/// GetRolloverInfo(): the unit under the cursor as the session holds it, or nil (faf-re
+/// cfunc_GetRolloverInfoL). Of its own army's unit, what it works on: its target, else its
+/// focus (a prop's as focusProp, focusUpgrade while it upgrades), else the unit it guards.
+static int l_GetRolloverInfo(lua_State* L) {
+    auto* sim = get_sim(L);
+    auto* input = get_input_handler(L);
+    const sim::Entity* hovered =
+        sim && input && input->hovered() ? sim->entity_registry().find(input->hovered()) : nullptr;
+    if (!hovered || !hovered->is_unit() || hovered->destroyed()) {
+        lua_pushnil(L);
+        return 1;
+    }
+    const auto& unit = static_cast<const sim::Unit&>(*hovered);
+    const int focus = focus_army(L);
+    push_unit_rollover(L, *sim, unit, rollover_sight(input, unit), focus);
+    if (focus >= 0 && unit.army() != focus) {
+        return 1;
+    }
+    const auto held = [&](const sim::Entity* e) {
+        return e && !e->destroyed() && (focus < 0 || !e->is_unit() || e->army() == focus);
+    };
+    if (const sim::Unit* target = target_of(*sim, unit)) {
+        lua_pushstring(L, "focus");
+        push_target_rollover(L, *target, rollover_sight(input, *target));
+        lua_rawset(L, -3);
+        return 1;
+    }
+    const sim::EntityId focus_id = unit.focus_id() ? unit.focus_id() : unit.focus_entity_id();
+    if (const sim::Entity* focused = focus_id ? sim->entity_registry().find(focus_id) : nullptr;
+        held(focused)) {
+        if (focused->is_unit()) {
+            const auto& focus_unit = static_cast<const sim::Unit&>(*focused);
+            lua_pushstring(L, unit.upgrades() ? "focusUpgrade" : "focus");
+            push_unit_rollover(L, *sim, focus_unit, rollover_sight(input, focus_unit), focus);
+            lua_rawset(L, -3);
+        } else if (focused->is_prop()) {
+            lua_pushstring(L, "focusProp");
+            lua_newtable(L);
+            set_rollover_string(L, "blueprintId",
+                                focused->blueprint_id().empty() ? "unknown"
+                                                                : focused->blueprint_id().c_str());
+            set_rollover_number(L, "fractionComplete", focused->fraction_complete());
+            lua_rawset(L, -3);
+        }
+        return 1;
+    }
+    const sim::Entity* guarded =
+        unit.guarded_unit_id() ? sim->entity_registry().find(unit.guarded_unit_id()) : nullptr;
+    if (held(guarded) && guarded->is_unit()) {
+        const auto& guarded_unit = static_cast<const sim::Unit&>(*guarded);
+        lua_pushstring(L, "guarded");
+        push_unit_rollover(L, *sim, guarded_unit, rollover_sight(input, guarded_unit), focus);
+        lua_rawset(L, -3);
+    }
     return 1;
 }
 
