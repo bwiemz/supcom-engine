@@ -5725,11 +5725,11 @@ void Unit::donate_sacrifice(Unit& target, lua_State* L) {
         const f32 step =
             std::min(cost_fraction(mass, unit_lua_number(L, target, "WorkItemBuildCostMass")),
                      cost_fraction(energy, unit_lua_number(L, target, "WorkItemBuildCostEnergy")));
-        target.set_work_progress(std::min(1.0f, target.work_progress() + step));
         if (L && target.lua_table_ref() >= 0) {
+            const f32 banked = std::min(1.0f, unit_lua_number(L, target, "WorkProgress") + step);
             lua_rawgeti(L, LUA_REGISTRYINDEX, target.lua_table_ref());
             lua_pushstring(L, "WorkProgress");
-            lua_pushnumber(L, target.work_progress());
+            lua_pushnumber(L, banked);
             lua_rawset(L, -3);
             lua_pop(L, 1);
         }
