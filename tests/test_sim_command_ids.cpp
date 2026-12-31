@@ -196,8 +196,8 @@ TEST_CASE("An edit of the sim's order finds it by its id in every unit that hold
     CHECK(u.command_queue().front().target_pos.x == 30.0f);
 }
 
-TEST_CASE("Live command refcount drops dying units, keeps rally orders, and storage index matches "
-          "army storage",
+TEST_CASE("Live command refcount drops dying units, keeps rally orders, and an army's storage "
+          "follows its producing units",
           "[command_ids]") {
     World w;
     Unit& f = w.factory(0.0f);
@@ -218,17 +218,14 @@ TEST_CASE("Live command refcount drops dying units, keeps rally orders, and stor
     Unit& fresh = w.walker(20.0f);
     CHECK(w.move(fresh) == move_id);
 
-    // Storage index tracks producing units that hold non-zero storage capacity.
     u.economy().storage_mass = 0.0;
     fresh.economy().production_active = true;
     fresh.economy().storage_mass = 500.0;
     fresh.economy().storage_energy = 1000.0;
     w.ticks(1);
-    CHECK(w.sim.entity_registry().storage_units().size() == 1);
     CHECK(w.sim.get_army(0)->economy().mass.max_storage >= 500.0);
     fresh.economy().production_active = false;
     w.ticks(1);
-    CHECK(w.sim.entity_registry().storage_units().empty());
     CHECK(w.sim.get_army(0)->economy().mass.max_storage == 0.0f);
 }
 

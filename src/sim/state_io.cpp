@@ -27,7 +27,7 @@ namespace {
 
 constexpr char kMagic[8] = {'O', 'S', 'C', 'S', 'I', 'M', '0', '1'};
 constexpr u32 kVersion =
-    194; // 2: entities' wanted loops (M216b);
+    195; // 2: entities' wanted loops (M216b);
          // 162: Waitable multi-waiter list, Platoon per-squad target priorities;
          // 3: emitter overrides (M214d);
          // 4: jammers' fake blips (M215e); 5: intel handles (M215g);
@@ -232,6 +232,7 @@ constexpr u32 kVersion =
          // 193: a collision-cell link by a shape just set, not by the unit's skirt; path
          //      clusters built from ground flattened since
          // 194: a unit's formation lead as last noted
+         // 195: an army's storage total and each unit's storage in it (Moho's CEconStorage)
 
 
 // Past any game's ids (entities_ is indexed by id: a late game's runs to a
