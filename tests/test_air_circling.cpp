@@ -1827,3 +1827,55 @@ TEST_CASE("A hovering builder guarding a silo with no missile to help doesn't ci
         REQUIRE(d.air_combat().timeout_tick == 0);
     }
 }
+
+TEST_CASE("An aircraft attacking a jammer's fake makes its runs at, or circles, the fake's place",
+          "[air_circling][blip]") {
+    const bool winged = GENERATE(false, true);
+    CAPTURE(winged);
+    World w;
+    w.foe();
+    w.sim.set_fog_of_war("explored");
+    REQUIRE(w.state
+                .do_string("BlipClass = setmetatable({}, {__index = moho.blip_methods})"
+                           " BlipClass.__index = BlipClass"
+                           " function import(path) return {Blip = BlipClass} end")
+                .ok());
+    Unit& eye = *w.make("tank", 40.0f, 64.0f);
+    eye.add_intel("Radar", 120.0f);
+    eye.set_intel_radius("Radar", 120.0f);
+    eye.enable_intel("Radar");
+    Unit& jammer = *w.make("tank", 80.0f, 64.0f, 2);
+    jammer.add_category("VISIBLETORECON");
+    jammer.set_jammer(1, 5.0f, 10.0f);
+    jammer.add_intel("Jammer", 0.0f);
+    jammer.enable_intel("Jammer");
+    tick_until([&] { w.sim.tick(); }, "army 1 holds the fake", 20,
+               [&] { return w.sim.held_fakes(0).size() == 1; });
+    const osc::sim::EntityId fake = w.sim.held_fakes(0).front().blip;
+    const Vector3 off = w.sim.find_blip(fake)->jam_offset;
+    Unit& g = *w.make(winged ? "plane" : "gunship", 64.0f, 40.0f);
+    World::arm(g, 60.0f);
+    osc::sim::UnitCommand cmd;
+    cmd.type = osc::sim::CommandType::Attack;
+    cmd.target_id = fake;
+    cmd.blip = fake;
+    cmd.target_pos = w.sim.find_blip(fake)->position;
+    g.push_command(cmd, true);
+    tick_until([&] { w.tick(g); }, "the aircraft engages", 100, [&] { return engaged(g); });
+    osc::sim::SimContext ctx = w.sim.sim_context();
+    g.tick_commands(0.1, ctx);
+    const osc::sim::AirCourse& course = g.air_course();
+    const Vector3 at = jammer.position();
+    const Vector3 aim = jammer.target_point(-1);
+    if (winged) {
+        REQUIRE(course.kind == osc::sim::AirCourse::Kind::Run);
+        CHECK_FALSE(course.target_id);
+        CHECK(course.at.x == at.x + off.x);
+        CHECK(course.at.z == at.z + off.z);
+    } else {
+        REQUIRE(course.kind == osc::sim::AirCourse::Kind::Circle);
+        CHECK(course.around.center.x == aim.x + off.x);
+        CHECK(course.around.center.y == aim.y + off.y);
+        CHECK(course.around.center.z == aim.z + off.z);
+    }
+}
