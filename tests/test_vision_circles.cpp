@@ -237,7 +237,7 @@ void main() {
 
 } // namespace
 
-TEST_CASE("VisionRenderer 2D R8 mask fixes 256-circle wraparound in ortho and 3D depth modes",
+TEST_CASE("VisionRenderer 2D mask fixes 256-circle wraparound in ortho and 3D depth modes",
           "[renderer][fog]") {
     if (!osc::test::vulkan_device()) SKIP("no Vulkan device");
 
@@ -343,6 +343,7 @@ TEST_CASE("VisionRenderer 2D R8 mask fixes 256-circle wraparound in ortho and 3D
 
     VisionRenderer vision;
     vision.init(vk.device, vk.allocator, ortho_rp, /*enable_legacy_stencil=*/false);
+    vision.set_extent(128.0f, 128.0f);
     vision.set_depth_target(VK_FORMAT_R8G8B8A8_UNORM, depth.view);
     REQUIRE(vision.has_depth_pipeline());
 
@@ -623,7 +624,7 @@ TEST_CASE("VisionRenderer 2D R8 mask fixes 256-circle wraparound in ortho and 3D
             vkCmdDraw(cmd, 6, 1, 0, 0);
             vkCmdEndRenderPass(cmd);
 
-            // Apply 3D depth-sampled 2D R8 fog mask over scene color
+            // Apply 3D depth-sampled 2D fog mask over scene color
             vision.render_with_depth(cmd, color.view, kSide, kSide, full_area, persp_vp.data(), 0);
 
             VkImageMemoryBarrier to_src{};
@@ -698,6 +699,172 @@ TEST_CASE("VisionRenderer 2D R8 mask fixes 256-circle wraparound in ortho and 3D
     vkDestroyRenderPass(vk.device, ortho_rp, nullptr);
     vkDestroyImageView(vk.device, depth.view, nullptr);
     vmaDestroyImage(vk.allocator, depth.image, depth.allocation);
+    vkDestroyImageView(vk.device, color.view, nullptr);
+    vmaDestroyImage(vk.allocator, color.image, color.allocation);
+}
+
+TEST_CASE("On a large map a vision circle's fog edge is round and the same wherever the others are",
+          "[renderer][fog]") {
+    if (!osc::test::vulkan_device()) {
+        SKIP("no Vulkan device");
+    }
+
+    using namespace osc::renderer;
+    FogTestVulkan vk;
+    REQUIRE(vk.init());
+
+    constexpr u32 kSide = 128;
+    constexpr f32 kBase = 200.0f / 255.0f;
+    constexpr int kLit = 200;
+    constexpr int kFogged = 134;
+
+    AllocatedImage color{};
+    {
+        VkImageCreateInfo ci{};
+        ci.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        ci.imageType = VK_IMAGE_TYPE_2D;
+        ci.format = VK_FORMAT_R8G8B8A8_UNORM;
+        ci.extent = {kSide, kSide, 1};
+        ci.mipLevels = 1;
+        ci.arrayLayers = 1;
+        ci.samples = VK_SAMPLE_COUNT_1_BIT;
+        ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+        ci.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        VmaAllocationCreateInfo aci{};
+        aci.usage = VMA_MEMORY_USAGE_GPU_ONLY;
+        REQUIRE(vmaCreateImage(vk.allocator, &ci, &aci, &color.image, &color.allocation, nullptr) ==
+                VK_SUCCESS);
+        VkImageViewCreateInfo vci{};
+        vci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        vci.image = color.image;
+        vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vci.format = VK_FORMAT_R8G8B8A8_UNORM;
+        vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        REQUIRE(vkCreateImageView(vk.device, &vci, nullptr, &color.view) == VK_SUCCESS);
+    }
+    VkRenderPass rp = VK_NULL_HANDLE;
+    {
+        VkAttachmentDescription att{};
+        att.format = VK_FORMAT_R8G8B8A8_UNORM;
+        att.samples = VK_SAMPLE_COUNT_1_BIT;
+        att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        att.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        att.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        att.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        att.finalLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        VkAttachmentReference ref{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+        VkSubpassDescription sub{};
+        sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        sub.colorAttachmentCount = 1;
+        sub.pColorAttachments = &ref;
+        VkRenderPassCreateInfo rci{};
+        rci.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+        rci.attachmentCount = 1;
+        rci.pAttachments = &att;
+        rci.subpassCount = 1;
+        rci.pSubpasses = &sub;
+        REQUIRE(vkCreateRenderPass(vk.device, &rci, nullptr, &rp) == VK_SUCCESS);
+    }
+    VkFramebuffer fb = VK_NULL_HANDLE;
+    {
+        VkFramebufferCreateInfo fci{};
+        fci.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+        fci.renderPass = rp;
+        fci.attachmentCount = 1;
+        fci.pAttachments = &color.view;
+        fci.width = kSide;
+        fci.height = kSide;
+        fci.layers = 1;
+        REQUIRE(vkCreateFramebuffer(vk.device, &fci, nullptr, &fb) == VK_SUCCESS);
+    }
+    AllocatedBuffer readback{};
+    void* mapped = nullptr;
+    {
+        VkBufferCreateInfo bci{};
+        bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bci.size = static_cast<VkDeviceSize>(kSide) * kSide * 4;
+        bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        VmaAllocationCreateInfo aci{};
+        aci.usage = VMA_MEMORY_USAGE_GPU_TO_CPU;
+        aci.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT;
+        VmaAllocationInfo info{};
+        REQUIRE(vmaCreateBuffer(vk.allocator, &bci, &aci, &readback.buffer, &readback.allocation,
+                                &info) == VK_SUCCESS);
+        mapped = info.pMappedData;
+    }
+
+    VisionRenderer vision;
+    vision.init(vk.device, vk.allocator, rp, /*enable_legacy_stencil=*/false);
+    vision.set_extent(4096.0f, 4096.0f);
+    const auto vp = cartographic_view_proj(0.0f, 0.0f, 128.0f, 128.0f, -10.0f, 100.0f);
+    const VkRect2D area{{0, 0}, {kSide, kSide}};
+    const auto draw = [&](const std::vector<RangeRing>& circles) {
+        vision.update(circles, 0);
+        vk.submit([&](VkCommandBuffer cmd) {
+            vision.record_mask(cmd, 0);
+            VkClearValue clear{};
+            clear.color = {{kBase, kBase, kBase, 1.0f}};
+            VkRenderPassBeginInfo rbi{};
+            rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+            rbi.renderPass = rp;
+            rbi.framebuffer = fb;
+            rbi.renderArea = area;
+            rbi.clearValueCount = 1;
+            rbi.pClearValues = &clear;
+            vkCmdBeginRenderPass(cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+            vision.render(cmd, area, vp.data(), 0);
+            vkCmdEndRenderPass(cmd);
+            VkBufferImageCopy copy{};
+            copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            copy.imageExtent = {kSide, kSide, 1};
+            vkCmdCopyImageToBuffer(cmd, color.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                   readback.buffer, 1, &copy);
+        });
+        vmaInvalidateAllocation(vk.allocator, readback.allocation, 0, VK_WHOLE_SIZE);
+        const auto* bytes = static_cast<const u8*>(mapped);
+        return std::vector<u8>(bytes, bytes + static_cast<size_t>(kSide) * kSide * 4);
+    };
+
+    const RangeRing own{64.0f, 64.0f, 0.0f, 10.0f};
+    const std::vector<u8> alone = draw({own});
+    const std::vector<u8> with_far = draw({own, {4000.0f, 4000.0f, 0.0f, 20.0f}});
+    const std::vector<u8> moved = draw({own, {4000.37f, 4000.37f, 0.0f, 20.0f}});
+    const auto differing = [](const std::vector<u8>& a, const std::vector<u8>& b) {
+        size_t n = a.size() == b.size() ? 0 : a.size() + b.size();
+        for (size_t i = 0; i < a.size() && i < b.size(); ++i) {
+            n += a[i] != b[i] ? 1 : 0;
+        }
+        return n;
+    };
+    CHECK(differing(with_far, alone) == 0);
+    CHECK(differing(moved, with_far) == 0);
+
+    int lit = 0;
+    int lit_ok = 0;
+    int fogged = 0;
+    int fogged_ok = 0;
+    for (u32 y = 0; y < kSide; ++y) {
+        for (u32 x = 0; x < kSide; ++x) {
+            const f32 d =
+                std::hypot(static_cast<f32>(x) + 0.5f - 64.0f, static_cast<f32>(y) + 0.5f - 64.0f);
+            const int v = with_far[(static_cast<size_t>(y) * kSide + x) * 4];
+            if (d <= 9.0f) {
+                ++lit;
+                lit_ok += v == kLit ? 1 : 0;
+            } else if (d >= 11.0f) {
+                ++fogged;
+                fogged_ok += std::abs(v - kFogged) <= 1 ? 1 : 0;
+            }
+        }
+    }
+    CHECK(lit_ok == lit);
+    CHECK(fogged_ok == fogged);
+
+    vision.destroy(vk.device, vk.allocator);
+    vmaDestroyBuffer(vk.allocator, readback.buffer, readback.allocation);
+    vkDestroyFramebuffer(vk.device, fb, nullptr);
+    vkDestroyRenderPass(vk.device, rp, nullptr);
     vkDestroyImageView(vk.device, color.view, nullptr);
     vmaDestroyImage(vk.allocator, color.image, color.allocation);
 }
