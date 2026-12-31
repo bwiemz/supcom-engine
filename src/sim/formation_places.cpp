@@ -244,10 +244,16 @@ EntityId SimState::formation_leader(const Unit& unit, const UnitCommand& cmd) co
             }
         }
     }
-    const std::vector<EntityId> live =
-        live_holders(entity_registry_.command_holders(cmd.command_id));
     for (auto u = led->units.rbegin(); u != led->units.rend(); ++u) {
-        if (std::binary_search(live.begin(), live.end(), *u)) {
+        const Entity* e = entity_registry_.find(*u);
+        if (!e || e->destroyed() || !e->is_unit()) {
+            continue;
+        }
+        const auto& holder = static_cast<const Unit&>(*e);
+        const auto& queue = holder.command_queue();
+        if (!holder.is_dying() &&
+            std::any_of(queue.begin(), queue.end(),
+                        [&](const UnitCommand& c) { return c.command_id == cmd.command_id; })) {
             return *u;
         }
     }
