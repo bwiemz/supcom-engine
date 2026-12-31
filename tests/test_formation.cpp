@@ -361,8 +361,9 @@ TEST_CASE("A large group's units take the slots a look at every one of them give
 
 namespace {
 
-/// Tanks of one army on a flat map, and /lua/formations.lua with two formations: Row, a slot a
-/// unit side by side, the first two apart about the middle; Single, one slot.
+/// Tanks of one army on a flat map, and /lua/formations.lua with three formations: Row, a slot a
+/// unit side by side, the first two apart about the middle; Rows, Row's slots weighted 0, 1, 2 and
+/// on; Single, one slot.
 struct World {
     osc::lua::LuaState state;
     osc::blueprints::BlueprintStore store{state.raw()};
@@ -404,6 +405,8 @@ struct World {
             "local formations = {"
             " Row = function(units) local slots = {} for i = 1, table.getn(units) do"
             "  slots[i] = {2 * i - 3, 0, {}, 0, true} end return slots end,"
+            " Rows = function(units) local slots = {} for i = 1, table.getn(units) do"
+            "  slots[i] = {2 * i - 3, 0, {}, i - 1, true} end return slots end,"
             " Single = function() return {{0, 0, {}, 0, true}} end} "
             "function import() return formations end");
         lua_pushstring(L, "__osc_unit_script_classes");
@@ -912,8 +915,80 @@ TEST_CASE("Each squad of a platoon takes a formation of its own", "[formation][p
           units[0]->command_queue().front().command_id);
 }
 
+namespace {
+
+/// The ticks each unit ends Thinking between taking its goal and asking its way
+std::vector<int> path_waits(World& w, const std::vector<Unit*>& units) {
+    using State = osc::sim::path::PathNavigator::State;
+    std::vector<int> waits(units.size(), 0);
+    std::vector<bool> asked(units.size(), false);
+    tick_until(
+        [&] {
+            w.sim.tick();
+            for (size_t i = 0; i < units.size(); ++i) {
+                const State state = units[i]->navigator().moho_path().state();
+                if (asked[i] || state == State::Idle) {
+                    continue;
+                }
+                if (state == State::Thinking) {
+                    ++waits[i];
+                } else {
+                    asked[i] = true;
+                }
+            }
+        },
+        "each asks its way", 100,
+        [&] { return std::all_of(asked.begin(), asked.end(), [](bool a) { return a; }); });
+    return waits;
+}
+
+} // namespace
+
+TEST_CASE("A formation's units ask their ways 10 ticks a row of its slots apart, but for a wait "
+          "for a ferry",
+          "[formation][orders]") {
+    // CAiPathNavigator::BeginThinking, CAiFormationInstance::GetPriority
+    struct Case {
+        const char* what;
+        CommandType type;
+        bool form_move;
+        const char* formation;
+        std::vector<int> waits;
+    };
+    const Case c = GENERATE(values<Case>({
+        {"a formation move", CommandType::Move, true, "Rows", {0, 9, 19}},
+        {"a move given a formation", CommandType::Move, false, "Rows", {0, 9, 19}},
+        {"an attack-move in formation", CommandType::AggressiveMove, true, "Rows", {0, 9, 19}},
+        {"a formation patrol", CommandType::Patrol, true, "Rows", {0, 9, 19}},
+        {"a guard of a point in formation", CommandType::Guard, true, "Rows", {0, 9, 19}},
+        {"a move in one row", CommandType::Move, true, "Row", {0, 0, 0}},
+        {"a move with no formation", CommandType::Move, true, "", {0, 0, 0}},
+        {"a wait for a ferry in formation", CommandType::WaitForFerry, true, "Rows", {0, 0, 0}},
+    }));
+    CAPTURE(c.what);
+    World w;
+    const std::vector<Unit*> units{&w.tank(20.5f, 20.5f), &w.tank(26.5f, 20.5f),
+                                   &w.tank(32.5f, 20.5f)};
+    for (Unit* u : units) {
+        u->add_command_cap("RULEUCC_Guard");
+        u->add_command_cap("RULEUCC_CallTransport");
+    }
+    UnitCommand order = World::move(60.5f, 60.5f, c.formation);
+    order.type = c.type;
+    order.form_move = c.form_move;
+    if (c.type == CommandType::WaitForFerry) {
+        Unit& beacon = w.tank(60.5f, 60.5f);
+        beacon.add_category("FERRYBEACON");
+        order.target_id = beacon.entity_id();
+    }
+    w.order({units[0], units[1], units[2]}, order);
+    CHECK(path_waits(w, units) == c.waits);
+}
+
 TEST_CASE("A game saved with a formation under way goes on as the original",
           "[formation][snapshot]") {
+    const char* formation = GENERATE("Row", "Rows");
+    CAPTURE(formation);
     const auto scene = [](World& w) {
         return std::array<Unit*, 3>{&w.tank(20.5f, 20.5f), &w.tank(28.5f, 20.5f),
                                     &w.tank(36.5f, 20.5f)};
@@ -924,7 +999,7 @@ TEST_CASE("A game saved with a formation under way goes on as the original",
     a.ticks(1);
     // The third starts the move after the save, into the place the plan kept for it.
     a.order({units[2]}, World::move(36.5f, 30.5f, ""));
-    a.order({units[0], units[1], units[2]}, World::move(60.5f, 60.5f), false);
+    a.order({units[0], units[1], units[2]}, World::move(60.5f, 60.5f, formation), false);
     a.ticks(5);
     REQUIRE(units[2]->command_queue().size() == 2);
     const osc::sim::SavedGame save = osc::sim::save_game(a.sim, "formation");

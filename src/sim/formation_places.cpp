@@ -82,6 +82,7 @@ const Vector3& order_position(const UnitCommand& cmd) {
 
 void SimState::lay_out(Formation& formation) {
     formation.offsets.clear();
+    formation.weights.clear();
     formation.places.clear();
     formation.taken.clear();
     formation.groups.clear();
@@ -117,6 +118,7 @@ void SimState::lay_out(Formation& formation) {
         formation.script, formation.facing, formation.max_size);
     for (const FormationSlot& slot : plan.slots) {
         formation.offsets[slot.unit_id] = {slot.x, slot.z};
+        formation.weights[slot.unit_id] = slot.weight;
     }
     formation.groups = plan.groups;
     for (const EntityId id : plan.left_over) {
@@ -167,6 +169,22 @@ const Formation* SimState::formation_of(const UnitCommand& cmd) const {
                    shared(entity_registry_.command_holders(cmd.command_id))
                ? &it->second
                : nullptr;
+}
+
+i32 SimState::formation_priority(const Unit& unit) const {
+    const auto& queue = unit.command_queue();
+    const auto head = std::find_if(queue.begin(), queue.end(), [](const UnitCommand& c) {
+        return !c.from_patrol && !c.from_guard;
+    });
+    const Formation* formation = head != queue.end() ? formation_of(*head) : nullptr;
+    if (!formation) {
+        return 1;
+    }
+    const auto weight = formation->weights.find(unit.entity_id());
+    if (weight == formation->weights.end() || weight->second <= 0.0f) {
+        return 1;
+    }
+    return std::max(1, 10 * static_cast<i32>(weight->second));
 }
 
 std::optional<Vector3> SimState::formation_place(const Unit& unit, const UnitCommand& cmd,
