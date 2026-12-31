@@ -29,6 +29,7 @@ extern "C" {
 
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <variant>
@@ -391,4 +392,52 @@ TEST_CASE("The interface hands out one object for a unit or a blip, which keeps 
     w.sim.tick();
     w.sim.tick();
     CHECK(w.check("assert(GetUnitById(own) == nil and IsDestroyed(kept))"));
+}
+
+TEST_CASE("A jammer's fake the player can't tell from real is under the cursor, an order's target "
+          "and a unit object, and rolls over as an unknown blip",
+          "[ui][blip][jammer]") {
+    BlipWorld w;
+    Unit& jammer = w.add(2, "uel0201", 100.0f, 170.0f);
+    jammer.set_motion_type("RULEUMT_Land");
+    jammer.set_jammer(3, 5.0f, 15.0f);
+    jammer.init_intel("Jammer", 20.0f);
+    jammer.enable_intel("Jammer");
+    w.own->init_intel("Radar", 90.0f);
+    w.own->enable_intel("Radar");
+    std::optional<osc::sim::SimState::HeldFake> fake;
+    for (int i = 0; i < 12 && !fake; ++i) {
+        w.sim.tick();
+        for (const auto& f : w.sim.held_fakes(0)) {
+            if (f.sensed && !f.known_fake) {
+                fake = f;
+                break;
+            }
+        }
+    }
+    REQUIRE(fake);
+    CHECK(w.input.unit_under(w.sim, fake->position.x, fake->position.z) == fake->blip);
+
+    osc::renderer::CommandMode mode;
+    mode.mode = "order";
+    mode.name = "RULEUCC_Attack";
+    const auto issued =
+        w.input.click_in_command_mode(w.sim, mode, fake->position.x, fake->position.z, false);
+    REQUIRE(issued);
+    CHECK(issued->target_id == fake->blip);
+    osc::lua::report_command_issued(w.ui.raw(), *issued);
+    w.name("fake", fake->blip);
+    w.input.set_hovered(fake->blip);
+    CHECK(w.check(R"(
+        local id = seen[1].Target.EntityId
+        assert(id == fake, tostring(id))
+        local b = GetUnitById(id)
+        assert(b and b:GetArmy() == 3 and b:GetEntityId() == fake)
+        local info = GetRolloverInfo()
+        assert(info.blueprintId == 'unknown' and info.armyIndex == 2 and info.entityId == nil)
+    )"));
+    CHECK(osc::lua::blinky_box_unit(w.sim, fake->blip) == fake->blip);
+    CHECK(osc::lua::blinky_box_unit(w.sim, w.blip(*w.foe)) == w.foe->entity_id());
+    w.focus(2);
+    CHECK(w.check("assert(GetUnitById(fake) == nil, 'its own army holds no fake of it')"));
 }

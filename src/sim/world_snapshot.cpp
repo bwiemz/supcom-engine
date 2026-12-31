@@ -23,6 +23,7 @@
 #include <functional>
 #include <iterator>
 #include <limits>
+#include <map>
 #include <type_traits>
 
 namespace osc::sim {
@@ -679,9 +680,9 @@ void WorldSnapshot::clear() {
 /// fake (Moho's UpdateBlip for a fake): sensed by its sight or omni, by
 /// radar above the water or sonar in it (the jammer's stealth counting);
 /// known fake in its sight, under its omni, or off the playable area.
-static void capture_fake_blips(const SimState& sim, WorldSnapshot& out) {
+static void capture_fake_blips(const std::vector<SimState::HeldFake>& held, WorldSnapshot& out) {
     // Those the army senses and can't tell from real
-    for (const SimState::HeldFake& f : sim.held_fakes()) {
+    for (const SimState::HeldFake& f : held) {
         if (!f.sensed || f.known_fake) continue;
         out.fake_blips.push_back(
             {f.jammer, static_cast<u8>(f.viewer), static_cast<u8>(f.index), f.position});
@@ -813,17 +814,26 @@ void fill_effect_record(const SimState& sim, const IEffect& fx, EffectRecord& r)
 
 /// ReconBlip::CreateInterface and SyncInterface: the unit's blueprint at the blip's place, without
 /// the unit's orders, economy or the units it works on.
-static void capture_blips(const SimState& sim, WorldSnapshot& out) {
+static void capture_blips(const SimState& sim, const std::vector<SimState::HeldFake>& held,
+                          WorldSnapshot& out) {
     out.blips.clear();
+    std::map<EntityId, u32> fakes;
+    for (const SimState::HeldFake& f : held) {
+        if (f.sensed && !f.known_fake) {
+            fakes[f.blip] |= 1u << f.viewer;
+        }
+    }
     for (const auto& [id, blip] : sim.recon_blips()) {
-        if (blip.fake || blip.destroyed || blip.in_use == 0) {
+        const auto fake = fakes.find(id);
+        const u32 held = blip.fake ? (fake != fakes.end() ? fake->second : 0u) : blip.in_use;
+        if (blip.destroyed || held == 0) {
             continue;
         }
         EntityRecord& r = out.blips.emplace_back();
         r.id = id;
         r.is_unit = true;
         r.army = blip.army;
-        r.held = blip.in_use;
+        r.held = held;
         r.position = blip.position;
         r.orientation = blip.orientation;
         r.build_rate = 1.0f;
@@ -867,7 +877,8 @@ void capture_world_impl(const SimState& sim, WorldSnapshot& out, i32 sight_army,
     out.adjacent.clear();
     out.armies.clear();
     out.fake_blips.clear();
-    capture_fake_blips(sim, out);
+    const std::vector<SimState::HeldFake> held_fakes = sim.held_fakes();
+    capture_fake_blips(held_fakes, out);
     out.deposits.assign(sim.resource_deposits().begin(), sim.resource_deposits().end());
 
     // Stationary props live in a versioned COW StaticPropTable shared across
@@ -1068,7 +1079,7 @@ void capture_world_impl(const SimState& sim, WorldSnapshot& out, i32 sight_army,
     }
     out.kind_indices_built = true;
     out.kind_indexed_count = out.entities.size();
-    capture_blips(sim, out);
+    capture_blips(sim, held_fakes, out);
 
     out.decal_table.reset();
     out.decal_tombstones.clear();

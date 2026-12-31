@@ -69,6 +69,9 @@ std::vector<sim::FormationSlot> plan_ui_formation(lua_State* L,
 
 /// An order as Moho's BuildUserScriptCommandObject hands it to UI scripts.
 void push_user_command(lua_State* L, const renderer::IssuedCommand& c);
+/// What AddBlinkyBox of `id` brackets: a real blip's unit, which the renderer draws as the player
+/// sees it; anything else, a jammer's fake among them, itself.
+sim::EntityId blinky_box_unit(const sim::SimState& sim, sim::EntityId id);
 
 /// commandmode.OnCommandIssued, told of an order the player issued, as Moho's
 /// ISSUE_Command tells UI_OnCommandIssued of each.
