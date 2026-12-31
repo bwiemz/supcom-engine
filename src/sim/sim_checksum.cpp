@@ -241,6 +241,9 @@ void mix_unit_script_state(Fnv& units, const Unit& u, UnitScratch& scratch) {
     // A stun, only while it lasts.
     if (u.stun_ticks() > 0)
         units.mix(0x5354554e00000000ull | static_cast<u32>(u.stun_ticks())); // "STUN"
+    if (u.formation_lead()) {
+        units.mix(0x4c45414400000000ull ^ u.formation_lead().key()); // "LEAD"
+    }
     // The hull's facing work (CalcMoveCommon), only while set: a slaved
     // turn's hysteresis, a parked attack's facing, a turn in place.
     if (u.slaved_turning() || u.turned_in_place() || u.attack_facing().x != 0 ||

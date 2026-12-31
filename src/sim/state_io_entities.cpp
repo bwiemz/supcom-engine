@@ -1455,6 +1455,7 @@ void StateIO::save(StateWriter& w, const Unit& u) {
     w.id(u.shield_entity_id_);
     w.b(u.busy_);
     w.i32v(u.stun_ticks_);
+    w.id(u.formation_lead_);
     w.b(u.block_command_queue_);
     w.i32v(u.fire_state_);
     w.u16v(u.script_bits_);
@@ -2152,6 +2153,7 @@ void StateIO::load(StateReader& r, Unit& u, SimState& sim) {
     u.shield_entity_id_ = r.id();
     u.busy_ = r.b();
     u.stun_ticks_ = r.i32v();
+    u.formation_lead_ = r.id();
     u.block_command_queue_ = r.b();
     u.fire_state_ = r.i32v();
     u.script_bits_ = r.u16v();
