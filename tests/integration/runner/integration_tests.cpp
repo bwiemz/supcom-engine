@@ -15521,8 +15521,10 @@ void test_right_click(TestContext& ctx) {
     using CT = osc::sim::CommandType;
 
     right_click({tank->entity_id(), eng->entity_id()}, *enemy);
+    const osc::sim::ReconBlip* enemy_blip = ctx.sim.blip_of(*enemy, 0);
     check(head(*tank, CT::Attack, enemy->entity_id()) && issued.size() == 1 &&
-              gave("Attack", enemy->entity_id()) && issued.front().units.size() == 2,
+              gave("Attack", enemy_blip ? enemy_blip->id : enemy->entity_id()) &&
+              issued.front().units.size() == 2,
           "on an enemy: one attack, for the tank and the engineer");
 
     right_click({eng->entity_id(), tank2->entity_id()}, *tank);

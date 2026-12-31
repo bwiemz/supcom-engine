@@ -42,6 +42,7 @@
 #include "map/pathfinder.hpp"
 #include "map/pathfinding_grid.hpp"
 #include "sim/weapon.hpp"
+#include "sim/world_snapshot.hpp"
 #include "blueprints/blueprint_store.hpp"
 #include "audio/sound_manager.hpp"
 #include "ui/ui_control.hpp"
@@ -2288,7 +2289,7 @@ static int l_ValidateUnitsList(lua_State* L) {
     for (int i = 1; i <= n; i++) {
         lua_rawgeti(L, 1, i);
         auto* e = check_entity(L, lua_gettop(L));
-        if (e && !e->destroyed()) {
+        if ((e && !e->destroyed()) || user_blip_record(L, lua_gettop(L))) {
             lua_rawseti(L, result, out_idx++);
             continue;
         }
@@ -3313,7 +3314,16 @@ static int l_GetUnitById(lua_State* L) {
     if (!sim) { lua_pushnil(L); return 1; }
 
     luaL_checknumber(L, 1);
-    auto* entity = sim->entity_registry().find(sim::to_entity_id(L, 1, sim->entity_registry()));
+    const sim::EntityId id = sim::to_entity_id(L, 1, sim->entity_registry());
+    auto* entity = sim->entity_registry().find(id);
+    if (!entity) {
+        const sim::WorldSnapshot* world = id ? ui_world(L) : nullptr;
+        const sim::EntityRecord* blip = world ? world->find_blip(id) : nullptr;
+        if (blip && session_holds(*world, *blip, focus_army(L))) {
+            push_user_unit(L, id, blip->army);
+            return 1;
+        }
+    }
     if (!entity || entity->destroyed()) {
         lua_pushnil(L);
         return 1;
@@ -3412,7 +3422,17 @@ static std::optional<bool> ui_item_matches(lua_State* L, int idx,
     }
     if (!lua_istable(L, idx)) return std::nullopt;
     auto* entity = extract_ui_entity(L, idx);
-    if (!entity || !entity->is_unit() || entity->destroyed()) return std::nullopt;
+    if (!entity) {
+        const sim::EntityRecord* blip = user_blip_record(L, idx);
+        const auto* entry = blip && bp_index ? bp_index->find(blip->blueprint_id.str()) : nullptr;
+        if (!entry) {
+            return std::nullopt;
+        }
+        return category.matches(entry->bits, true);
+    }
+    if (!entity->is_unit() || entity->destroyed()) {
+        return std::nullopt;
+    }
     return category.matches(static_cast<const sim::Unit*>(entity)->category_bits());
 }
 

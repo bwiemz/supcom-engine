@@ -625,8 +625,24 @@ const sim::WorldSnapshot* ui_world(lua_State* L) {
     return &world.snapshot;
 }
 
+bool session_holds(const sim::WorldSnapshot& world, const sim::EntityRecord& r, int focus) {
+    if (focus < 0 || !r.is_unit) {
+        return true;
+    }
+    if (world.find_blip(r.id) == &r) {
+        return focus < 32 && ((r.held >> focus) & 1u) != 0;
+    }
+    return r.army == focus;
+}
+
 const sim::EntityRecord* user_unit_record(lua_State* L, int idx) {
     return record(L, idx);
+}
+
+const sim::EntityRecord* user_blip_record(lua_State* L, int idx) {
+    const sim::EntityId id = user_unit_id(L, idx);
+    const sim::WorldSnapshot* world = id ? ui_world(L) : nullptr;
+    return world ? world->find_blip(id) : nullptr;
 }
 
 int game_object_error(lua_State* L, int idx) {
