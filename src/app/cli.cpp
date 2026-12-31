@@ -193,7 +193,8 @@ Captures and scripted windows (offscreen, silent, on a fixed clock):
   --capture-scale <s>           Draw as a display at scale s does: the UI at the capture's size
   --click <label>               Click the button so labelled once it takes a click (repeat for more)
   --click-at <x>,<y>            Click that point, a frame after the click before
-  --mouse "<when> <step>"       At frame <when> (or t<tick>): move <x>,<y>|w<x>,<z>, press|release <button>
+  --mouse "<when> <step>"       At frame <when> (or t<tick>): move <x>,<y>|w<x>,<z>, wheel <x>,<y>,
+                                press|release <button>
   --replay-flow-test            The first listed replay, opened as retail's replay dialog does, watched
   --load-flow-test              The first listed save, loaded as retail's Load dialog does, played, saved
   --mods-flow-test              A skirmish with the player's mods, launched as retail's lobby does
@@ -573,8 +574,8 @@ std::optional<Options> parse_options(int argc, char* argv[], const TestRequest& 
             auto step = parse_mouse_step(argv[++i]);
             if (!step) {
                 spdlog::error("--mouse '{}': give a step as '<frame>|t<tick> move "
-                              "<x>,<y>|w<x>,<z>' or '<frame>|t<tick> press|release "
-                              "left|right|middle|shift|ctrl|alt'",
+                              "<x>,<y>|w<x>,<z>', '<frame>|t<tick> wheel <x>,<y>' or "
+                              "'<frame>|t<tick> press|release left|right|middle|shift|ctrl|alt'",
                               argv[i]);
                 return std::nullopt;
             }

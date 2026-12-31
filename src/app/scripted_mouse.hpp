@@ -18,7 +18,7 @@ namespace osc::app {
 
 struct MouseStep {
     enum class Clock : u8 { Frame, Tick };
-    enum class Verb : u8 { Move, Press, Release };
+    enum class Verb : u8 { Move, Press, Release, Wheel };
     Clock clock = Clock::Frame;
     u32 at = 0;
     Verb verb = Verb::Move;
@@ -36,6 +36,7 @@ struct MouseSink {
     std::function<void(f64 x, f64 y)> cursor;
     std::function<void(i32 button, i32 action, i32 mods)> button;
     std::function<void(i32 key, i32 action, i32 mods)> key;
+    std::function<void(f64 x_offset, f64 y_offset, i32 mods)> wheel;
     std::function<std::optional<std::array<f64, 2>>(f64 x, f64 z)> world_to_screen;
 };
 

@@ -818,6 +818,7 @@ void App::Window::drive_scripted_mouse() {
         input.on_mouse_button(button, action, mods);
     };
     sink.key = [&](i32 key, i32 action, i32 mods) { input.on_key(key, action, mods); };
+    sink.wheel = [&](f64 x, f64 y, i32 mods) { input.on_scroll(x, y, mods); };
     sink.world_to_screen = [&](f64 x, f64 z) -> std::optional<std::array<f64, 2>> {
         if (!sim_state || !sim_state->terrain()) {
             return std::nullopt;

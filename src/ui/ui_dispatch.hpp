@@ -42,7 +42,9 @@ struct UIEvent {
     f64 mouse_x = 0;
     f64 mouse_y = 0;
     i32 modifiers = 0;    // GLFW mod bits
-    f64 wheel_delta = 0;
+    /// A wheel's turn, WM_MOUSEWHEEL's: kWheelDelta a notch, positive away
+    /// from the player
+    i32 wheel_rotation = 0;
     u32 char_code = 0;    // Unicode codepoint for CHAR events
     bool is_repeat = false; // GLFW_REPEAT (held key) vs fresh press
     /// A mouse event's buttons held once it happened (kMouseLeft...):
@@ -78,7 +80,12 @@ public:
     static constexpr f64 kDoubleClickSeconds = 0.5;
     static constexpr f64 kDoubleClickPixels = 2.0;
     void on_cursor_pos(f64 x, f64 y);
-    void on_scroll(f64 y_offset);
+    /// GLFW's offsets, 1.0 a notch. macOS turns a mouse wheel's scroll
+    /// sideways while Shift is held.
+    void on_scroll(f64 x_offset, f64 y_offset, i32 mods);
+    /// Windows' WHEEL_DELTA: a notch's WheelRotation, and every wheel
+    /// event's WheelDelta
+    static constexpr i32 kWheelDelta = 120;
     void on_char(u32 codepoint);
     /// FlushEvents: the events not yet dispatched are dropped, the rest of a
     /// batch being dispatched among them. What is held stays held and the
@@ -128,8 +135,14 @@ private:
     bool texel_opaque(lua_State* L, const UIControl& ctrl, f32 local_x, f32 local_y);
     /// Fire HandleEvent on a control. Returns true if event was consumed.
     bool fire_handle_event(lua_State* L, UIControl* ctrl, const UIEvent& ev);
-    /// HandleEvent up from a control until one consumes it (CMauiControl::PostEvent)
+    /// HandleEvent up from a control until one consumes it (CMauiControl::PostEvent).
+    /// A scrollbar takes the wheel without its script (CMauiScrollbar::HandleEvent
+    /// runs none), scrolling its scrollable a line if it is vertical.
     void post_event(lua_State* L, UIControl* ctrl, const UIEvent& ev);
+    /// A wheel turn a control's script leaves, as its HandleEvent in Moho
+    /// takes it: an ItemList scrolls a line, a world view zooms. Whether it
+    /// took it.
+    bool take_wheel(lua_State* L, UIControl& ctrl, const UIEvent& ev);
     /// The root frame's control, or null.
     UIControl* root_frame(lua_State* L);
     /// The control under the mouse at (x, y): under the top input capture,

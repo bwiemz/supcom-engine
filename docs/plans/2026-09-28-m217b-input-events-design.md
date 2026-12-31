@@ -60,7 +60,9 @@ From faf-re (`UiRuntimeTypes.cpp`, `EMauiKeyCodeTypeInfo.h`):
 ## Not done
 
 - `WheelRotation` is still GLFW's scroll offset (1 a notch), not wx's 120.
-  `WheelDelta` and `Control` are not given.
+  `WheelDelta` and `Control` are not given. *Done (2026-12-31) for the
+  wheel: it reaches the UI with `WheelRotation` 120 a notch and `WheelDelta`
+  120; `Control` is still not given.*
 - Moho posts a double click as `ButtonDClick`. The engine sends two
   presses.
 - Numpad Enter reports Return, as wx 2.4 on Windows does. The Windows keys

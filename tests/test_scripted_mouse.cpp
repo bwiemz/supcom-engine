@@ -40,8 +40,15 @@ TEST_CASE("A --mouse step reads its time, its verb and where", "[app][scripted_m
     CHECK(shift->button == -1);
     CHECK(shift->key == GLFW_KEY_LEFT_SHIFT);
 
-    for (const char* bad : {"move 1,2", "x press left", "3 press thumb", "3 move 1", "3 move 1,2,3",
-                            "3 jump", "3 press", "3 move w1", "t press left", ""}) {
+    const auto wheel = parse_mouse_step("15 wheel 0,-1.5");
+    REQUIRE(wheel);
+    CHECK(wheel->verb == MouseStep::Verb::Wheel);
+    CHECK(wheel->x == 0.0);
+    CHECK(wheel->y == -1.5);
+
+    for (const char* bad :
+         {"move 1,2", "x press left", "3 press thumb", "3 move 1", "3 move 1,2,3", "3 jump",
+          "3 press", "3 move w1", "t press left", "3 wheel 1", "3 wheel w1,2", ""}) {
         INFO(bad);
         CHECK_FALSE(parse_mouse_step(bad));
     }
@@ -116,5 +123,25 @@ TEST_CASE("A scripted mouse reaches the window's input at its frames and ticks",
     mouse.frame(8, sink);
     CHECK(seen == std::vector<std::string>{"button 0 0 1"});
     CHECK(mouse.pointer().buttons == 2u);
+    CHECK(mouse.done());
+}
+
+TEST_CASE("A scripted wheel reaches the window's input with the keys held",
+          "[app][scripted_mouse]") {
+    std::vector<MouseStep> steps;
+    for (const char* text : {"1 press shift", "1 wheel 1,0", "2 release shift", "2 wheel 0,-2"}) {
+        steps.push_back(*parse_mouse_step(text));
+    }
+    osc::app::ScriptedMouse mouse(std::move(steps));
+    std::vector<std::string> seen;
+    osc::app::MouseSink sink;
+    sink.wheel = [&](double x, double y, int mods) {
+        seen.push_back("wheel " + std::to_string(int(x)) + "," + std::to_string(int(y)) + " " +
+                       std::to_string(mods));
+    };
+    mouse.frame(std::nullopt, sink);
+    CHECK(seen == std::vector<std::string>{"wheel 1,0 1"});
+    mouse.frame(std::nullopt, sink);
+    CHECK(seen == std::vector<std::string>{"wheel 1,0 1", "wheel 0,-2 0"});
     CHECK(mouse.done());
 }

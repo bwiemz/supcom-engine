@@ -45,6 +45,7 @@
 #include "sim/weapon.hpp"
 #include "blueprints/blueprint_store.hpp"
 #include "audio/sound_manager.hpp"
+#include "ui/lazyvar.hpp"
 #include "ui/ui_control.hpp"
 #include "ui/world_view.hpp"
 #include "ui/font_metrics_provider.hpp"
@@ -506,7 +507,10 @@ static int worldview_ZoomScale(lua_State* L) {
     f32 y = static_cast<f32>(luaL_optnumber(L, 3, 0));
     f32 rotation = static_cast<f32>(luaL_optnumber(L, 4, 0));
     f32 delta = static_cast<f32>(luaL_optnumber(L, 5, 0));
-    wv->zoom_scale(x, y, rotation, delta);
+    const ui::UILayout layout = ui::read_ui_rect_layout(L, 1);
+    wv->zoom_scale(ui::control_rect(layout.left, layout.top, layout.right, layout.bottom,
+                                    layout.width, layout.height),
+                   x, y, rotation, delta);
     return 0;
 }
 
