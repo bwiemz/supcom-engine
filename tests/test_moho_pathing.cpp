@@ -460,6 +460,48 @@ TEST_CASE("With Moho pathing a destination the unit won't fit moves to the neare
     CHECK(ticks < 300);
 }
 
+TEST_CASE("With Moho pathing a move keeps its goal cell when a structure takes it on the way: "
+          "waiting for the way on, the unit stops beside it, not at another cell",
+          "[moho_pathing]") {
+    const bool taken = GENERATE(false, true);
+    INFO((taken ? "the goal cell taken" : "the goal cell free"));
+    World w(true);
+    Unit& tank = *w.make("tank", 20.5f, 100.5f);
+    World::move(tank, 20.5f, 60.5f);
+    for (int t = 0; t < 10; ++t) {
+        w.sim.tick();
+    }
+    REQUIRE(tank.navigator().is_moving());
+    const osc::sim::OccupancyRect goal = tank.navigator().moho_path().goal().outer;
+    REQUIRE(goal == osc::sim::OccupancyRect{20, 60, 21, 61});
+    if (taken) {
+        osc::sim::GroundOccupant site;
+        site.caps = oc::kLand;
+        site.rects = {{20, 59, 22, 61}};
+        w.sim.occupy_ground(EntityId::of(9999, 1), site);
+    }
+    bool kept = true;
+    bool waited = false;
+    tick_until(
+        [&] {
+            w.sim.tick();
+            const osc::sim::Navigator& nav = tank.navigator();
+            if (nav.moho_active()) {
+                kept = kept && nav.moho_path().goal().outer == goal;
+                waited = waited || nav.moho_path().state() ==
+                                       osc::sim::path::PathNavigator::State::Continuing;
+            }
+        },
+        "the move ends", 600, [&] { return tank.command_queue().empty(); });
+    CHECK(kept);
+    CHECK(waited == taken);
+    const auto at =
+        osc::sim::footprint_rect(tank.footprint(), tank.position().x, tank.position().z);
+    INFO("ends at " << tank.position().x << ", " << tank.position().z);
+    CHECK(at.x0 == 20);
+    CHECK(at.z0 == (taken ? 61 : 60));
+}
+
 namespace {
 
 /// The checksum's domains that differ between `a` and `b`, by name.

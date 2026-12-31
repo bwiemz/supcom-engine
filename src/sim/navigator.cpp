@@ -32,6 +32,9 @@ void Navigator::set_goal(const Vector3& pos, const map::Pathfinder* pathfinder,
         moho_regoal_ = moho_regoal_ || (anew && moho_active_ && moho_steering_);
         const bool same = moho_active_ && !moho_regoal_ && pos.x == goal_.x && pos.z == goal_.z &&
                           (square != nullptr) == moho_square_set_;
+        if (same && !anew && (!square || *square == moho_square_)) {
+            return;
+        }
         goal_ = pos;
         moho_square_set_ = square != nullptr;
         moho_square_ = square ? *square : OccupancyRect{};
@@ -313,8 +316,7 @@ Navigator::NavTurn Navigator::nav_turn(const Unit& unit, const PathTables& table
         return NavTurn::InTurn; // to be prewarmed
     }
     if (moho_pending_) {
-        // An order asks for its goal again each tick it is on: the move it is on already, unless
-        // the place it settled on has changed (navigate()'s `same`).
+        // A goal that settles where the move it is on goes changes nothing (navigate()'s `same`).
         const i32 cls = unit.footprint_class();
         if (!moho_active_ || moho_regoal_ || cls < 0 || static_cast<size_t>(cls) >= tables.size()) {
             return NavTurn::InTurn;
@@ -433,12 +435,10 @@ void Navigator::navigate(Unit& unit, PrepareMoveCache* cache) {
             goal.outer = {at.x0, at.z0, at.x0 + 1, at.z0 + 1};
         }
         const OccupancyRect& at = goal.outer;
-        // The move it is on, asked again (an order re-asserts its goal while
-        // it waits for a path): it carries on, whatever its path navigator
-        // says. One its army's queue failed is heard below and ends, as
-        // Moho's move task ends on the navigator's Failed; taken
-        // for a new goal, it would search again, round and round. A move
-        // that ended has cleared moho_active_.
+        // A goal that settles on the cells of the move it is on: it carries
+        // on, whatever its path navigator says. One its army's queue failed
+        // is heard below and ends, as Moho's move task ends on the
+        // navigator's Failed. A move that ended has cleared moho_active_.
         const bool same = moho_active_ && !moho_regoal_ && moho_.goal().outer.x0 == at.x0 &&
                           moho_.goal().outer.z0 == at.z0 && moho_.goal().outer.x1 == at.x1 &&
                           moho_.goal().outer.z1 == at.z1;
