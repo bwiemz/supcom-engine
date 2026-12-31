@@ -84,8 +84,9 @@ TEST_CASE("A scripted mouse reaches the window's input at its frames and ticks",
     osc::app::ScriptedMouse mouse(std::move(steps));
     std::vector<std::string> seen;
     osc::app::MouseSink sink;
-    sink.cursor = [&](double x, double y) {
-        seen.push_back("cursor " + std::to_string(int(x)) + "," + std::to_string(int(y)));
+    sink.cursor = [&](double x, double y, int mods) {
+        seen.push_back("cursor " + std::to_string(int(x)) + "," + std::to_string(int(y)) + " " +
+                       std::to_string(mods));
     };
     sink.button = [&](int b, int action, int mods) {
         seen.push_back("button " + std::to_string(b) + " " + std::to_string(action) + " " +
@@ -102,7 +103,7 @@ TEST_CASE("A scripted mouse reaches the window's input at its frames and ticks",
     mouse.frame(std::nullopt, sink);
     CHECK(seen.empty());
     mouse.frame(std::nullopt, sink);
-    CHECK(seen == std::vector<std::string>{"cursor 100,50",
+    CHECK(seen == std::vector<std::string>{"cursor 100,50 0",
                                            "key " + std::to_string(GLFW_KEY_LEFT_SHIFT) + " 1 1"});
     CHECK(mouse.pointer().x == 100.0);
     CHECK(mouse.pointer().mods == GLFW_MOD_SHIFT);
@@ -115,7 +116,7 @@ TEST_CASE("A scripted mouse reaches the window's input at its frames and ticks",
     mouse.frame(6, sink);
     CHECK(seen.empty());
     mouse.frame(7, sink);
-    CHECK(seen == std::vector<std::string>{"cursor 300,400", "button 1 1 1"});
+    CHECK(seen == std::vector<std::string>{"cursor 300,400 1", "button 1 1 1"});
     CHECK(mouse.pointer().buttons == 3u);
     CHECK_FALSE(mouse.done());
     CHECK(mouse.never_done() == "--mouse '7 release left': the run ended first");

@@ -33,7 +33,7 @@ struct MouseStep {
 std::optional<MouseStep> parse_mouse_step(std::string_view text);
 
 struct MouseSink {
-    std::function<void(f64 x, f64 y)> cursor;
+    std::function<void(f64 x, f64 y, i32 mods)> cursor;
     std::function<void(i32 button, i32 action, i32 mods)> button;
     std::function<void(i32 key, i32 action, i32 mods)> key;
     std::function<void(f64 x_offset, f64 y_offset, i32 mods)> wheel;

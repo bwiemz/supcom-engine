@@ -124,7 +124,7 @@ MeshVertexInput mesh_vertex_input() {
 }
 } // namespace
 
-void Renderer::on_scroll(f64 x_offset, f64 y_offset) {
+i32 Renderer::held_mods() const {
     i32 mods = 0;
     if (is_key_pressed(GLFW_KEY_LEFT_SHIFT) || is_key_pressed(GLFW_KEY_RIGHT_SHIFT)) {
         mods |= GLFW_MOD_SHIFT;
@@ -135,7 +135,15 @@ void Renderer::on_scroll(f64 x_offset, f64 y_offset) {
     if (is_key_pressed(GLFW_KEY_LEFT_ALT) || is_key_pressed(GLFW_KEY_RIGHT_ALT)) {
         mods |= GLFW_MOD_ALT;
     }
-    ui_dispatch_.on_scroll(x_offset, y_offset, mods);
+    return mods;
+}
+
+void Renderer::on_scroll(f64 x_offset, f64 y_offset) {
+    ui_dispatch_.on_scroll(x_offset, y_offset, held_mods());
+}
+
+void Renderer::on_cursor_pos(f64 x, f64 y) {
+    ui_dispatch_.on_cursor_pos(x, y, held_mods());
 }
 
 bool Renderer::init(u32 width, u32 height, const std::string& title,
@@ -254,8 +262,9 @@ bool Renderer::create_window(u32 width, u32 height, const std::string& title, bo
             r->ui_dispatch_.on_mouse_button(button, action, mods);
     });
     glfwSetCursorPosCallback(window_.get(), [](GLFWwindow* w, double x, double y) {
-        if (auto* r = static_cast<Renderer*>(glfwGetWindowUserPointer(w)))
-            r->ui_dispatch_.on_cursor_pos(x, y);
+        if (auto* r = static_cast<Renderer*>(glfwGetWindowUserPointer(w))) {
+            r->on_cursor_pos(x, y);
+        }
     });
     glfwSetCharCallback(window_.get(), [](GLFWwindow* w, unsigned int codepoint) {
         if (auto* r = static_cast<Renderer*>(glfwGetWindowUserPointer(w)))

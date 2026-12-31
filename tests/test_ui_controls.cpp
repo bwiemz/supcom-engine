@@ -1180,6 +1180,152 @@ TEST_CASE("The mouse entering or leaving a control is told up its parents until 
     CHECK(f.check("whos('MouseExit') == 'label,button' and whos('MouseEnter') == 'button'"));
 }
 
+TEST_CASE("An event carries the keys held and its Control, a key's no place, as Moho's",
+          "[ui][lua][input]") {
+    InputFixture f;
+    f.run(R"(
+        button = box('button', GetFrame(0), 0, 0, 100, 40, 1) button.eats = true
+        label = box('label', button, 20, 10, 80, 30, 2)
+        function seen(type, i)
+            local e = of_type(type)[i].event
+            local by = e.Control == button and 'button' or e.Control == label and 'label' or 'none'
+            local keys = (e.Modifiers.Shift and 'S' or '') .. (e.Modifiers.Ctrl and 'C' or '')
+            return of_type(type)[i].who .. ':' .. by .. ':' .. keys
+        end
+    )");
+    f.dispatch.on_cursor_pos(50, 20, GLFW_MOD_SHIFT);
+    f.dispatch.on_mouse_button(GLFW_MOUSE_BUTTON_LEFT, GLFW_PRESS, GLFW_MOD_SHIFT);
+    f.deliver();
+    CHECK(f.check("seen('MouseEnter', 1) == 'label:label:S' "
+                  "and seen('MouseEnter', 2) == 'button:label:S' "
+                  "and seen('MouseMotion', 2) == 'button:label:S' "
+                  "and seen('ButtonPress', 2) == 'button:label:S'"));
+
+    f.run("handled = {}");
+    f.dispatch.on_cursor_pos(5, 5, GLFW_MOD_CONTROL);
+    f.dispatch.on_cursor_pos(6, 5, 0);
+    f.deliver();
+    CHECK(f.check("seen('MouseExit', 2) == 'button:label:C' "
+                  "and seen('MouseEnter', 1) == 'button:button:C' "
+                  "and seen('MouseMotion', 1) == 'button:button:C' "
+                  "and seen('MouseMotion', 2) == 'button:button:'"));
+
+    f.run("handled = {}");
+    f.registry.set_keyboard_focus(control_of(f.lua.raw(), "label"));
+    f.dispatch.on_key(GLFW_KEY_A, GLFW_PRESS, 0);
+    f.dispatch.on_char('a');
+    f.deliver();
+    CHECK(f.check("seen('KeyDown', 1) == 'label:label:' "
+                  "and of_type('KeyDown')[1].event.MouseX == -1 "
+                  "and of_type('KeyDown')[1].event.MouseY == -1 "
+                  "and of_type('Char')[1].event.MouseX == -1"));
+    f.registry.set_keyboard_focus(nullptr);
+    f.run("handled = {} AddInputCapture(button)");
+    f.dispatch.on_key(GLFW_KEY_A, GLFW_RELEASE, GLFW_MOD_SHIFT);
+    f.deliver();
+    CHECK(f.check("seen('KeyUp', 1) == 'button:button:S'"));
+}
+
+TEST_CASE("The window's cursor goes to the UI with the keys held", "[ui][lua][input][renderer]") {
+    InputFixture f;
+    f.run("target = box('target', GetFrame(0), 0, 0, 100, 100, 1) target.eats = true");
+    osc::renderer::Renderer renderer;
+    renderer.set_scripted_pointer({0, 0, 0, GLFW_MOD_SHIFT | GLFW_MOD_ALT});
+    renderer.on_cursor_pos(50, 50);
+    renderer.ui_dispatch().dispatch_events(f.lua.raw(), f.registry);
+    CHECK(f.check("of_type('MouseMotion')[1].event.Modifiers.Shift "
+                  "and of_type('MouseMotion')[1].event.Modifiers.Alt "
+                  "and not of_type('MouseMotion')[1].event.Modifiers.Ctrl"));
+}
+
+TEST_CASE("A scrollbar's script hears none of its events, as Moho's runs none",
+          "[ui][lua][scroll][input]") {
+    InputFixture f;
+    f.run(R"(
+        pages = {}
+        list = setmetatable({
+            GetScrollValues = function(self, axis) return 0, 40, 0, 10 end,
+            ScrollPages = function(self, axis, delta) table.insert(pages, tostring(delta)) end,
+        }, { __index = moho.control_methods })
+        InternalCreateGroup(list, GetFrame(0))
+        holder = box('holder', GetFrame(0), 290, 90, 330, 310, 1)
+        bar = setmetatable({}, { __index = moho.scrollbar_methods })
+        InternalCreateScrollbar(bar, holder, 'Vert')
+        rawset(bar, 'Left', 300) rawset(bar, 'Top', 100)
+        rawset(bar, 'Right', 320) rawset(bar, 'Bottom', 300)
+        rawset(bar, 'Width', 20) rawset(bar, 'Height', 200) rawset(bar, 'Depth', 5)
+        bar:SetScrollable(list)
+        bar.HandleEvent = function(self, event)
+            table.insert(handled, { who = 'bar', event = event })
+            return true
+        end
+    )");
+    f.dispatch.on_cursor_pos(310, 260);
+    f.dispatch.on_mouse_button(GLFW_MOUSE_BUTTON_LEFT, GLFW_PRESS, 0);
+    f.dispatch.on_mouse_button(GLFW_MOUSE_BUTTON_LEFT, GLFW_RELEASE, 0);
+    f.dispatch.on_mouse_button(GLFW_MOUSE_BUTTON_RIGHT, GLFW_PRESS, 0);
+    f.deliver();
+    CHECK(f.check("table.concat(pages, ',') == '1'"));
+    CHECK(f.check("whos('MouseEnter') == 'holder' and whos('ButtonRelease') == 'holder' "
+                  "and whos('ButtonPress') == 'holder' "
+                  "and of_type('ButtonPress')[1].event.KeyCode == 3 "
+                  "and of_type('ButtonPress')[1].event.Control == bar"));
+}
+
+TEST_CASE("An ItemList takes the mouse from its children, and any press on it, as Moho's",
+          "[ui][lua][input]") {
+    InputFixture f;
+    f.run(R"(
+        holder = box('holder', GetFrame(0), 0, 0, 200, 200, 1)
+        list = setmetatable({}, { __index = moho.item_list_methods })
+        InternalCreateItemList(list, holder)
+        list:SetNewFont('Arial', 14)
+        rawset(list, 'Left', 0) rawset(list, 'Top', 0)
+        rawset(list, 'Right', 100) rawset(list, 'Bottom', 90)
+        rawset(list, 'Width', 100) rawset(list, 'Height', 90)
+        rawset(list, 'Depth', 2)
+        for i = 1, 3 do list:AddItem('row ' .. i) end
+        inner = box('inner', list, 80, 20, 100, 34, 3)
+        clicks = {}
+        list.OnClick = function(self, row, event)
+            local by = event.Control == inner and 'inner' or event.Control == list and 'list' or '?'
+            table.insert(clicks, row .. ':' .. event.KeyCode .. ':' .. by)
+        end
+        over = {}
+        list.OnMouseoverItem = function(self, row) table.insert(over, tostring(row)) end
+    )");
+    const auto move = [&](double x, double y) {
+        f.dispatch.on_cursor_pos(x, y);
+        f.deliver();
+    };
+    const auto press = [&](int button) {
+        f.dispatch.on_mouse_button(button, GLFW_PRESS, 0, 100.0 * (button + 1));
+        f.dispatch.on_mouse_button(button, GLFW_RELEASE, 0);
+        f.deliver();
+    };
+
+    move(50, 5);
+    CHECK(f.check("whos('MouseMotion') == 'holder' and table.getn(over) == 0"));
+    f.run("list:ShowMouseoverItem(true) handled = {}");
+    move(50, 6);
+    move(90, 25);
+    CHECK(f.check("table.concat(over, ',') == '0,-1,1'"));
+    CHECK(f.check("whos('MouseMotion') == 'inner' and whos('MouseExit') == '' "
+                  "and whos('MouseEnter') == 'inner,holder'"));
+
+    press(GLFW_MOUSE_BUTTON_LEFT);
+    move(50, 5);
+    press(GLFW_MOUSE_BUTTON_RIGHT);
+    move(50, 80);
+    press(GLFW_MOUSE_BUTTON_LEFT);
+    CHECK(f.check("table.concat(clicks, ',') == '1:1:inner,0:3:list'"));
+    CHECK(f.check("whos('ButtonPress') == 'inner' and whos('ButtonRelease') == "
+                  "'inner,holder,holder,holder'"));
+
+    move(150, 150);
+    CHECK(f.check("table.concat(over, ',') == '0,-1,1,-1,0,-1' and whos('MouseExit') == 'inner'"));
+}
+
 TEST_CASE("A rebuilt control hears MouseEnter on the next mouse event, as Moho's",
           "[ui][lua][input]") {
     // A factory's build menu rebuilds after a click; its new button under the
