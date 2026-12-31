@@ -40,10 +40,20 @@ constexpr const char* kWatch = R"(
     local commandmode = import('/lua/ui/game/commandmode.lua')
     local told = commandmode.OnCommandIssued
     __osc_ci_seen = {}
+    __osc_ci_heard = 0
     commandmode.OnCommandIssued = function(command)
         table.insert(__osc_ci_seen, command)
-        return told(command)
+        local answer = told(command)
+        __osc_ci_heard = __osc_ci_heard + 1
+        return answer
     end
+    return 'ok'
+)";
+
+constexpr const char* kGuard = R"(
+    import('/lua/ui/game/commandmode.lua').StartCommandMode('order', {name = 'RULEUCC_Guard'})
+    __osc_ci_seen = {}
+    __osc_ci_heard = 0
     return 'ok'
 )";
 
@@ -220,6 +230,45 @@ void test_command_issued(TestContext& ui, const std::function<void(int)>& pump,
                       "return 'ok'");
         play(2);
     }
+    ui_answer(ui, kSelect);
+
+    const f32 ax = acu->position().x - 8.0f;
+    const f32 az = acu->position().z + 8.0f;
+    sim_lua(fmt::format("SetAlliance(1, 2, 'Ally') "
+                        "__osc_ci_ally = CreateUnitHPR('uel0201', 'ARMY_2', {0}, "
+                        "GetSurfaceHeight({0}, {1}), {1}, 0, 0, 0)",
+                        ax, az)
+                .c_str());
+    const sim::ReconBlip* ally_blip = nullptr;
+    for (int i = 0; i < 20 && !ally_blip; ++i) {
+        play(1);
+        ui.sim.entity_registry().for_each_unit([&](sim::Entity& e) {
+            if (!ally_blip && e.army() == 1 && !e.destroyed() &&
+                std::abs(e.position().x - ax) < 1.0f && std::abs(e.position().z - az) < 1.0f) {
+                ally_blip = ui.sim.blip_of(static_cast<const sim::Unit&>(e), 0);
+            }
+        });
+    }
+    const bool guarded = ally_blip && ui_answer(ui, kGuard) == "ok" && click(ax, az, false);
+    const std::string named =
+        ally_blip ? std::to_string(sim::EntityRegistry::moho_id(ally_blip->id)) : "-";
+    const std::string heard = ui_answer(ui, fmt::format(R"(
+        local c = __osc_ci_seen[1]
+        if not c then return 'told nothing' end
+        local id = c.Target.EntityId
+        if tostring(id) ~= '{}' then return 'named ' .. tostring(id) end
+        local u = GetUnitById(id)
+        if not u or u:GetArmy() ~= 2 then return 'GetUnitById: army ' .. tostring(u and u:GetArmy()) end
+        if __osc_ci_heard ~= 1 then return 'OnCommandIssued broke off' end
+        return 'ok'
+    )",
+                                                        named));
+    t.check(guarded && heard == "ok",
+            "Test 13: a Guard on an ally's unit names the player's blip of it (" + named +
+                "), which GetUnitById finds: " + heard);
+    sim_lua("IssueClearCommands(ArmyBrains[1]:GetListOfUnits(categories.COMMAND, false)) "
+            "__osc_ci_ally:Destroy()");
+    play(1);
     ui_answer(ui, kSelect);
     if (!faf) {
         pump(1);

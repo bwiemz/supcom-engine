@@ -4,6 +4,7 @@
 #include "lua/lua_state.hpp"
 #include "lua/moho_bindings.hpp"
 #include "lua/sim_bindings.hpp"
+#include "lua/sim_sync.hpp"
 #include "lua/user_bindings.hpp"
 #include "renderer/input_handler.hpp"
 #include "renderer/recon_view.hpp"
@@ -161,7 +162,8 @@ TEST_CASE("GetRolloverInfo reports the unit's fuel ratio, and -1 for a unit with
     CHECK(w.check("assert(GetRolloverInfo().fuelRatio == -1, GetRolloverInfo().fuelRatio)"));
 }
 
-TEST_CASE("GetRolloverInfo tells only a blip's army, and a seen one's blueprint but no stats",
+TEST_CASE("GetRolloverInfo of another army's unit tells only its army unseen, else its blueprint, "
+          "its health only in sight and no stats; an observer's tells them all",
           "[veterancy][ui]") {
     KillWorld w;
     osc::lua::register_user_bindings(w.state);
@@ -202,7 +204,9 @@ TEST_CASE("GetRolloverInfo tells only a blip's army, and a seen one's blueprint 
     tick(1, 1);
     CHECK(w.check(R"(
         local info = GetRolloverInfo()
-        assert(info.kills == 4 and info.health == 100 and info.userUnit)
+        assert(info.blueprintId == 'tank' and info.health == 100 and info.maxHealth == 100)
+        assert(info.kills == 0 and info.userUnit == nil and info.entityId == nil)
+        assert(info.massProduced == -1 and info.shieldRatio == -1 and info.fuelRatio == -1)
     )"));
     tick(0, 1);
     CHECK(w.check(R"(
@@ -211,6 +215,12 @@ TEST_CASE("GetRolloverInfo tells only a blip's army, and a seen one's blueprint 
         assert(info.kills == 0, 'kills ' .. tostring(info.kills))
         assert(info.health == nil and info.userUnit == nil and info.entityId == nil)
         assert(info.massProduced == -1 and info.shieldRatio == -1 and info.fuelRatio == -1)
+    )"));
+    tick(1, 1);
+    osc::lua::set_focus_army(nullptr, L, -1);
+    CHECK(w.check(R"(
+        local info = GetRolloverInfo()
+        assert(info.kills == 4 and info.health == 100 and info.userUnit and info.entityId)
     )"));
 }
 

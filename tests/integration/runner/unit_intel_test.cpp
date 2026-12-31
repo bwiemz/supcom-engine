@@ -25,6 +25,7 @@
 #include "renderer/selection_renderer.hpp"
 #include "sim/entity.hpp"
 #include "sim/shield.hpp"
+#include "sim/unit.hpp"
 #include "sim/sim_state.hpp"
 #include "sim/world_snapshot.hpp"
 #include "vfs/directory_mount.hpp"
@@ -690,8 +691,12 @@ void test_effect_intel(TestContext& ctx) {
     f = next(static_cast<int>(ctx.sim.army_count()));
     const sim::EntityId blip_right = click(false);
     const sim::EntityId blip_order = click(true);
+    const auto* fog_unit = static_cast<const sim::Unit*>(ctx.sim.entity_registry().find(fog_id));
+    const sim::ReconBlip* fog_blip = fog_unit ? ctx.sim.blip_of(*fog_unit, 0) : nullptr;
+    const sim::EntityId fog_named = fog_blip ? fog_blip->id : sim::EntityId();
     // (In the fog a right-click may still land on a rock, to reclaim.)
-    t.check(fog_right != fog_id && !fog_order && blip_right == fog_id && blip_order == fog_id,
+    t.check(fog_right != fog_id && !fog_order && fog_named && blip_right == fog_named &&
+                blip_order == fog_named,
             fmt::format("Test 8: clicks pick the engineer on radar (right-click {}, order {}), "
                         "not in the fog ({}, {})",
                         blip_right, blip_order, fog_right, fog_order));

@@ -447,6 +447,9 @@ public:
     /// world point the cursor isn't on (a script's click), the nearest box a
     /// ray straight down onto (wx, wz) meets. 0 for none.
     sim::EntityId unit_under(sim::SimState& sim, f32 wx, f32 wz, bool own_only = false) const;
+    /// `id` as the player's session names it: another army's unit by the focus army's recon
+    /// blip of it (Moho's ReconBlip::CreateInterface), anything else by its own id.
+    sim::EntityId session_id(const sim::SimState& sim, sim::EntityId id) const;
     /// worldview.lua's WorldViewParams.ui_SelectTolerance
     static constexpr f32 kSelectTolerance = 7.0f;
     /// The cursor at (mx, my) on a `width` x `height` view of `camera`, and
