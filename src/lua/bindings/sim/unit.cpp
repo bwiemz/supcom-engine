@@ -726,10 +726,9 @@ static int unit_IsMoving(lua_State* L) {
 // {commandType, x, y, z, target, targetId, blueprintId}, the fields FAF's
 // SimGetCommandQueue patch adds and FAF's UnitCommand annotation lists:
 // commandType is Moho's UNITCOMMAND number, the place every order's, target
-// the entity it is on while that lives, blueprintId what a build makes. FAF's
-// copy and distribute orders re-issue from them. A target's place is where it
-// is now, as the UI's queue gives it; what Moho's command holds for one isn't
-// known.
+// the entity it is on while that lives (a recon blip for an order on one, as
+// its command's target is), blueprintId what a build makes. FAF's copy and
+// distribute orders re-issue from them. A target's place is where it is now.
 static int unit_GetCommandQueue(lua_State* L) {
     auto* unit = check_unit(L);
     lua_newtable(L);
@@ -747,21 +746,28 @@ static int unit_GetCommandQueue(lua_State* L) {
         }
         lua_newtable(L);
         number("commandType", sim::moho_command_number(cmd));
+        const sim::ReconBlip* blip = cmd.blip && sim ? sim->find_blip(cmd.blip) : nullptr;
         const sim::Entity* target =
             cmd.target_id && sim ? sim->entity_registry().find(cmd.target_id) : nullptr;
         if (target && target->destroyed()) target = nullptr;
-        const sim::Vector3 at = target ? target->position() : cmd.target_pos;
+        const sim::Vector3 at = blip     ? blip->position
+                                : target ? target->position()
+                                         : cmd.target_pos;
         number("x", at.x);
         number("y", at.y);
         number("z", at.z);
-        if (target && target->lua_table_ref() >= 0) {
+        if (blip) {
+            lua_pushstring(L, "target");
+            sim->push_blip(L, blip->id);
+            lua_rawset(L, -3);
+        } else if (target && target->lua_table_ref() >= 0) {
             lua_pushstring(L, "target");
             lua_rawgeti(L, LUA_REGISTRYINDEX, target->lua_table_ref());
             lua_rawset(L, -3);
         }
-        if (cmd.target_id) {
+        if (cmd.blip || cmd.target_id) {
             lua_pushstring(L, "targetId");
-            sim::push_entity_id(L, cmd.target_id);
+            sim::push_entity_id(L, cmd.blip ? cmd.blip : cmd.target_id);
             lua_rawset(L, -3);
         }
         if (!cmd.blueprint_id.empty()) {

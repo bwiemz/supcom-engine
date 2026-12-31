@@ -1246,7 +1246,12 @@ static int l_GetEntityById(lua_State* L) {
         return 1;
     }
     luaL_checknumber(L, 1);
-    auto* entity = sim->entity_registry().find(sim::to_entity_id(L, 1, sim->entity_registry()));
+    const sim::EntityId id = sim::to_entity_id(L, 1, sim->entity_registry());
+    auto* entity = sim->entity_registry().find(id);
+    if ((!entity || entity->lua_table_ref() < 0) && sim->find_blip(id)) {
+        sim->push_blip(L, id);
+        return 1;
+    }
     if (!entity || entity->lua_table_ref() < 0) {
         lua_pushnil(L);
         return 1;
@@ -1351,7 +1356,17 @@ static int l_IsEntity(lua_State* L) {
     sim::rawget_key(L, 1, sim::LuaKey::CObject);
     bool is_entity = lua_isuserdata(L, -1) != 0;
     lua_pop(L, 1);
-    lua_pushboolean(L, is_entity ? 1 : 0);
+    lua_pushboolean(L, is_entity || check_blip_handle(L, 1) ? 1 : 0);
+    return 1;
+}
+
+// IsBlip(entity): the entity if it is a recon blip, else nil (faf-re cfunc_IsBlipL).
+static int l_IsBlip(lua_State* L) {
+    if (check_blip_handle(L, 1)) {
+        lua_pushvalue(L, 1);
+    } else {
+        lua_pushnil(L);
+    }
     return 1;
 }
 
@@ -5366,6 +5381,26 @@ static void read_target(lua_State* L, const sim::Entity& target) {
     }
 }
 
+/// An Issue*'s entity target as Moho's SCR_FromLua_Entity reads it: a recon blip is the target
+/// itself; `unit` is what its target point is drawn on. False with no target.
+static bool read_entity_target(lua_State* L, int idx, sim::UnitCommand& cmd,
+                               const sim::Entity*& unit, bool units_only = false) {
+    const sim::ReconBlip* blip = check_blip_handle(L, idx);
+    const sim::Entity* target = extract_entity(L, idx);
+    unit = target && !target->destroyed() ? target : nullptr;
+    if (blip) {
+        cmd.target_id = blip->id;
+        cmd.target_pos = blip->position;
+        return true;
+    }
+    if (!unit || (units_only && !unit->is_unit())) {
+        return false;
+    }
+    cmd.target_id = unit->entity_id();
+    cmd.target_pos = unit->position();
+    return true;
+}
+
 static u32 route_capable_command(lua_State* L, const std::string& cap, const sim::UnitCommand& cmd,
                                  bool factories_only = false, const sim::Entity* read = nullptr) {
     auto* sim = get_sim(L);
@@ -5382,22 +5417,22 @@ static u32 route_capable_command(lua_State* L, const std::string& cap, const sim
 // faf-re cfunc_IssueRepairL and its siblings: the target never takes its own order. Reclaim and
 // Capture read their target before they drop it from the units, Repair and Sacrifice after.
 static void route_capable_command_but_target(lua_State* L, const std::string& cap,
-                                             const sim::UnitCommand& cmd, const sim::Entity& target,
+                                             const sim::UnitCommand& cmd, const sim::Entity* target,
                                              bool read_first) {
     auto* sim = get_sim(L);
     auto ids = units_with_command_cap(L, cap);
     if (!sim || ids.empty()) {
         return;
     }
-    if (read_first) {
-        read_target(L, target);
+    if (read_first && target) {
+        read_target(L, *target);
     }
     std::erase(ids, cmd.target_id);
     if (ids.empty()) {
         return;
     }
-    if (!read_first) {
-        read_target(L, target);
+    if (!read_first && target) {
+        read_target(L, *target);
     }
     sim->route_command(ids, cmd, false);
 }
@@ -5669,11 +5704,13 @@ static int l_IssueAttack(lua_State* L) {
     if (lua_istable(L, 2) && !is_object_handle(L, 2)) {
         cmd.target_pos = extract_position(L, 2);
     } else {
-        auto* target = extract_entity(L, 2);
-        if (!target || target->destroyed()) return 0;
-        read_target(L, *target);
-        cmd.target_id = target->entity_id();
-        cmd.target_pos = target->position();
+        const sim::Entity* unit = nullptr;
+        if (!read_entity_target(L, 2, cmd, unit)) {
+            return 0;
+        }
+        if (unit) {
+            read_target(L, *unit);
+        }
     }
     return push_command_handle(L, route_capable_command(L, "RULEUCC_Attack", cmd));
 }
@@ -5688,11 +5725,13 @@ static int l_IssueFormAttack(lua_State* L) {
     if (lua_istable(L, 2) && !is_object_handle(L, 2)) {
         cmd.target_pos = extract_position(L, 2);
     } else {
-        auto* target = extract_entity(L, 2);
-        if (!target || target->destroyed()) return 0;
-        read_target(L, *target);
-        cmd.target_id = target->entity_id();
-        cmd.target_pos = target->position();
+        const sim::Entity* unit = nullptr;
+        if (!read_entity_target(L, 2, cmd, unit)) {
+            return 0;
+        }
+        if (unit) {
+            read_target(L, *unit);
+        }
     }
     if (lua_type(L, 3) == LUA_TSTRING) cmd.formation = lua_tostring(L, 3);
     if (lua_isnumber(L, 4)) {
@@ -5716,26 +5755,26 @@ static int l_IssueGuard(lua_State* L) {
         // position): only mobile units take it (SimState::takes_command).
         cmd.target_pos = extract_position(L, 2);
     } else {
-        auto* target = extract_entity(L, 2);
-        if (!target || target->destroyed() || !target->is_unit()) return 0;
-        read_target(L, *target);
-        cmd.target_id = target->entity_id();
-        cmd.target_pos = target->position();
+        const sim::Entity* unit = nullptr;
+        if (!read_entity_target(L, 2, cmd, unit, true)) {
+            return 0;
+        }
+        if (unit) {
+            read_target(L, *unit);
+        }
     }
     route_capable_command(L, "RULEUCC_Guard", cmd);
     return 0;
 }
 
 static int l_IssueFactoryAssist(lua_State* L) {
-    auto* target = extract_entity(L, 2);
-    if (!target || target->destroyed() || !target->is_unit()) {
-        return 0;
-    }
     sim::UnitCommand cmd;
     cmd.type = sim::CommandType::Guard;
-    cmd.target_id = target->entity_id();
-    cmd.target_pos = target->position();
-    route_capable_command(L, "RULEUCC_Guard", cmd, true, target);
+    const sim::Entity* unit = nullptr;
+    if (!read_entity_target(L, 2, cmd, unit, true)) {
+        return 0;
+    }
+    route_capable_command(L, "RULEUCC_Guard", cmd, true, unit);
     return 0;
 }
 
@@ -5744,14 +5783,13 @@ static int l_IssueRepair(lua_State* L) {
     auto* sim = get_sim(L);
     if (!sim) return 0;
 
-    auto* target = extract_entity(L, 2);
-    if (!target || target->destroyed() || !target->is_unit()) return 0;
-
     sim::UnitCommand cmd;
     cmd.type = sim::CommandType::Repair;
-    cmd.target_id = target->entity_id();
-    cmd.target_pos = target->position();
-    route_capable_command_but_target(L, "RULEUCC_Repair", cmd, *target, false);
+    const sim::Entity* unit = nullptr;
+    if (!read_entity_target(L, 2, cmd, unit, true)) {
+        return 0;
+    }
+    route_capable_command_but_target(L, "RULEUCC_Repair", cmd, unit, false);
     return 0;
 }
 
@@ -5760,14 +5798,13 @@ static int l_IssueCapture(lua_State* L) {
     auto* sim = get_sim(L);
     if (!sim) return 0;
 
-    auto* target = extract_entity(L, 2);
-    if (!target || target->destroyed() || !target->is_unit()) return 0;
-
     sim::UnitCommand cmd;
     cmd.type = sim::CommandType::Capture;
-    cmd.target_id = target->entity_id();
-    cmd.target_pos = target->position();
-    route_capable_command_but_target(L, "RULEUCC_Capture", cmd, *target, true);
+    const sim::Entity* unit = nullptr;
+    if (!read_entity_target(L, 2, cmd, unit, true)) {
+        return 0;
+    }
+    route_capable_command_but_target(L, "RULEUCC_Capture", cmd, unit, true);
     return 0;
 }
 
@@ -6195,14 +6232,13 @@ static int l_IssueReclaim(lua_State* L) {
     auto* sim = get_sim(L);
     if (!sim) return 0;
 
-    auto* target = extract_entity(L, 2);
-    if (!target || target->destroyed()) return 0;
-
     sim::UnitCommand cmd;
     cmd.type = sim::CommandType::Reclaim;
-    cmd.target_id = target->entity_id();
-    cmd.target_pos = target->position();
-    route_capable_command_but_target(L, "RULEUCC_Reclaim", cmd, *target, true);
+    const sim::Entity* unit = nullptr;
+    if (!read_entity_target(L, 2, cmd, unit)) {
+        return 0;
+    }
+    route_capable_command_but_target(L, "RULEUCC_Reclaim", cmd, unit, true);
     return 0;
 }
 
@@ -6542,14 +6578,11 @@ static int l_IssueTactical(lua_State* L) {
     sim::UnitCommand cmd;
     cmd.type = sim::CommandType::Tactical;
 
-    // Target can be entity or position
-    auto* target = extract_entity(L, 2);
-    if (target && !target->destroyed()) {
-        read_target(L, *target);
-        cmd.target_id = target->entity_id();
-        cmd.target_pos = target->position();
-    } else {
+    const sim::Entity* unit = nullptr;
+    if (!read_entity_target(L, 2, cmd, unit)) {
         cmd.target_pos = extract_position(L, 2);
+    } else if (unit) {
+        read_target(L, *unit);
     }
     route_capable_command(L, "RULEUCC_Tactical", cmd);
     return 0;
@@ -6573,27 +6606,25 @@ static int l_IssueSiloBuildTactical(lua_State* L) {
 
 // IssueOvercharge(units_table, target_entity) — overcharge attack
 static int l_IssueOvercharge(lua_State* L) {
-    auto* target = extract_entity(L, 2);
-    if (!target || target->destroyed()) return 0;
-
     sim::UnitCommand cmd;
     cmd.type = sim::CommandType::Overcharge;
-    cmd.target_id = target->entity_id();
-    cmd.target_pos = target->position();
-    route_capable_command(L, "RULEUCC_Overcharge", cmd, false, target);
+    const sim::Entity* unit = nullptr;
+    if (!read_entity_target(L, 2, cmd, unit)) {
+        return 0;
+    }
+    route_capable_command(L, "RULEUCC_Overcharge", cmd, false, unit);
     return 0;
 }
 
 // IssueSacrifice(units_table, target_entity) — sacrifice unit to build target
 static int l_IssueSacrifice(lua_State* L) {
-    auto* target = extract_entity(L, 2);
-    if (!target || target->destroyed() || !target->is_unit()) return 0;
-
     sim::UnitCommand cmd;
     cmd.type = sim::CommandType::Sacrifice;
-    cmd.target_id = target->entity_id();
-    cmd.target_pos = target->position();
-    route_capable_command_but_target(L, "RULEUCC_Sacrifice", cmd, *target, false);
+    const sim::Entity* unit = nullptr;
+    if (!read_entity_target(L, 2, cmd, unit, true)) {
+        return 0;
+    }
+    route_capable_command_but_target(L, "RULEUCC_Sacrifice", cmd, unit, false);
     return 0;
 }
 
@@ -6779,6 +6810,7 @@ void register_sim_bindings(LuaState& state, sim::SimState& sim) {
     state.register_function("IsDestroyed", l_IsDestroyed);
     state.register_function("IsUnit", l_IsUnit);
     state.register_function("IsEntity", l_IsEntity);
+    state.register_function("IsBlip", l_IsBlip);
     state.register_function("ArmyGetHandicap", l_ArmyGetHandicap);
     state.register_function("_c_CreateShield", l_CreateShield);
 

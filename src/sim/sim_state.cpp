@@ -2319,6 +2319,9 @@ u32 SimState::route_command(const std::vector<EntityId>& unit_ids, const UnitCom
     // It goes into queues as one command its units share, as Moho's issue
     // returns the one CUnitCommand, numbered as the first of them takes it.
     UnitCommand issued = command;
+    if (target == UnitTarget::Kept) {
+        aim_at_blip(issued);
+    }
     const std::vector<EntityId> issue_ids = issued.type == CommandType::TransportReverseLoad
                                                 ? reverse_load_units(unit_ids, issued)
                                                 : unit_ids;

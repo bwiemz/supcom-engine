@@ -82,15 +82,7 @@ extern "C" {
 namespace osc::lua {
 
 static const sim::ReconBlip* check_blip(lua_State* L) {
-    auto* sim = get_sim(L);
-    if (!sim || !lua_istable(L, 1)) {
-        return nullptr;
-    }
-    lua_pushstring(L, "_c_blip");
-    lua_rawget(L, 1);
-    const sim::EntityId id = sim::to_entity_key(L, -1);
-    lua_pop(L, 1);
-    return id ? sim->find_blip(id) : nullptr;
+    return check_blip_handle(L, 1);
 }
 
 static bool blip_flag(lua_State* L, u8 flag) {
