@@ -213,7 +213,7 @@ void StateIO::save(StateWriter& w, const Entity& e) {
     // grid_cell_x_, grid_cell_z_, prop_cell_, registry_, registry_seq_, in_dirty_coords_,
     // has_recon_entry_, recon_gone_queued_,
     // line_grid_gen_, line_grid_bucket_, line_grid_slot_, line_grid_owner_,
-    // aabb_center_offset_, aabb_half_extents_, aabb_cache_valid_,
+    // aabb_min_, aabb_max_, aabb_cache_valid_,
     // aabb_y_reliable_, ori_norm_fixed_, arms_noted_:
     // the registry's / recon's / collider-grid's transient bookkeeping, rebuilt on load
     // rare_ (Entity::Rare): its fields, each through its accessor

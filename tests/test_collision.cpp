@@ -3148,12 +3148,61 @@ const Unit& turned_unit(EntityRegistry& reg, const CollisionShape& shape, const 
     return static_cast<const Unit&>(*reg.find(reg.register_entity(std::move(u))));
 }
 
-void check_centred(const Unit& u, const Vector3& half) {
-    const Vector3 c = primitive_centre(u);
-    const Vector3 lo{c.x - half.x, c.y - half.y, c.z - half.z};
-    const Vector3 hi{c.x + half.x, c.y + half.y, c.z + half.z};
+/// Moho's AxisAlignedBoundsFromBox as faf-re reads it: the box's axes by VAxes3, its eight
+/// corners by Box3::ComputeVertices, their extremes, then ContAlignedBox3's centre and
+/// half-diagonal along its unit axes.
+std::pair<Vector3, Vector3> moho_box_bounds(const Vector3& centre, const Quaternion& q,
+                                            const Vector3& half) {
+    const f32 tw = q.w * 2.0f;
+    const f32 tx = q.x * 2.0f;
+    const f32 ty = q.y * 2.0f;
+    const f32 tz = q.z * 2.0f;
+    const f32 xx = tx * q.x;
+    const f32 yy = ty * q.y;
+    const f32 zz = tz * q.z;
+    const f32 xw = tw * q.x;
+    const f32 wy = tw * q.y;
+    const f32 wz = tw * q.z;
+    const f32 xy = ty * q.x;
+    const f32 xz = tz * q.x;
+    const f32 yz = tz * q.y;
+    const f32 axis[3][3] = {{1.0f - (zz + yy), wz + xy, xz - wy},
+                            {xy - wz, 1.0f - (zz + xx), yz + xw},
+                            {wy + xz, yz - xw, 1.0f - (yy + xx)}};
+    const f32 extent[3] = {half.x, half.y, half.z};
+    const f32 c[3] = {centre.x, centre.y, centre.z};
+    f32 least[3];
+    f32 most[3];
+    for (int corner = 0; corner < 8; ++corner) {
+        for (int lane = 0; lane < 3; ++lane) {
+            f32 v = c[lane];
+            for (int i = 0; i < 3; ++i) {
+                const f32 along = extent[i] * axis[i][lane];
+                v = ((corner >> i) & 1) != 0 ? v + along : v - along;
+            }
+            least[lane] = corner == 0 ? v : std::min(least[lane], v);
+            most[lane] = corner == 0 ? v : std::max(most[lane], v);
+        }
+    }
+    f32 middle[3];
+    f32 diagonal[3];
+    for (int lane = 0; lane < 3; ++lane) {
+        middle[lane] = 0.5f * (least[lane] + most[lane]);
+        diagonal[lane] = 0.5f * (most[lane] - least[lane]);
+    }
+    f32 lo[3];
+    f32 hi[3];
+    for (int lane = 0; lane < 3; ++lane) {
+        const f32 radius =
+            ((lane == 0 ? 1.0f : 0.0f) * diagonal[0] + (lane == 1 ? 1.0f : 0.0f) * diagonal[1]) +
+            (lane == 2 ? 1.0f : 0.0f) * diagonal[2];
+        lo[lane] = middle[lane] - radius;
+        hi[lane] = middle[lane] + radius;
+    }
+    return {{lo[0], lo[1], lo[2]}, {hi[0], hi[1], hi[2]}};
+}
 
-    check_same_bits(osc::sim::collision_centre(u), c);
+void check_bounds(const osc::sim::Entity& u, const Vector3& lo, const Vector3& hi) {
     const auto bounds = osc::sim::collision_bounds(u);
     REQUIRE(bounds);
     check_same_bits(bounds->first, lo);
@@ -3166,7 +3215,7 @@ void check_centred(const Unit& u, const Vector3& half) {
     REQUIRE(osc::sim::collision_bounds_and_box(u, both_lo, both_hi, both_box, is_box));
     check_same_bits(both_lo, lo);
     check_same_bits(both_hi, hi);
-    check_same_bits(both_box.centre, c);
+    check_same_bits(both_box.centre, osc::sim::collision_centre(u));
 
     f32 x0 = 0;
     f32 z0 = 0;
@@ -3184,10 +3233,11 @@ void check_centred(const Unit& u, const Vector3& half) {
     REQUIRE(u.cached_world_aabb(cached_lo, cached_hi));
     check_same_bits(cached_lo, lo);
     check_same_bits(cached_hi, hi);
-    CHECK(bits(cached_lo.x) == bits(x0));
-    CHECK(bits(cached_lo.z) == bits(z0));
-    CHECK(bits(cached_hi.x) == bits(x1));
-    CHECK(bits(cached_hi.z) == bits(z1));
+}
+
+void check_centred(const Unit& u, const Vector3& lo, const Vector3& hi) {
+    check_same_bits(osc::sim::collision_centre(u), primitive_centre(u));
+    check_bounds(u, lo, hi);
 }
 
 } // namespace
@@ -3205,15 +3255,9 @@ TEST_CASE("A turned unit's offset box is centred where Moho's MultQuadVec puts i
         const auto oriented = osc::sim::collision_box(u);
         REQUIRE(oriented);
         check_same_bits(oriented->centre, primitive_centre(u));
-        Vector3 half;
-        for (int i = 0; i < 3; ++i) {
-            const osc::sim::Vector3 only{i == 0 ? shape.sx : 0.0f, i == 1 ? shape.sy : 0.0f,
-                                         i == 2 ? shape.sz : 0.0f};
-            const Vector3 along = osc::sim::quat_rotate(turn, only);
-            half = {half.x + std::abs(along.x), half.y + std::abs(along.y),
-                    half.z + std::abs(along.z)};
-        }
-        check_centred(u, half);
+        const auto [lo, hi] =
+            moho_box_bounds(primitive_centre(u), turn, {shape.sx, shape.sy, shape.sz});
+        check_centred(u, lo, hi);
     }
 }
 
@@ -3228,7 +3272,9 @@ TEST_CASE("A turned unit's offset sphere is centred where Moho's MultQuadVec put
     for (const Quaternion& turn : turns()) {
         INFO("turn " << turn.x << ' ' << turn.y << ' ' << turn.z << ' ' << turn.w);
         const Unit& u = turned_unit(reg, shape, turn);
-        check_centred(u, {shape.sx, shape.sx, shape.sx});
+        const Vector3 c = primitive_centre(u);
+        const f32 r = shape.sx;
+        check_centred(u, {c.x - r, c.y - r, c.z - r}, {c.x + r, c.y + r, c.z + r});
     }
 }
 
@@ -3241,4 +3287,42 @@ TEST_CASE("A broken orientation still leaves a unit's cached bounds unreliable",
     CHECK_FALSE(
         turned_unit(reg, shape, {0.0f, std::nanf(""), 0.0f, 1.0f}).has_reliable_world_aabb_y());
     CHECK_FALSE(turned_unit(reg, shape, {0.0f, 2.0f, 0.0f, 1.0f}).has_reliable_world_aabb_y());
+}
+
+TEST_CASE("A box's bounds go through its corners as Moho's AxisAlignedBoundsFromBox puts them",
+          "[collision][corners]") {
+    EntityRegistry reg;
+    reg.init_spatial_grid(1024, 1024);
+    const Unit& square = turned_unit(reg, box(2.7f, 0.5f, 2.7f), {0.0f, 0.0f, 0.0f, 1.0f});
+    reg.find(square.entity_id())->set_position({66.7f, 0.0f, 66.7f});
+    reg.advance_coords();
+    const auto bounds = osc::sim::collision_bounds(square);
+    REQUIRE(bounds);
+    CHECK(bounds->first.x == 64.0f);
+    CHECK(bounds->first.z == 64.0f);
+    check_bounds(square, bounds->first, bounds->second);
+
+    osc::u32 word = 11;
+    const auto pick = [&word](f32 lo, f32 hi) {
+        word = word * 1664525u + 1013904223u;
+        return lo + (hi - lo) * static_cast<f32>((word >> 8) % 100000) / 100000.0f;
+    };
+    CollisionShape shape = box(1.25f, 0.75f, 2.1f, 0.6f);
+    shape.cx = 0.5f;
+    shape.cz = -0.25f;
+    for (int i = 0; i < 1000; ++i) {
+        const Quaternion turn =
+            osc::sim::euler_to_quat(pick(-3.2f, 3.2f), pick(-0.6f, 0.6f), pick(-0.6f, 0.6f));
+        const Unit& u = turned_unit(reg, shape, turn);
+        auto& moving = *reg.find(u.entity_id());
+        for (int step = 0; step < 2; ++step) {
+            moving.set_position({pick(4.0f, 1020.0f), pick(0.0f, 80.0f), pick(4.0f, 1020.0f)});
+            reg.advance_coords();
+            const auto [lo, hi] =
+                moho_box_bounds(primitive_centre(u), turn, {shape.sx, shape.sy, shape.sz});
+            INFO("at " << u.position().x << ", " << u.position().y << ", " << u.position().z
+                       << " turn " << turn.x << ' ' << turn.y << ' ' << turn.z << ' ' << turn.w);
+            check_bounds(u, lo, hi);
+        }
+    }
 }
