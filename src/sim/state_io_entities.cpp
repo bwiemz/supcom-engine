@@ -1847,6 +1847,7 @@ void StateIO::save(StateWriter& w, const Unit& u) {
     w.u32v(u.attack_task_order_);
     w.b(u.fire_at_order_.has_value());
     w.u32v(u.fire_at_order_.value_or(0));
+    w.u32v(u.capture_task_order_);
     w.b(u.auto_overcharge_);
     w.b(u.overcharge_paused_);
     w.b(u.cloaked_);
@@ -2671,6 +2672,7 @@ void StateIO::load(StateReader& r, Unit& u, SimState& sim) {
     const bool fires_at = r.b();
     const u32 fire_at_order = r.u32v();
     u.fire_at_order_ = fires_at ? std::optional<u32>(fire_at_order) : std::nullopt;
+    u.capture_task_order_ = r.u32v();
     u.auto_overcharge_ = r.b();
     u.overcharge_paused_ = r.b();
     u.cloaked_ = r.b();

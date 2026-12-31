@@ -1033,6 +1033,9 @@ void Unit::begin_order(UnitCommand& cmd, SimContext& ctx) {
                 (void)static_cast<const Unit*>(target)->pick_target_point(
                     ctx.registry.sim_random());
             }
+            if (cmd.type == CommandType::Capture) {
+                make_capture_task(cmd.command_id, cmd.target_id, cmd.blip);
+            }
             notify_focus_assigned(L);
         }
         return;
@@ -1062,7 +1065,7 @@ void Unit::begin_order(UnitCommand& cmd, SimContext& ctx) {
         if (order_step_ended() || is_dying()) {
             return;
         }
-        weapons_[i]->drop_target(L);
+        weapons_[i]->drop_target(*this, L);
     }
 }
 
@@ -1073,7 +1076,7 @@ bool Unit::engage(UnitCommand& cmd, lua_State* L) {
         if (order_step_ended() || is_dying()) {
             return false;
         }
-        weapons_[i]->drop_target(L);
+        weapons_[i]->drop_target(*this, L);
         weapons_[i]->target_check_clock = 0;
         // A weapon that needs readying hears of the order's target at once
         // (UnitWeapon::NotifyOnGotTarget), before it takes it
@@ -3521,6 +3524,9 @@ OrderStep Unit::order_capture(UnitCommand& cmd, f64 /*dt*/, SimContext& ctx) {
             return OrderStep::Gone;
         }
         if (still_head()) {
+            if (capture_task_order_ == order_id) {
+                end_capture_task();
+            }
             end_approach(cmd);
             free_order_reservation(ctx.sim);
             command_queue_.pop_front();
@@ -3529,6 +3535,9 @@ OrderStep Unit::order_capture(UnitCommand& cmd, f64 /*dt*/, SimContext& ctx) {
     };
     // It fails (dispatch result 2): the capture it began, if any, ends.
     const auto fail = [&] {
+        if (capture_task_order_ == order_id) {
+            end_capture_task();
+        }
         stop_capturing(L, registry);
         return end();
     };
@@ -4358,6 +4367,7 @@ bool Unit::guard_dispatch(UnitCommand& cmd, const Unit* ward, Unit& help, SimCon
         // CUnitCaptureTask's constructor another before the script hears its focus.
         (void)help.pick_target_point(ctx.registry.sim_random());
         (void)help.pick_target_point(ctx.registry.sim_random());
+        make_capture_task(cmd.command_id, help.entity_id(), EntityId());
         notify_focus_assigned(ctx.L);
     }
     return true;

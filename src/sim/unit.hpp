@@ -2354,6 +2354,8 @@ public:
     /// Moho's TargetBlipEntityRef: the recon blip its weapons or its capture were last set on.
     EntityId target_blip_id() const { return target_blip_id_; }
     void set_target_blip_id(EntityId id) { target_blip_id_ = id; }
+    /// The order whose CUnitCaptureTask is made (0: none).
+    u32 capture_task_order() const { return capture_task_order_; }
 
     /// Dead: Moho's Kill hands the death to the unit's script, whose death
     /// thread plays it out (animation, death weapon, wreck) and destroys the
@@ -3233,6 +3235,10 @@ private:
     bool end_gone_attack(lua_State* L);
     /// ~CUnitFireAtTask, once the launch order whose task runs no longer heads the queue.
     void end_gone_fire_at();
+    /// CUnitCaptureTask's constructor and OnEvent.
+    void make_capture_task(u32 order, EntityId focus, EntityId blip);
+    /// ~CUnitCaptureTask
+    void end_capture_task();
     /// The attack order a weapon's search asked for (request_auto_attack),
     /// issued now to this unit alone, its queue cleared.
     void issue_auto_attack(Weapon& weapon, EntityId target_id, SimContext& ctx);
@@ -4077,6 +4083,7 @@ private:
     u32 sacrifice_order_ = 0;
     u32 attack_task_order_ = 0;
     std::optional<u32> fire_at_order_; ///< the launch order whose task runs
+    u32 capture_task_order_ = 0;
     u32 owner_weapon_epoch_ = 1;
     u32 owner_pose_epoch_ = 1;
     u32 manipulator_version_ = 1;

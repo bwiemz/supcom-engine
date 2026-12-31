@@ -601,18 +601,21 @@ void Weapon::fire_step(Unit& owner, EntityRegistry& registry, lua_State* L, cons
     }
 }
 
-void Weapon::keep_target_blip(Unit& owner, const EntityRegistry& registry, const SimState* sim) {
+void Weapon::keep_target_blip(Unit& owner, EntityRegistry& registry, const SimState* sim) {
     const TargetMark mark = target_mark();
     if (mark == blip_lane_mark) {
         return;
     }
     blip_lane_mark = mark;
+    if (owner.is_being_built()) {
+        return;
+    }
     const Entity* target = target_entity_id ? registry.find(target_entity_id) : nullptr;
     const Weapon* names = nullptr;
     for (const auto& weapon : owner.weapons()) {
         const bool attacks =
             !weapon->dummy &&
-            (target ? weapon->can_attack(*target, sim)
+            (target ? weapon->can_attack(*target, sim, &registry.sim_random())
                     : has_ground_target &&
                           weapon->can_attack_ground(ground_target, sim ? sim->terrain() : nullptr));
         if (attacks) {
@@ -715,6 +718,7 @@ void Weapon::fire_at_order(Unit& owner, EntityRegistry& registry, lua_State* L,
     }
     const TargetMark previous = target_mark();
     take_order_target(owner, registry);
+    keep_target_blip(owner, registry, sim);
     if (aim_spot_target != target_key()) {
         pick_aim_spot(registry, sim);
     }
@@ -808,9 +812,12 @@ void Weapon::pick_aim_spot(EntityRegistry& registry, const SimState* sim) {
     aim_spot = unit.pick_target_point(registry.sim_random());
 }
 
-void Weapon::drop_target(lua_State* L) {
+void Weapon::drop_target(Unit& owner, lua_State* L) {
     const bool had = has_target() || target_held;
     set_target_entity(EntityId());
+    if (EntityRegistry* registry = owner.registry()) {
+        keep_target_blip(owner, *registry, SimState::from_registry(registry));
+    }
     if (had && fires_through_script()) call_script(L, "OnLostTarget");
 }
 

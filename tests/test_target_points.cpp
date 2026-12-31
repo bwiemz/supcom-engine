@@ -936,3 +936,45 @@ TEST_CASE("SetTargetEntity picks a target point on its unit, then the aim's on a
     CHECK(drawn("moho.weapon_methods.SetTargetEntity(gun, plain)") == 0);
     CHECK(gun.target_entity_id == plain);
 }
+
+TEST_CASE("SetTargetEntity on a unit on the seabed draws for a target point in the weapon's "
+          "check, the target's pick, MaintainTargetBlip's check and the aim spot",
+          "[targetpoints][lua]") {
+    const bool seabed = GENERATE(true, false);
+    CAPTURE(seabed);
+    osc::lua::LuaState lua;
+    SimState sim(lua.raw(), nullptr);
+    sim.set_terrain(sea());
+    osc::lua::register_sim_bindings(lua, sim);
+    osc::lua::register_moho_bindings(lua, sim);
+    two_armies(sim);
+    const BoneData wader = walker_bones(3.0f, 8.0f);
+    const EntityId target = add_unit(sim, 1, {20, 0, 20}, &wader);
+    unit(sim, target).set_layer(seabed ? "Seabed" : "Land");
+    Unit& owner = unit(sim, add_unit(sim, 0, {10, 5, 10}, nullptr));
+    auto weapon = std::make_unique<Weapon>();
+    weapon->above_water_targets_only = true;
+    Weapon& gun = *weapon;
+    owner.add_weapon(std::move(weapon));
+    lua_State* L = lua.raw();
+    lua_newtable(L);
+    lua_pushstring(L, "_c_object");
+    lua_pushlightuserdata(L, &gun);
+    lua_rawset(L, -3);
+    lua_pushstring(L, "_c_unit");
+    lua_pushlightuserdata(L, &owner);
+    lua_rawset(L, -3);
+    lua_setglobal(L, "gun");
+    lua_newtable(L);
+    lua_pushstring(L, "_c_object");
+    lua_pushlightuserdata(L, sim.entity_registry().find(target));
+    lua_rawset(L, -3);
+    lua_setglobal(L, "target");
+
+    int draws = 0;
+    sim.entity_registry().sim_random().set_draw_hook(
+        +[](void* n, osc::u64) { ++*static_cast<int*>(n); }, &draws);
+    REQUIRE(lua.do_string("moho.weapon_methods.SetTargetEntity(gun, target)").ok());
+    CHECK(gun.target_entity_id == target);
+    CHECK(draws == (seabed ? 4 : 2));
+}
