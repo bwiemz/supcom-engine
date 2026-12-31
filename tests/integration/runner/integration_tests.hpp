@@ -179,6 +179,7 @@ void test_sky(TestContext& ctx);
 void test_cartographic(TestContext& ctx);
 void test_cartographic_minimap(TestContext& ctx);
 void test_world_fog(TestContext& ctx);
+void test_fog_edge(TestContext& ctx);
 void test_cartographic_main(TestContext& ctx);
 void test_playable_boundary(TestContext& ctx);
 void test_map_border(TestContext& ctx);

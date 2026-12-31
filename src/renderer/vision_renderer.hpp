@@ -9,11 +9,11 @@
 // Rather than casting 3D 45-sided stencil-volume cylinders (which emits ~1.4M
 // tris/pass at 4k allied units and suffers 8-bit INCREMENT_AND_WRAP wraparound
 // blackouts at 256 overlapping allied circles), VisionRenderer renders all
-// allied vision circles into a compact 2D R8_UNORM offscreen coverage mask
-// using instanced 2D circle quads with VK_BLEND_OP_MAX (zero wraparound, 2
-// tris/circle), then applies an O(1) single-triangle fullscreen darken pass in
-// both cartographic/orthographic views (render) and 3D perspective scenes
-// (render_with_depth).
+// allied vision circles into a 2D offscreen mask over the whole map, the
+// distance to the nearest circle's edge, using instanced 2D circle quads with
+// VK_BLEND_OP_MIN (zero wraparound, 2 tris/circle), then applies an O(1)
+// single-triangle fullscreen darken pass in both cartographic/orthographic
+// views (render) and 3D perspective scenes (render_with_depth).
 
 #include "core/types.hpp"
 #include "renderer/range_overlays.hpp"
@@ -21,6 +21,7 @@
 
 #include <vulkan/vulkan.h>
 
+#include <algorithm>
 #include <array>
 #include <vector>
 
@@ -41,7 +42,7 @@ std::vector<RangeRing> vision_circles(const sim::FrameView& view, i32 focus_army
 
 class VisionRenderer {
 public:
-    /// Initialize GPU pipelines and 2D R8_UNORM fog mask resources.
+    /// Initialize GPU pipelines and 2D fog mask resources.
     /// `render_pass` is the pass in which render() draws (e.g. cartographic
     /// frame_pass or main scene_pass). Set `enable_legacy_stencil` to false for
     /// color-only render passes without a depth-stencil attachment.
@@ -54,6 +55,9 @@ public:
         bottom_ = lowest - 5.0f;
         top_ = highest;
     }
+
+    /// The map's size, which the mask covers.
+    void set_extent(f32 width, f32 height) { extent_ = std::max({width, height, 1.0f}); }
 
     /// Reference horizontal plane height for tilted flat-plane projection in
     /// render() (ignored by top-down orthographic cameras like Cartographic).
@@ -88,7 +92,7 @@ public:
         drawn_ = false;
     }
 
-    /// Snapshot of a recorded 2D R8 mask slot for sharing across views (e.g.
+    /// Snapshot of a recorded 2D mask slot for sharing across views (e.g.
     /// world VisionRenderer -> cartographic minimap VisionRenderer).
     struct SharedMask {
         VkDescriptorSet ds = VK_NULL_HANDLE;
@@ -97,11 +101,11 @@ public:
         bool ready = false;
     };
     SharedMask shared_mask(u32 fi) const;
-    /// Bind slot `fi` to read `source`'s already-recorded 2D R8 mask instead of
+    /// Bind slot `fi` to read `source`'s already-recorded 2D mask instead of
     /// uploading circles and rasterizing a duplicate mask.
     void use_shared_mask(const VisionRenderer& source, u32 fi);
 
-    /// Render the 2D R8_UNORM offscreen fog-of-war coverage mask for frame slot
+    /// Render the 2D offscreen fog-of-war mask for frame slot
     /// `fi`. Must be called OUTSIDE any active render pass before render() or
     /// render_with_depth(). Uses instanced 2D circle quads with VK_BLEND_OP_MAX
     /// (zero 256-overlap wraparound, 2 tris/circle).
@@ -109,16 +113,16 @@ public:
 
     /// Apply fog inside an active render pass (e.g. cartographic minimap or
     /// cartographic main view). When record_mask(cmd, fi) has been called this
-    /// frame, samples the 2D R8 mask in an O(1) fullscreen triangle pass;
+    /// frame, samples the 2D mask in an O(1) fullscreen triangle pass;
     /// otherwise falls back to legacy stencil volumes for unmodified callers.
     void render(VkCommandBuffer cmd, const VkRect2D& area, const f32* view_proj, u32 fi) const;
 
-    /// Apply the 2D R8 fog mask over a 3D perspective scene using its depth
+    /// Apply the 2D fog mask over a 3D perspective scene using its depth
     /// buffer. Must be called OUTSIDE any active render pass while:
     ///  - `scene_color_view` is in VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
     ///  - `depth_only_view` (set via set_depth_target) is in
     ///    VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
-    /// Darkens RGB to 67% where the 2D mask is 0 (and on sky pixels depth >= 1),
+    /// Darkens RGB to 67% outside every circle (and on sky pixels depth >= 1),
     /// leaving scene alpha untouched.
     void render_with_depth(VkCommandBuffer cmd, VkImageView scene_color_view, u32 target_w,
                            u32 target_h, const VkRect2D& area, const f32* view_proj, u32 fi);
@@ -148,8 +152,11 @@ public:
     /// Initial circle instance buffer capacity; grows dynamically up to MAX_CIRCLES.
     static constexpr u32 INITIAL_CIRCLES = 4096;
     static constexpr u32 MAX_CIRCLES = 65536;
-    /// Offscreen 2D R8_UNORM fog-of-war coverage mask resolution.
+    /// Offscreen 2D fog-of-war mask resolution.
     static constexpr u32 kMaskSize = 1024;
+    static constexpr VkFormat kMaskFormat = VK_FORMAT_R16_SFLOAT;
+    /// How far past a circle's edge, in mask texels, its distance is kept.
+    static constexpr f32 kBandTexels = 4.0f;
     /// frame.fx's Vision: VisionPS(0.33)
     static constexpr f32 kFogAlpha = 0.33f;
 
@@ -178,13 +185,13 @@ private:
     u32 circle_cap_[FRAMES_IN_FLIGHT] = {};
     std::array<u32, FRAMES_IN_FLIGHT> circle_count_{};
 
-    // 2D R8_UNORM fog-of-war coverage mask resources
+    // 2D fog-of-war mask resources
     std::array<AllocatedImage, FRAMES_IN_FLIGHT> mask_image_{};
     std::array<VkFramebuffer, FRAMES_IN_FLIGHT> mask_fb_{};
     std::array<VkDescriptorSet, FRAMES_IN_FLIGHT> mask_ds_{};
     std::array<std::array<f32, 4>, FRAMES_IN_FLIGHT>
         mask_bounds_{}; ///< origin_x, origin_z, inv_w, inv_h
-    std::array<f32, FRAMES_IN_FLIGHT> mask_aa_pad_{};
+    std::array<f32, FRAMES_IN_FLIGHT> mask_band_{};
     std::array<bool, FRAMES_IN_FLIGHT> mask_recorded_{};
     std::array<bool, FRAMES_IN_FLIGHT> mask_all_fogged_{};
     /// Ping-pong mask slot state: unchanged `(serial, army)` reuses `active_mask_slot_`
@@ -227,6 +234,7 @@ private:
 
     f32 bottom_ = -5.0f, top_ = 256.0f;
     f32 plane_y_ = 0.0f;
+    f32 extent_ = 1.0f;
     std::vector<RangeRing> circles_;
     bool drawn_ = false;
     bool warned_full_ = false;
