@@ -56,8 +56,13 @@ Vector3 collision_centre(const Entity& e);
 /// without a shape.
 std::optional<std::pair<Vector3, Vector3>> collision_bounds(const Entity& e);
 
+/// Moho's AxisAlignedBoundsFromBox: the world bounds of a box at `centre` with half-extents
+/// `half`, its axes VAxes3's of `q`, by way of its corners.
+void box_bounds(const Vector3& centre, const Quaternion& q, const Vector3& half, Vector3& lo,
+                Vector3& hi);
+
 /// Plan-view (X, Z) world bounds of `e`'s collision shape, bit-identical to
-/// `collision_bounds(e)`'s X and Z components while skipping Y rotation work.
+/// `collision_bounds(e)`'s X and Z components.
 /// Returns false when `e` has no collision shape.
 bool collision_bounds_xz(const Entity& e, f32& min_x, f32& min_z, f32& max_x, f32& max_z);
 
@@ -81,8 +86,8 @@ OrientedBox oriented_box(const Vector3& centre, const Quaternion& orientation, c
 std::optional<OrientedBox> collision_box(const Entity& e);
 
 /// Compute `e`'s world AABB (`out_min`, `out_max`) and, when `e`'s shape is a BOX,
-/// its `OrientedBox` (`out_box`, setting `out_is_box = true`) in a single quaternion
-/// basis pass — bit-identical to `collision_bounds(e)` + `collision_box(e)`.
+/// its `OrientedBox` (`out_box`, setting `out_is_box = true`) — bit-identical to
+/// `collision_bounds(e)` + `collision_box(e)`.
 /// Returns false when `e` has no collision shape.
 bool collision_bounds_and_box(const Entity& e, Vector3& out_min, Vector3& out_max,
                               OrientedBox& out_box, bool& out_is_box);

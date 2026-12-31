@@ -603,26 +603,22 @@ public:
     bool ori_norm_fixed() const { return ori_norm_fixed_; }
     void set_ori_norm_fixed(bool on) { ori_norm_fixed_ = on; }
 
-    // Cached rotated world AABB offsets relative to committed position_ (recomputed only when
-    // orientation_ or collision_shape_ changes; strictly const during parallel queries).
+    // collision_bounds() of the committed transform (Moho's Entity::mAABox, UpdateAABox):
+    // recomputed as the entity moves, turns or changes shape; const during parallel queries.
     bool has_cached_world_aabb() const { return aabb_cache_valid_; }
     bool has_reliable_world_aabb_y() const { return aabb_y_reliable_; }
     bool cached_world_aabb(Vector3& out_min, Vector3& out_max) const {
         if (!aabb_cache_valid_ || collision_shape_.type == CollisionShapeType::NONE) {
             return false;
         }
-        const f32 cx = position_.x + aabb_center_offset_.x;
-        const f32 cy = position_.y + aabb_center_offset_.y;
-        const f32 cz = position_.z + aabb_center_offset_.z;
-        out_min = {cx - aabb_half_extents_.x, cy - aabb_half_extents_.y, cz - aabb_half_extents_.z};
-        out_max = {cx + aabb_half_extents_.x, cy + aabb_half_extents_.y, cz + aabb_half_extents_.z};
+        out_min = aabb_min_;
+        out_max = aabb_max_;
         return true;
     }
     bool cached_world_aabb_y(f32& out_min_y, f32& out_max_y) const {
         if (!aabb_y_reliable_) return false;
-        const f32 cy = position_.y + aabb_center_offset_.y;
-        out_min_y = cy - aabb_half_extents_.y;
-        out_max_y = cy + aabb_half_extents_.y;
+        out_min_y = aabb_min_.y;
+        out_max_y = aabb_max_.y;
         return true;
     }
 
@@ -716,7 +712,7 @@ public:
     /// Ask for what a pass reads of it (see the members' order), ahead of reaching it.
     void prefetch_head() const noexcept { osc::prefetch(this); }
     void prefetch_move() const noexcept {
-        osc::prefetch(&aabb_center_offset_);
+        osc::prefetch(&aabb_min_);
         osc::prefetch(&parent_entity_id_);
     }
     /// Once that is there.
@@ -777,9 +773,9 @@ private:
     bool aabb_y_reliable_ = false;       // 1 B (off 63) // transient: unit quat + finite extents
 
     // --- Cache Line 1 (64..128 B): hot collision AABB + shape ---
-    Vector3 aabb_center_offset_{};           // 12 B (off 64)
+    Vector3 aabb_min_{};                     // 12 B (off 64)
     f32 shape_reach_ = 0;                    // 4 B (off 76) ///< collision_reach(collision_shape_)
-    Vector3 aabb_half_extents_{};            // 12 B (off 80)
+    Vector3 aabb_max_{};                     // 12 B (off 80)
     CollisionShape collision_shape_;         // 28 B (off 92)
     HeapOptional<TextureScroller> scroller_; // 8 B (off 120)
 

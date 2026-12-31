@@ -626,3 +626,20 @@ TEST_CASE("A load files a unit as it was filed: by its skirt, or by the shape it
     CHECK(filed(moved, 24, 25, 3, 1));
     CHECK(filed(reshaped, 25, 25, 1, 1));
 }
+
+TEST_CASE("A box no skirt widens is filed in the cells its corners reach",
+          "[collision_cells][corners]") {
+    EntityRegistry reg;
+    reg.init_spatial_grid(512, 512);
+    const EntityId prop = add_prop(reg, {66.7f, 0, 66.7f}, box(2.7f, 2.7f));
+    const EntityId unit = add_unit(reg, {66.7f, 0, 66.7f}, box(2.7f, 2.7f));
+    for (const EntityId id : {prop, unit}) {
+        const auto& l = reg.find(id)->cell_link();
+        CHECK(l.x == 16);
+        CHECK(l.z == 16);
+        CHECK(l.w == 2);
+        CHECK(l.h == 2);
+    }
+    CHECK(gather(reg, 61, 61, 63, 63).empty());
+    CHECK(gather(reg, 65, 65, 67, 67).size() == 2);
+}
