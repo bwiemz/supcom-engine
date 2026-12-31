@@ -560,6 +560,8 @@ private:
     Vector3 way(const Vector3& from, const Vector3& to, f32 speed) const;
     /// Moho's GetTargetPosGun.
     Vector3 point_on(const Entity& target) const;
+    /// Moho's GetVelocity of its target's entity: the blip's own when it holds one.
+    Vector3 target_velocity(const Entity& target) const;
     /// Internal find_best_enemy implementation; `filters_checked` skips pure filters already
     /// hoisted into the spatial-grid predicate (`update_targeting`), and `current_id` overrides
     /// `target_entity_id` for read-only speculative evaluation.
