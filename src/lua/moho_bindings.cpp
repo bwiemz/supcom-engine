@@ -2409,20 +2409,23 @@ void notify_focus_army_damage(lua_State* uiL, sim::SimState& sim) {
     }
 }
 
-template <typename Pred>
-static std::vector<sim::Entity*> idle_focus_army_units(lua_State* L, Pred pred) {
+std::function<bool(const sim::Unit&)> user_idle_test(lua_State* L) {
     auto* sim = get_sim(L);
-    const auto pending = sim && !sim->playback()
-                             ? sim->queues_with_pending()
-                             : std::map<sim::EntityId, sim::SimState::QueueWithPending>();
-    return focus_army_units(L, [&](const sim::Unit& u) {
-        if (!pred(u)) {
-            return false;
-        }
+    std::map<sim::EntityId, sim::SimState::QueueWithPending> pending;
+    if (sim && !sim->playback()) {
+        pending = sim->queues_with_pending();
+    }
+    return [pending = std::move(pending)](const sim::Unit& u) {
         const auto it = pending.find(u.entity_id());
         return it == pending.end() ? unit_is_idle(u)
                                    : it->second.orders.empty() && unit_is_idle_but_orders(u);
-    });
+    };
+}
+
+template <typename Pred>
+static std::vector<sim::Entity*> idle_focus_army_units(lua_State* L, Pred pred) {
+    const auto idle = user_idle_test(L);
+    return focus_army_units(L, [&](const sim::Unit& u) { return pred(u) && idle(u); });
 }
 
 /// GetArmyAvatars() -> the focus army's commander units (the avatars the

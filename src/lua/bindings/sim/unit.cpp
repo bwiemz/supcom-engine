@@ -2576,7 +2576,8 @@ bool unit_is_idle(const sim::Unit& u) {
 }
 
 bool unit_is_idle_but_orders(const sim::Unit& u) {
-    return !u.is_building() && !u.is_being_built() && !u.is_repairing() && !u.is_capturing();
+    return !u.attached() && !u.is_building() && !u.is_being_built() && !u.is_repairing() &&
+           !u.is_capturing();
 }
 
 } // namespace osc::lua
