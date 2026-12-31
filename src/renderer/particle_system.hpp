@@ -141,22 +141,14 @@ public:
     };
     std::vector<EmitterView> emitters() const;
 
-    /// Whether effect `id` is an emitter or a light it draws (the overlay
-    /// leaves those to it).
+    /// Whether effect `id` is an emitter or a light it draws.
     bool draws_effect(u32 id) const {
         const Slots::Slot* s = effects_.find(id);
         return s && (s->kind == Slots::Kind::Pooled || s->kind == Slots::Kind::Light);
     }
     /// Whether effect `id` is an emitter it never made (CreateIfVisible and
-    /// unseen, or left out at this fidelity) and so never draws: the overlay
-    /// leaves those be too.
+    /// unseen, or left out at this fidelity) and so never draws.
     bool unmade(u32 id) const { return effects_.is(id, Slots::Kind::Unmade); }
-    /// draws_effect(id) || unmade(id), in one lookup: the overlay leaves
-    /// effect `id` to this system.
-    bool claims(u32 id) const {
-        const Slots::Slot* s = effects_.find(id);
-        return s && s->kind != Slots::Kind::Unknown;
-    }
 
     u32 particle_count() const { return static_cast<u32>(particles_.size()); }
 

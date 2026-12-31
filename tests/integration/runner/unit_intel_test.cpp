@@ -521,7 +521,7 @@ void test_effect_intel(TestContext& ctx) {
 
     // Test 1: the steady emitter emits where the player's army sees it,
     // not in the fog; the CreateIfVisible one is made only in sight.
-    // (And one with no blueprint, which the overlay marks.)
+    // (And one with no blueprint, which nothing draws.)
     run_lua(ctx, fmt::format("for _, u in {{__osc_fx_seen, __osc_fx_fog}} do\n"
                              "  CreateEmitterOnEntity(u, 2, '{}')\n"
                              "  CreateEmitterOnEntity(u, 2, '{}')\n"
@@ -546,9 +546,9 @@ void test_effect_intel(TestContext& ctx) {
                         "({})",
                         emitter_of(seen_id, create) ? "made" : "not made",
                         emitter_of(fog_id, create) ? "made" : "not made"));
-    t.check(dot_on(f, seen_id) && !dot_on(f, fog_id),
-            fmt::format("Test 3: the overlay marks an effect it can't draw in sight ({}), not "
-                        "in the fog ({})",
+    t.check(!dot_on(f, seen_id) && !dot_on(f, fog_id),
+            fmt::format("Test 3: the overlay marks no effect nothing draws, in sight ({}) or in "
+                        "the fog ({})",
                         dot_on(f, seen_id) ? "marked" : "not",
                         dot_on(f, fog_id) ? "marked" : "not"));
 
@@ -567,8 +567,9 @@ void test_effect_intel(TestContext& ctx) {
     r.camera().set_eye_distance(150.0f);
 
     // Test 5: a beam between two of ARMY_2's in the fog doesn't draw; one
-    // with an end in sight does: as FA draws it (a BeamBlueprint's, M214a)
-    // and as the overlay's placeholder (one whose texture isn't there).
+    // with an end in sight does, as FA draws it (a BeamBlueprint's, M214a).
+    // The overlay draws no line for either, nor for one whose texture isn't
+    // there.
     const auto placeholders = [&](const Frame& fr) {
         return std::count_if(fr.overlay.begin(), fr.overlay.end(),
                              [](const Quad& q) { return same_colour(q, 0.8f, 0.9f, 1.0f); });
@@ -598,14 +599,13 @@ void test_effect_intel(TestContext& ctx) {
     const auto half_seen_beams = fa_beams();
     const auto half_seen_placeholders = placeholders(f);
     t.check(fog_beams == 0 && half_seen_beams == 1 && fog_placeholders == 0 &&
-                half_seen_placeholders == 1,
+                half_seen_placeholders == 0,
             fmt::format("Test 5: a beam draws with an end in sight ({} drawn, {} placeholders), "
                         "not in the fog ({}, {})",
                         half_seen_beams, half_seen_placeholders, fog_beams, fog_placeholders));
 
     // Test 6: a LightParticleIntel is made where the player's army sees it,
-    // a LightParticle anywhere; a beam fixed to a unit shows where it sees
-    // it. The overlay draws no light.
+    // a LightParticle anywhere. The overlay draws no light.
     const auto count_colour = [](const Frame& fr, f32 cr, f32 cg, f32 cb) {
         return std::count_if(fr.overlay.begin(), fr.overlay.end(),
                              [&](const Quad& q) { return same_colour(q, cr, cg, cb); });
@@ -621,28 +621,19 @@ void test_effect_intel(TestContext& ctx) {
     };
     run_lua(ctx, "CreateLightParticleIntel(__osc_fx_fog, -1, 2, 4, 100, 'glow_03', "
                  "'ramp_flare_02')\n"
-                 "CreateLightParticle(__osc_fx_fog, -1, 2, 4, 100, 'glow_03', 'ramp_flare_02')\n"
-                 "CreateAttachedBeam(__osc_fx_fog, -1, 2, 5, 1, "
-                 "'/effects/emitters/build_beam_01_emit.bp')\n");
+                 "CreateLightParticle(__osc_fx_fog, -1, 2, 4, 100, 'glow_03', 'ramp_flare_02')\n");
     f = next();
     const auto fog_intel = lights(sim::EffectType::LIGHT_PARTICLE_INTEL);
     const auto fog_lights = lights(sim::EffectType::LIGHT_PARTICLE);
-    const auto fog_attached = count_colour(f, 0.6f, 0.8f, 1.0f);
     run_lua(ctx, "CreateLightParticleIntel(__osc_fx_seen, -1, 2, 4, 100, 'glow_03', "
-                 "'ramp_flare_02')\n"
-                 "CreateAttachedBeam(__osc_fx_seen, -1, 2, 5, 1, "
-                 "'/effects/emitters/build_beam_01_emit.bp')\n");
+                 "'ramp_flare_02')\n");
     f = next();
     const auto seen_intel = lights(sim::EffectType::LIGHT_PARTICLE_INTEL);
-    const auto seen_attached = count_colour(f, 0.6f, 0.8f, 1.0f);
     const auto light_quads = count_colour(f, 1.0f, 0.9f, 0.5f);
-    t.check(fog_intel == 0 && seen_intel == 1 && fog_lights == 1 && fog_attached == 0 &&
-                seen_attached == 1 && light_quads == 0,
+    t.check(fog_intel == 0 && seen_intel == 1 && fog_lights == 1 && light_quads == 0,
             fmt::format("Test 6: an intel light is made in sight ({}), not in the fog ({}); a "
-                        "light in the fog ({}); an attached beam draws in sight ({}), not in the "
-                        "fog ({}); overlay lights {}",
-                        seen_intel, fog_intel, fog_lights, seen_attached, fog_attached,
-                        light_quads));
+                        "light in the fog ({}); overlay lights {}",
+                        seen_intel, fog_intel, fog_lights, light_quads));
 
     // Test 7: ARMY_2's shield draws where the player's army sees it: its
     // mesh (M211k; shield.lua's SetVizToEnemies('Intel')).

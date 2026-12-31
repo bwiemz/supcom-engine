@@ -25,9 +25,6 @@ namespace osc::renderer {
 
 struct BuildGhost;
 
-class BeamRenderer;
-class TrailRenderer;
-class ParticleSystem;
 class Camera;
 class ReconView;
 class TextureCache;
@@ -149,13 +146,6 @@ public:
     /// The unit under the cursor: another army's shows its lifebars then.
     void set_hovered(sim::EntityId id) { hovered_ = id; }
 
-    /// FA's beams: a beam they draw needs no placeholder here (M214a).
-    void set_beams(const BeamRenderer* beams) { beams_ = beams; }
-    /// FA's trails: nor does a trail they draw (M214b).
-    void set_trails(const TrailRenderer* trails) { trails_ = trails; }
-    /// FA's particles: nor does an emitter they draw (M214c).
-    void set_particles(const ParticleSystem* particles) { particles_ = particles; }
-
     static constexpr u32 MAX_OVERLAY_QUADS = 8192;
     static constexpr u32 FRAMES_IN_FLIGHT = 2;
 
@@ -166,9 +156,6 @@ private:
     bool select_boxes_ = true;
     const ReconView* recon_ = nullptr;
     sim::EntityId hovered_{};
-    const BeamRenderer* beams_ = nullptr;
-    const TrailRenderer* trails_ = nullptr;
-    const ParticleSystem* particles_ = nullptr;
     /// Project world position to screen pixel coordinates.
     /// Returns false if behind camera.
     static bool world_to_screen(f32 wx, f32 wy, f32 wz, const std::array<f32, 16>& vp, f32 sw,
@@ -189,16 +176,6 @@ private:
     void add_intel_rings(const sim::FrameView& view, const sim::WorldSnapshot& snap,
                          const std::array<f32, 16>& vp_matrix,
                          const std::unordered_set<sim::EntityId>* selected_ids, f32 sw, f32 sh);
-    /// Collision beams not drawn as FA's (BeamRenderer), as lines, within 600
-    /// of the eye.
-    void add_beams(const sim::FrameView& view, const std::array<f32, 16>& vp_matrix, f32 sw, f32 sh,
-                   f32 eye_x, f32 eye_z);
-    /// The effects (IEffect) no other renderer draws or leaves out, as
-    /// billboards: not decals or splats, nor the beams, trails and emitters
-    /// drawn as FA's.
-    void add_effect_particles(const sim::FrameView& view, const sim::WorldSnapshot& snap,
-                              const std::array<f32, 16>& vp_matrix, f32 sw, f32 sh, f32 eye_x,
-                              f32 eye_z);
     /// The game-over banner: `game_result` says which.
     void add_game_over_banner(i32 game_result, f32 sw, f32 sh);
     /// A unit's lifebar stack, as Moho's DrawUnitLifebars (faf-re), if it

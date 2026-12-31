@@ -2,9 +2,6 @@
 #include "renderer/renderer.hpp"
 #include "sim/build_placement.hpp"
 #include "renderer/vk_cmd.hpp"
-#include "renderer/beam_renderer.hpp"
-#include "renderer/particle_system.hpp"
-#include "renderer/trail_renderer.hpp"
 #include "renderer/camera.hpp"
 #include "renderer/recon_view.hpp"
 #include "renderer/texture_cache.hpp"
@@ -366,10 +363,6 @@ void OverlayRenderer::update(const sim::FrameView& view, sim::WorldEvents& event
     // Camera distance for LOD (skip overlays when very far)
     f32 cam_dist = camera.eye_distance();
 
-    // Eye position for distance culling
-    f32 eye_x, eye_y, eye_z;
-    camera.eye_position(eye_x, eye_y, eye_z);
-
     // A death draws nothing of the engine's own: its effects are the unit
     // script's (FA's CreateDefault*Explosion emitters, through the particle
     // system). The flash the engine drew in their stead before they worked
@@ -382,9 +375,6 @@ void OverlayRenderer::update(const sim::FrameView& view, sim::WorldEvents& event
         add_unit_overlays(view, snap, camera, vp_matrix, selected_ids, frustum, sw, sh, cam_dist);
     if (selected_ids && !selected_ids->empty() && cam_dist < 600.0f)
         add_intel_rings(view, snap, vp_matrix, selected_ids, sw, sh);
-    if (cam_dist < 600.0f) add_beams(view, vp_matrix, sw, sh, eye_x, eye_z);
-    if (cam_dist < 600.0f && quad_count_ < MAX_OVERLAY_QUADS)
-        add_effect_particles(view, snap, vp_matrix, sw, sh, eye_x, eye_z);
     if (game_result != 0) add_game_over_banner(game_result, sw, sh);
 
     // Upload to GPU
@@ -536,173 +526,6 @@ void OverlayRenderer::add_intel_rings(const sim::FrameView& view, const sim::Wor
                 prev_valid2 = valid;
             }
         }
-    }
-}
-
-void OverlayRenderer::add_beams(const sim::FrameView& view, const std::array<f32, 16>& vp_matrix,
-                                f32 sw, f32 sh, f32 eye_x, f32 eye_z) {
-    view.for_each_beam([&](const sim::EntityRecord& entity) {
-        if (!entity.is_collision_beam || !entity.beam_enabled) return;
-        if (beams_ && beams_->drew_on_entity(entity.id)) return; // drawn as FA's
-
-        auto src_pos = view.position(entity);
-        auto dst_pos = view.beam_end(entity);
-        // A beam shows where the player's army sees either end
-        // (CEfxBeam::CanSeeCam; M215b).
-        if (recon_ && !recon_->sees_beam(view, src_pos, dst_pos)) return;
-
-        f32 dx = src_pos.x - eye_x;
-        f32 dz = src_pos.z - eye_z;
-        if (dx * dx + dz * dz > 600.0f * 600.0f) return;
-
-        f32 sx0, sy0, sx1, sy1;
-        if (!world_to_screen(src_pos.x, src_pos.y, src_pos.z, vp_matrix, sw, sh, sx0, sy0)) return;
-        if (!world_to_screen(dst_pos.x, dst_pos.y, dst_pos.z, vp_matrix, sw, sh, sx1, sy1)) return;
-
-        f32 ldx = sx1 - sx0, ldy = sy1 - sy0;
-        f32 len = std::sqrt(ldx * ldx + ldy * ldy);
-        if (len < 2.0f) return;
-
-        constexpr f32 BEAM_THICK = 3.5f; // thicker for weapons
-        // Red/orange for weapon beams
-        emit_line(sx0, sy0, sx1, sy1, BEAM_THICK, 1.0f, 0.4f, 0.1f, 0.8f);
-    });
-}
-
-void OverlayRenderer::add_effect_particles(const sim::FrameView& view,
-                                           const sim::WorldSnapshot& snap,
-                                           const std::array<f32, 16>& vp_matrix, f32 sw, f32 sh,
-                                           f32 eye_x, f32 eye_z) {
-    for (const sim::EffectRecord& fx : snap.effects) {
-        const sim::EffectRecord* fx_ptr = &fx;
-
-        auto type = fx_ptr->type;
-
-        // Dispatch by effect type so each effect checks only the renderers that can draw it.
-        switch (type) {
-        case sim::EffectType::DECAL:
-        case sim::EffectType::SPLAT: continue;
-        case sim::EffectType::BEAM_EMITTER:
-        case sim::EffectType::ATTACHED_BEAM:
-        case sim::EffectType::BEAM_ENTITY_TO_ENTITY:
-            if (beams_ && beams_->drew_effect(fx_ptr->id)) continue;
-            break;
-        case sim::EffectType::TRAIL_EMITTER:
-            if (trails_ && trails_->claims(fx_ptr->id)) continue;
-            break;
-        case sim::EffectType::ATTACHED_EMITTER:
-            if (beams_ && beams_->drew_effect(fx_ptr->id)) {
-                continue;
-            }
-            [[fallthrough]];
-        case sim::EffectType::EMITTER_AT_ENTITY:
-        case sim::EffectType::EMITTER_AT_BONE:
-        case sim::EffectType::LIGHT_PARTICLE:
-        case sim::EffectType::LIGHT_PARTICLE_INTEL:
-            if (particles_ && particles_->claims(fx_ptr->id)) continue;
-            break;
-        }
-
-        // Resolve effect world position from parent entity + offset
-        f32 wx = fx_ptr->offset_x;
-        f32 wy = fx_ptr->offset_y;
-        f32 wz = fx_ptr->offset_z;
-
-        if (fx_ptr->entity_id) {
-            auto* parent = view.find(fx_ptr->entity_id);
-            if (!parent) continue;
-            auto pp = view.position(*parent);
-            wx += pp.x;
-            wy += pp.y;
-            wz += pp.z;
-        }
-
-        // Distance cull
-        f32 dx = wx - eye_x;
-        f32 dz = wz - eye_z;
-        if (dx * dx + dz * dz > 500.0f * 500.0f) continue;
-
-        // Beam entity-to-entity: draw line between two entities
-        if (type == sim::EffectType::BEAM_ENTITY_TO_ENTITY) {
-            if (!fx_ptr->target_entity_id) {
-                continue;
-            }
-            auto* target = view.find(fx_ptr->target_entity_id);
-            if (!target) continue;
-
-            auto tp = view.position(*target);
-            if (recon_ && !recon_->sees_beam(view, {wx, wy, wz}, tp)) continue;
-            f32 sx0, sy0, sx1, sy1;
-            if (!world_to_screen(wx, wy, wz, vp_matrix, sw, sh, sx0, sy0)) continue;
-            if (!world_to_screen(tp.x, tp.y, tp.z, vp_matrix, sw, sh, sx1, sy1)) continue;
-
-            f32 ldx2 = sx1 - sx0, ldy2 = sy1 - sy0;
-            f32 len = std::sqrt(ldx2 * ldx2 + ldy2 * ldy2);
-            if (len < 2.0f) continue;
-
-            f32 thick = fx_ptr->thickness;
-            if (thick < 1.0f) thick = 2.0f;
-            emit_line(sx0, sy0, sx1, sy1, thick, 0.8f, 0.9f, 1.0f, 0.6f); // pale blue beam
-            continue;
-        }
-
-        // Attached beam: draw a line from entity in forward direction
-        if (type == sim::EffectType::ATTACHED_BEAM) {
-            f32 beam_len = fx_ptr->length;
-            if (beam_len < 1.0f) beam_len = 5.0f;
-
-            f32 sx0, sy0, sx1, sy1;
-            if (!world_to_screen(wx, wy, wz, vp_matrix, sw, sh, sx0, sy0)) continue;
-            // Use entity heading to orient the beam
-            f32 fwd_x = 0.0f, fwd_y = 0.0f, fwd_z = 1.0f;
-            if (fx_ptr->entity_id) {
-                auto* beam_parent = view.find(fx_ptr->entity_id);
-                if (beam_parent) {
-                    const auto q = view.orientation(*beam_parent);
-                    fwd_x = 2.0f * (q.x * q.z + q.w * q.y);
-                    fwd_y = 2.0f * (q.y * q.z - q.w * q.x);
-                    fwd_z = 1.0f - 2.0f * (q.x * q.x + q.y * q.y);
-                }
-            }
-            if (recon_ && !recon_->sees_beam(view, {wx, wy, wz},
-                                             {wx + fwd_x * beam_len, wy + fwd_y * beam_len,
-                                              wz + fwd_z * beam_len}))
-                continue;
-            if (!world_to_screen(wx + fwd_x * beam_len, wy + fwd_y * beam_len,
-                                 wz + fwd_z * beam_len, vp_matrix, sw, sh, sx1, sy1))
-                continue;
-
-            f32 ldx2 = sx1 - sx0, ldy2 = sy1 - sy0;
-            f32 len = std::sqrt(ldx2 * ldx2 + ldy2 * ldy2);
-            if (len >= 2.0f) {
-                f32 thick = fx_ptr->thickness;
-                if (thick < 1.0f) thick = 2.0f;
-                emit_line(sx0, sy0, sx1, sy1, thick, 0.6f, 0.8f, 1.0f, 0.5f);
-            }
-            continue;
-        }
-
-        // An emitter shows where the player's army sees it
-        // (CEfxEmitter::CanSeeCam; M215b).
-        if (recon_ && !recon_->sees_at(view, -1, wx, wz)) continue;
-
-        // Project position for particle effects
-        f32 sx_fx, sy_fx;
-        if (!world_to_screen(wx, wy, wz, vp_matrix, sw, sh, sx_fx, sy_fx)) continue;
-
-        // Emitter particles: small colored dot at effect position
-        f32 psize = 4.0f * fx_ptr->scale;
-        // Color by army (simple hash)
-        f32 pr = 0.7f, pg = 0.7f, pb = 0.7f;
-        if (const auto* brain = snap.army(fx_ptr->army)) {
-            if (brain->has_color) {
-                pr = brain->r / 255.0f;
-                pg = brain->g / 255.0f;
-                pb = brain->b / 255.0f;
-            }
-        }
-
-        emit_quad(sx_fx - psize * 0.5f, sy_fx - psize * 0.5f, psize, psize, pr, pg, pb, 0.7f);
     }
 }
 

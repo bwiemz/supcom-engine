@@ -64,17 +64,6 @@ public:
     void set_record_drawn(bool on) { record_drawn_ = on; }
     bool record_drawn() const { return record_drawn_; }
 
-    /// Whether it drew effect `id`, or a beam on entity `id` (a collision
-    /// beam's), or left it out at this fidelity: the overlay leaves those to
-    /// it.
-    bool drew_effect(u32 id) const {
-        return !drawn_effects_.empty() &&
-               std::binary_search(drawn_effects_.begin(), drawn_effects_.end(), id);
-    }
-    bool drew_on_entity(sim::EntityId id) const {
-        return !drawn_entities_.empty() &&
-               std::binary_search(drawn_entities_.begin(), drawn_entities_.end(), id);
-    }
     /// graphics_Fidelity (0 low, 1 medium, 2 high). Beams are drawn afresh
     /// each frame, so one its blueprint leaves out is left out while the
     /// fidelity does (Moho decides as it makes the beam).
@@ -112,8 +101,6 @@ private:
     std::vector<Group> groups_;
     std::vector<Strip> strips_;
     std::vector<Drawn> drawn_;
-    std::vector<u32> drawn_effects_;
-    std::vector<sim::EntityId> drawn_entities_;
     /// Last tick's beams by effect id, sorted, to draw each between its two
     /// ticks' ends: made once a tick (for the snapshot `before_serial_`),
     /// not each frame.

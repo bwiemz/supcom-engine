@@ -773,7 +773,6 @@ void fill_effect_record(const SimState& sim, const IEffect& fx, EffectRecord& r)
         r.curve_ops.clear();
         r.overrides_serial = 0;
     }
-    r.army = fx.army();
     r.light_size = fx.light_size();
     r.light_lifetime = fx.light_duration();
     if (r.glow_texture != fx.glow_texture()) r.glow_texture = fx.glow_texture();

@@ -81,17 +81,11 @@ public:
     };
     const std::vector<Drawn>& drawn() const { return drawn_; }
 
-    /// Whether effect `id` is a trail it draws (one with a blueprint): the
-    /// overlay leaves those to it.
+    /// Whether effect `id` is a trail it draws (one with a blueprint).
     bool draws_effect(u32 id) const { return effects_.is(id, Slots::Kind::Pooled); }
     /// Whether effect `id` is a trail its blueprint leaves out at this
-    /// fidelity, never made: the overlay leaves those be too.
+    /// fidelity, never made.
     bool unmade(u32 id) const { return effects_.is(id, Slots::Kind::Unmade); }
-    /// draws_effect(id) || unmade(id), in one lookup.
-    bool claims(u32 id) const {
-        const Slots::Slot* s = effects_.find(id);
-        return s && (s->kind == Slots::Kind::Pooled || s->kind == Slots::Kind::Unmade);
-    }
     /// graphics_Fidelity (0 low, 1 medium, 2 high), as the particles take it.
     void set_fidelity(int fidelity) { fidelity_ = fidelity; }
     /// Multiplier on trail blueprint `lod_cutoff` (1.0 = retail parity).

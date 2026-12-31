@@ -653,9 +653,6 @@ void Renderer::init_sub_renderers() {
     overlay_renderer_.set_recon(&recon_);
     minimap_renderer_.set_icons(&strategic_icon_renderer_);
     particle_system_.set_recon(&recon_);
-    overlay_renderer_.set_beams(&beam_renderer_);
-    overlay_renderer_.set_trails(&trail_renderer_);
-    overlay_renderer_.set_particles(&particle_system_);
 
     // HUD renderer (economy bars)
     hud_renderer_.init(device_, allocator_);
@@ -4172,13 +4169,13 @@ void Renderer::update_view_effects(u32 fi, const std::array<f32, 16>& vp, const 
     beam_renderer_.set_lod_cutoff_scale(vfx_scale);
     trail_renderer_.set_lod_cutoff_scale(vfx_scale);
     particle_system_.set_lod_cutoff_scale(vfx_scale);
-    // FA's beams, before the overlay, which leaves the ones drawn to them (M214a)
+    // FA's beams (M214a)
     beam_renderer_.update(view, *view_camera_, beam_bp_cache_, texture_cache_, L, &recon_,
                           unit_renderer_.shader_time(), fi);
-    // And its trails, which likewise leave their dots to them (M214b)
+    // And its trails (M214b)
     trail_renderer_.update(view, *view_camera_, emit_frustum, trail_bp_cache_, texture_cache_, L,
                            &recon_, fi, &frustum, draw_trails);
-    // And its particles, likewise; a new tick's emission, then this frame's quads (M214c)
+    // And its particles: a new tick's emission, then this frame's quads (M214c)
     {
         PROFILE_ZONE("Render::particle_update");
         // The waves in view emit on the system clock (M213c)
