@@ -327,6 +327,33 @@ TEST_CASE("IssueDockCommand tells OnCommandIssued each group's Dock, at its plat
     CHECK(w.scheduled() == (clear ? ":A! :B! " : ":A :B "));
 }
 
+TEST_CASE("IssueDockCommand passes over a platform attached to another entity",
+          "[ui][command_issued][dock]") {
+    const bool attached = GENERATE(false, true);
+    CAPTURE(attached);
+    IssueWorld w;
+    lua_State* L = w.ui.raw();
+    lua_pushstring(L, "__osc_focus_army");
+    lua_pushnumber(L, 0);
+    lua_rawset(L, LUA_REGISTRYINDEX);
+    const auto unit = [&](osc::sim::EntityId id) {
+        return static_cast<osc::sim::Unit*>(w.sim.entity_registry().find(id));
+    };
+    const osc::sim::EntityId a = w.add_unit("uea0102", "AIR", "A");
+    unit(a)->add_command_cap("RULEUCC_Dock");
+    w.input.set_selected({a});
+    const osc::sim::EntityId pad = w.add_unit("ueb5202", "AIRSTAGINGPLATFORM", "P");
+    unit(pad)->set_position({20.0f, 2.0f, 10.0f});
+    unit(pad)->set_docking_slots(1);
+    w.sim.tick();
+    if (attached) {
+        unit(pad)->set_parent(w.id, 0);
+    }
+
+    REQUIRE(w.check("IssueDockCommand(true)"));
+    CHECK(w.told() == (attached ? "" : "Dock::A! "));
+}
+
 TEST_CASE("A Script order VerifyScriptCommand authorizes for no unit tells OnCommandIssued, and "
           "sends the sim nothing",
           "[ui][command_issued][script]") {

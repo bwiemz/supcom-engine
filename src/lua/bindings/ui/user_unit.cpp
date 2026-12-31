@@ -303,8 +303,9 @@ int uu_IsDead(lua_State* L) {
 int uu_IsIdle(lua_State* L) {
     const auto* r = record(L);
     const sim::WorldSnapshot* world = r ? ui_world(L) : nullptr;
-    lua_pushboolean(L, world && world->orders_of(*r).empty() && !r->is_building() &&
-                               !r->is_being_built && !r->is_repairing() && !r->is_capturing()
+    lua_pushboolean(L, world && !r->attached_any && world->orders_of(*r).empty() &&
+                               !r->is_building() && !r->is_being_built && !r->is_repairing() &&
+                               !r->is_capturing()
                            ? 1
                            : 0);
     return 1;

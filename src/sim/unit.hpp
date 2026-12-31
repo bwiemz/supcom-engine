@@ -1786,6 +1786,8 @@ public:
         note_unit_step_and_blocker_changed();
     }
     bool is_loaded() const { return static_cast<bool>(transport_id_); }
+    /// Moho's HasAttachTarget: aboard a transport, or attached to a live entity.
+    bool attached() const;
 
     f32 speed_mult() const { return speed_mult_; }
     void set_speed_mult(f32 m) {
@@ -3185,7 +3187,6 @@ private:
         }
     }
 
-    bool attached() const;
     void take_attached_step(f64 dt, SimContext& ctx);
     void stay_aboard(f64 dt, SimContext& ctx);
     /// Run orders from the head of the queue until one holds (unit_orders.cpp).

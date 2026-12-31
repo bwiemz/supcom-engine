@@ -537,6 +537,55 @@ TEST_CASE("GetIdleFactories holds the factories that are structures", "[userunit
     CHECK(lua_tonumber(w.ui.raw(), -1) == (structure ? 1.0 : 0.0));
 }
 
+namespace {
+
+void hold(UiWorld& w, const std::string& by) {
+    if (by.empty()) {
+        return;
+    }
+    auto host = std::make_unique<osc::sim::Unit>();
+    host->set_army(1);
+    const osc::sim::EntityId host_id = w.sim.entity_registry().register_entity(std::move(host));
+    if (by == "transport") {
+        w.unit().set_transport_id(host_id);
+    } else {
+        w.unit().set_parent(host_id, 0);
+    }
+}
+
+} // namespace
+
+TEST_CASE("The idle lists leave out a unit aboard a transport or attached to an entity",
+          "[userunit]") {
+    const std::string query = GENERATE(as<std::string>{}, "GetIdleEngineers", "GetIdleFactories");
+    const std::string by = GENERATE(as<std::string>{}, "", "transport", "parent");
+    CAPTURE(query, by);
+    UiWorld w;
+    osc::ui::UIControlRegistry registry;
+    osc::lua::register_ui_bindings(w.ui, registry);
+    if (query == "GetIdleEngineers") {
+        w.unit().add_category("ENGINEER");
+    } else {
+        w.unit().add_category("FACTORY");
+        w.unit().add_category("STRUCTURE");
+    }
+    hold(w, by);
+    auto result = w.ui.do_string("local u = " + query + "() return u and table.getn(u) or 0");
+    INFO((result.ok() ? std::string() : result.error().message));
+    REQUIRE(result.ok());
+    CHECK(lua_tonumber(w.ui.raw(), -1) == (by.empty() ? 1.0 : 0.0));
+}
+
+TEST_CASE("UserUnit:IsIdle is false for a unit aboard a transport or attached to an entity",
+          "[userunit]") {
+    const std::string by = GENERATE(as<std::string>{}, "", "transport", "parent");
+    CAPTURE(by);
+    UiWorld w;
+    hold(w, by);
+    REQUIRE(w.ui.do_string("return units[1]:IsIdle()").ok());
+    CHECK((lua_toboolean(w.ui.raw(), -1) != 0) == by.empty());
+}
+
 TEST_CASE("UserUnit:IsIdle counts the orders given and not yet run", "[userunit]") {
     UiWorld w;
     const auto idle = [&] {
@@ -1132,6 +1181,40 @@ TEST_CASE("SelectUnits takes a unit aboard as its transport", "[userunit][select
 
     REQUIRE(w.ui.do_string("SelectUnits(units)").ok());
     CHECK(input.selected() == std::unordered_set<osc::sim::EntityId>{transport_id});
+}
+
+TEST_CASE("UISelectionByCategory's idle filter skips attached and ordered units but not busy ones",
+          "[userunit][selection]") {
+    const std::string state = GENERATE(as<std::string>{}, "", "busy", "attached", "ordered");
+    CAPTURE(state);
+    UiWorld w;
+    osc::lua::register_user_bindings(w.ui);
+    osc::renderer::InputHandler input;
+    lua_State* L = w.ui.raw();
+    lua_pushstring(L, "__osc_input_handler");
+    lua_pushlightuserdata(L, &input);
+    lua_rawset(L, LUA_REGISTRYINDEX);
+    REQUIRE(w.ui.do_string("return {BlueprintId = 'uea0001', Categories = {'ENGINEER'}}").ok());
+    w.store.register_blueprint(L, osc::blueprints::BlueprintType::Unit, lua_gettop(L));
+    lua_pop(L, 1);
+    osc::lua::register_category_bindings(w.ui);
+    w.unit().add_category("ENGINEER");
+    w.unit().add_category("POD");
+    w.unit().set_motion_type("RULEUMT_Air");
+    if (state == "busy") {
+        w.unit().set_busy(true);
+    } else if (state == "attached") {
+        hold(w, "parent");
+    } else if (state == "ordered") {
+        osc::sim::UnitCommand move;
+        move.type = osc::sim::CommandType::Move;
+        move.target_pos = {20.0f, 0.0f, 20.0f};
+        w.sim.schedule_command(0, {w.id}, move, true);
+    }
+    REQUIRE(osc::renderer::selectable(w.unit()));
+
+    REQUIRE(w.ui.do_string("UISelectionByCategory('ENGINEER', false, false, false, true)").ok());
+    CHECK(input.selected().contains(w.id) == (state.empty() || state == "busy"));
 }
 
 TEST_CASE("SelectUnits gives back the live units it was handed, but under FAF's exe",
