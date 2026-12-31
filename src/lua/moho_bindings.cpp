@@ -138,6 +138,18 @@ sim::Entity* check_entity(lua_State* L, int idx) {
     return sim ? sim->entity_registry().find(id) : nullptr;
 }
 
+const sim::ReconBlip* check_blip_handle(lua_State* L, int idx) {
+    auto* sim = get_sim(L);
+    if (!sim || !lua_istable(L, idx)) {
+        return nullptr;
+    }
+    lua_pushstring(L, "_c_blip");
+    lua_rawget(L, idx < 0 && idx > LUA_REGISTRYINDEX ? idx - 1 : idx);
+    const sim::EntityId id = sim::to_entity_key(L, -1);
+    lua_pop(L, 1);
+    return id ? sim->find_blip(id) : nullptr;
+}
+
 sim::Unit* check_unit(lua_State* L, int idx) {
     auto* e = check_entity(L, idx);
     if (e && e->is_unit())

@@ -3747,6 +3747,110 @@ TEST_CASE("An order on a blip acts on its unit, in sight or only on radar",
     CHECK(a.command_queue().front().blip == other_blip->id);
 }
 
+TEST_CASE("A script's order on a blip keeps the blip, as a player's does: a unit's on its unit, a "
+          "jammer's fake on itself",
+          "[tick-phases][recon][blip][commands]") {
+    struct Case {
+        const char* issue;
+        const char* cap;
+        const char* category;
+        const char* bp;
+        bool ally;
+    };
+    const Case c = GENERATE(Case{"IssueAttack", "RULEUCC_Attack", "LAND", "tank", false},
+                            Case{"IssueFormAttack", "RULEUCC_Attack", "LAND", "tank", false},
+                            Case{"IssueTactical", "RULEUCC_Tactical", "LAND", "tank", false},
+                            Case{"IssueOverCharge", "RULEUCC_Overcharge", "LAND", "tank", false},
+                            Case{"IssueCapture", "RULEUCC_Capture", "CAPTURE", "tank", false},
+                            Case{"IssueReclaim", "RULEUCC_Reclaim", "RECLAIM", "tank", false},
+                            Case{"IssueGuard", "RULEUCC_Guard", "LAND", "tank", true},
+                            Case{"IssueRepair", "RULEUCC_Repair", "REPAIR", "tank", true},
+                            Case{"IssueSacrifice", "RULEUCC_Sacrifice", "REPAIR", "tank", true},
+                            Case{"IssueFactoryAssist", "RULEUCC_Guard", "FACTORY", "fac", true});
+    const bool fake = !c.ally && GENERATE(false, true);
+    CAPTURE(c.issue, fake);
+    Recon w(2);
+    if (c.ally) {
+        w.sim.set_alliance(0, 1, osc::sim::Alliance::Ally);
+        w.sim.set_alliance(1, 0, osc::sim::Alliance::Ally);
+    }
+    w.eye("eye", 0, 100.0f, 100.0f, "Radar", 80.0f);
+    Unit& a = w.make("a", c.bp, 1, 95.0f, 100.0f);
+    a.add_command_cap(c.cap);
+    a.add_category(c.category);
+    Unit& t = w.make("t", c.bp, 2, 130.0f, 100.0f);
+    t.add_category("VISIBLETORECON");
+    t.add_category("RECLAIMABLE");
+    Unit& jammer = w.make("j", "tank", 2, 125.0f, 110.0f);
+    jammer.set_jammer(1, 5.0f, 10.0f);
+    jammer.add_intel("Jammer", 0.0f);
+    jammer.enable_intel("Jammer");
+    w.tick_to(10);
+    const osc::sim::ReconBlip* held = w.sim.blip_of(t, 0);
+    REQUIRE(held);
+    osc::sim::EntityId blip_id = held->id;
+    if (fake) {
+        REQUIRE(w.sim.held_fakes(0).size() == 1);
+        blip_id = w.sim.held_fakes(0).front().blip;
+    }
+    lua_State* L = w.state.raw();
+    w.sim.push_blip(L, blip_id);
+    lua_setglobal(L, "b");
+    REQUIRE(w.run(std::string(c.issue) + "({a}, b" +
+                  (std::string(c.issue) == "IssueFormAttack" ? ", 'AttackFormation', 0)" : ")")));
+    REQUIRE_FALSE(a.command_queue().empty());
+    const UnitCommand& order = a.command_queue().back();
+    CHECK(order.blip == blip_id);
+    CHECK(order.target_id == (fake ? blip_id : t.entity_id()));
+}
+
+TEST_CASE("An order on a blip from a script or a player gives the blip in its unit's command "
+          "queue, and Lua takes a blip as an entity of its own",
+          "[tick-phases][recon][blip][commands]") {
+    const bool fake = GENERATE(false, true);
+    const bool player = GENERATE(false, true);
+    CAPTURE(fake, player);
+    Recon w(2);
+    w.eye("eye", 0, 100.0f, 100.0f, "Radar", 80.0f);
+    Unit& a = w.make("a", "tank", 1, 95.0f, 100.0f);
+    a.add_command_cap("RULEUCC_Attack");
+    a.add_category("DIRECTFIRE");
+    w.arm(a, nullptr);
+    Unit& jammer = w.make("j", "tank", 2, 125.0f, 110.0f);
+    jammer.set_jammer(1, 5.0f, 10.0f);
+    jammer.add_intel("Jammer", 0.0f);
+    jammer.enable_intel("Jammer");
+    w.tick_to(10);
+    REQUIRE(w.sim.held_fakes(0).size() == 1);
+    const osc::sim::EntityId blip_id =
+        fake ? w.sim.held_fakes(0).front().blip : w.sim.blip_of(jammer, 0)->id;
+    const osc::sim::Vector3 at = w.sim.find_blip(blip_id)->position;
+    lua_State* L = w.state.raw();
+    w.sim.push_blip(L, blip_id);
+    lua_setglobal(L, "b");
+    if (player) {
+        w.sim.schedule_command(0, {a.entity_id()}, order(CommandType::Attack, blip_id), true);
+        w.sim.tick();
+    } else {
+        REQUIRE(w.run("IssueAttack({a}, b)"));
+    }
+    REQUIRE(a.command_queue().size() == 1);
+    REQUIRE(
+        w.run("local order = a:GetCommandQueue()[1]"
+              " id = order.targetId"
+              " same = (order.target == b and IsBlip(order.target) == b) and 1 or 0"
+              " x, z = order.x, order.z"
+              " found = (GetEntityById(id) == b and IsEntity(b) and IsBlip(j) == nil) and 1 or 0"
+              " px, py, pz = moho.entity_methods.GetPositionXYZ(b)"));
+    CHECK(w.text("id") == std::to_string(blip_id.moho()));
+    CHECK(w.number("same") != 0.0f);
+    CHECK(w.number("found") != 0.0f);
+    CHECK(w.number("x") == at.x);
+    CHECK(w.number("z") == at.z);
+    CHECK(w.number("px") == at.x);
+    CHECK(w.number("pz") == at.z);
+}
+
 TEST_CASE("An attack on a blip whose unit is gone goes to the blip's place and ends there within "
           "the attacker's reach, or ends at once with no DIRECTFIRE",
           "[tick-phases][recon][blip][commands]") {
