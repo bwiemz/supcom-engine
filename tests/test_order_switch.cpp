@@ -726,6 +726,33 @@ TEST_CASE("A moving unit whose order finds its target in reach brakes along one 
     CHECK(b.command_queue().front().type != CommandType::Move);
 }
 
+TEST_CASE("A unit given an attack on the ground out of reach as it rolls keeps the place in its "
+          "weapon's square it took first while it waits for its path",
+          "[order-switch]") {
+    World w;
+    Unit& b = *w.make("helper", 20.5f, 60.5f);
+    World::arm(b);
+    w.issue(b, CommandType::Move, 110.5f, 60.5f, true);
+    REQUIRE(w.cruise(b) > 0.19f);
+    w.issue(b, CommandType::Attack, std::round(b.position().x) + 5.0f, 110.5f, true);
+    w.sim.tick();
+    REQUIRE(b.navigator().moho_active());
+    const osc::sim::Vector3 goal = b.navigator().goal();
+    int waited = 0;
+    for (int t = 0; t < 10; ++t) {
+        const bool waiting = !b.navigator().is_moving();
+        const f32 was = b.position().x;
+        w.sim.tick();
+        if (waiting && b.position().x != was) {
+            ++waited;
+        }
+        CAPTURE(t);
+        CHECK(b.navigator().goal().x == goal.x);
+        CHECK(b.navigator().goal().z == goal.z);
+    }
+    CHECK(waited > 0);
+}
+
 TEST_CASE("A unit turns its AttackAngle off the point of the ground or of the unit it aims at",
           "[order-switch]") {
     const bool ground = GENERATE(true, false);
