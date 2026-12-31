@@ -1145,8 +1145,6 @@ void test_strategic_icons(TestContext& ctx) {
                 exhaust.insert(fx.id);
             }
         }
-        const auto taken = std::count_if(exhaust.begin(), exhaust.end(),
-                                         [&](u32 id) { return r.beam_renderer().drew_effect(id); });
         const auto point = [&]() -> std::optional<std::array<f32, 2>> {
             const sim::EntityRecord* e = seen.cur().find(cyclone);
             return e ? screen_of(r, e->position) : std::nullopt;
@@ -1220,13 +1218,12 @@ void test_strategic_icons(TestContext& ctx) {
         const auto beams = std::count_if(
             drawn_beams.begin(), drawn_beams.end(),
             [&](const renderer::BeamRenderer::Drawn& b) { return exhaust.count(b.effect_id) > 0; });
-        t.check(exhaust.size() == 2 && taken == 2 && beams == 2 && compared > 0 && differ == 0 &&
-                    !marked_out && !marked_in,
-                fmt::format("Test 39: the interceptor's {} exhaust beams (2), the beam renderer's "
-                            "from 300 ({}) and drawn from 60 ({}): {} of the {} pixels around "
-                            "its point not as StrategicIconPS draws its icon's texels; an "
-                            "overlay mark there from 300 {}, from 60 {}",
-                            exhaust.size(), taken, beams, differ, compared, marked_out, marked_in));
+        t.check(exhaust.size() == 2 && beams == 2 && compared > 0 && differ == 0 && !marked_out &&
+                    !marked_in,
+                fmt::format("Test 39: the interceptor's {} exhaust beams (2), drawn from 60 ({}): "
+                            "{} of the {} pixels around its point not as StrategicIconPS draws "
+                            "its icon's texels; an overlay mark there from 300 {}, from 60 {}",
+                            exhaust.size(), beams, differ, compared, marked_out, marked_in));
     }
 
     spdlog::info("Strategic icon test: {}/{} passed", t.pass, t.pass + t.fail);

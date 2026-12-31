@@ -415,6 +415,22 @@ void test_beam_render(TestContext& ctx) {
                             hidden, shown));
     }
 
+    {
+        run_lua(ctx, "__osc_bt_cbfx:Destroy()\n");
+        (void)shots.shoot(*ctx.sim.terrain(), beam_at.x, beam_at.z + 10, 60.0f);
+        next();
+        const Frame frame = drawn(r);
+        const sim::EntityRecord* rec = seen.cur().find(cb);
+        const bool enabled = rec && rec->beam_enabled;
+        const bool line =
+            std::any_of(frame.overlay.begin(), frame.overlay.end(),
+                        [](const Quad& q) { return same_colour(q, 1.0f, 0.4f, 0.1f); });
+        t.check(enabled && !beam_of(r, cbfx) && !line,
+                fmt::format("Test 9: the collision beam, its beam emitter destroyed: enabled {}, "
+                            "a beam drawn {}, an overlay line {}",
+                            enabled, beam_of(r, cbfx) != nullptr, line));
+    }
+
     spdlog::info("Beam test: {}/{} passed", t.pass, t.pass + t.fail);
 }
 

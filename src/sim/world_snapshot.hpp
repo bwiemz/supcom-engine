@@ -295,7 +295,6 @@ struct EffectRecord {
     EntityId target_entity_id{};
     f32 offset_x = 0, offset_y = 0, offset_z = 0;
     f32 scale = 1;
-    i32 army = -1;
     f32 light_size = 0;
     f32 light_lifetime = 0; ///< ticks
     InternedPath glow_texture, ramp_texture;

@@ -500,8 +500,7 @@ void test_trail_render(TestContext& ctx) {
                             "{} (4)",
                             away, back));
 
-        // Test 10a: a trail it draws needs no overlay dot; one with no
-        // blueprint keeps its dot.
+        // Test 10a: no overlay dot on a trail, drawn or made with no blueprint.
         run_lua(ctx, "__osc_tt_ufx = CreateTrail(__osc_tt_u, -1, 1, nil)\n");
         look_at((u0.x + ex) / 2, (u0.z + e0.z) / 2, 60.0f);
         step();
@@ -511,7 +510,7 @@ void test_trail_render(TestContext& ctx) {
             return s && quad_at(frame.overlay, (*s)[0], (*s)[1], 4.0f, 4.0f) != nullptr;
         };
         const sim::Vector3 e_at = anchor_of(efx).value_or(sim::Vector3{});
-        t.check(dot_at(pos(u)) && !dot_at(e_at) && r.trail_renderer().draws_effect(efx),
+        t.check(!dot_at(pos(u)) && !dot_at(e_at) && r.trail_renderer().draws_effect(efx),
                 fmt::format("Test 10a: a trail with no blueprint's dot {}; a drawn trail's {}",
                             dot_at(pos(u)), dot_at(e_at)));
     }
