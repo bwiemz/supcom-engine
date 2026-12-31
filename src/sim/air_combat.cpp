@@ -455,6 +455,7 @@ void fly_run(Unit& unit, const Entity* target, const Vector3& at, SimState& sim,
     in.break_off_distance = r.break_off_distance * unit.break_off_distance_mult();
     air_tactics(st, r, in, sim.random());
     const auto mode = static_cast<M>(st.state);
+    unit.note_air_flight(std::sqrt(to_x * to_x + to_z * to_z), false, st.state != 0);
 
     const Vector3 nose = in.nose;
     const f32 top = in.max_airspeed;
@@ -597,6 +598,7 @@ bool fly_air_move(Unit& unit, const AirMove& move, SimState* sim, const map::Ter
     const AirCombatRules& r = unit.air_combat_rules();
     const f32 top = unit.max_airspeed() * unit.speed_mult();
     const AirWant w = air_want(unit, move, sim, terrain, dt);
+    unit.note_air_flight(w.dist, move.top_speed, false);
     const Vector3& want = w.want;
     const Vector3& raw = w.raw;
     const f32 dist = w.dist;
@@ -738,6 +740,7 @@ void fly_circling(Unit& unit, const CircleAround& around, SimState& sim,
     move.elevation = unit.elevation_target();
     move.top_speed = around.top_speed;
     const AirWant w = air_want(unit, move, &sim, terrain, dt);
+    unit.note_air_flight(w.dist, move.top_speed, false);
     const CirclingSteer steer = circling_steer(in, terrain);
 
     const f32 top = unit.max_airspeed() * unit.speed_mult();
@@ -759,6 +762,12 @@ namespace {
 inline bool air_same_f32(f32 a, f32 b) noexcept {
     return std::bit_cast<u32>(a) == std::bit_cast<u32>(b);
 }
+f32 air_flat_distance(const Vector3& from, const Vector3& to) {
+    const f32 dx = to.x - from.x;
+    const f32 dz = to.z - from.z;
+    return std::sqrt(dx * dx + dz * dz);
+}
+
 inline bool air_same_v3(const Vector3& a, const Vector3& b) noexcept {
     return air_same_f32(a.x, b.x) && air_same_f32(a.y, b.y) && air_same_f32(a.z, b.z);
 }
@@ -1247,6 +1256,9 @@ bool apply_air_step_prepass(Unit& unit, SimState& sim, const AirStepPrepass& pre
             return false;
         }
         unit.navigator().set_ended(false);
+        unit.note_air_flight(
+            air_flat_distance(pre.snapshot_pos, pre.snapshot_motion_target),
+            pre.nav_speed_through || pre.snapshot_wp_index + 1 != pre.snapshot_wp_count, false);
         if (!unit.has_unit_state(UnitState::Refueling)) {
             unit.navigator().set_speed_through_goal(pre.nav_speed_through);
         }
@@ -1279,6 +1291,7 @@ bool apply_air_step_prepass(Unit& unit, SimState& sim, const AirStepPrepass& pre
             return false;
         }
         unit.navigator().set_ended(false);
+        unit.note_air_flight(air_flat_distance(pre.snapshot_pos, pre.snapshot_goal), false, false);
         unit.air_combat().flying = true;
         unit.apply_lift_ground_state(pre.next_lift_tick, pre.next_lift_ground,
                                      pre.next_lift_ground_set);
@@ -1312,6 +1325,8 @@ bool apply_air_step_prepass(Unit& unit, SimState& sim, const AirStepPrepass& pre
             return false;
         }
         unit.navigator().set_ended(false);
+        unit.note_air_flight(air_flat_distance(pre.snapshot_pos, pre.snapshot_circle.move_goal),
+                             pre.snapshot_circle.top_speed, false);
         unit.air_combat() = pre.next_combat;
         unit.apply_lift_ground_state(pre.next_lift_tick, pre.next_lift_ground,
                                      pre.next_lift_ground_set);
@@ -1359,6 +1374,8 @@ bool apply_air_step_prepass(Unit& unit, SimState& sim, const AirStepPrepass& pre
             return false;
         }
         unit.navigator().set_ended(false);
+        unit.note_air_flight(air_flat_distance(pre.snapshot_pos, pre.snapshot_target_pos), false,
+                             pre.next_combat.state != 0);
         unit.air_combat() = pre.next_combat;
         unit.apply_lift_ground_state(pre.next_lift_tick, pre.next_lift_ground,
                                      pre.next_lift_ground_set);

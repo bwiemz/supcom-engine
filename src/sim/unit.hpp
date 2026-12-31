@@ -2509,6 +2509,13 @@ public:
     void set_air_combat_rules(const AirCombatRules& rules) {
         ensure_air_flight().air_combat_rules = rules;
     }
+    /// What CalcMoveAir's horizontal motion event looks at, of the flight this tick: the planar
+    /// distance to its motion target, whether it holds its top speed, and its combat tactics.
+    void note_air_flight(f32 dist, bool top_speed, bool combat) {
+        AirFlightCold& af = ensure_air_flight();
+        af.horz_far = dist > start_turn_distance_ || top_speed;
+        af.horz_combat = combat;
+    }
     AirCombatState& air_combat() { return ensure_air_flight().air_combat; }
     const AirCombatState& air_combat() const {
         static const AirCombatState kDefault{};
@@ -3827,6 +3834,10 @@ private:
         CarrierLanding landing;
         Vector3 air_dv{};
         Vector3 air_facing{};
+        /// This tick's flight: its motion target beyond StartTurnDistance or at top speed, and
+        /// in combat tactics (CalcMoveAir's tests for its horizontal motion event).
+        bool horz_far = false;
+        bool horz_combat = false;
     };
     /// Cold shore-crossing, hover-wobble, and dive/recoil tilt state.
     struct MotionFxCold {
