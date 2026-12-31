@@ -120,12 +120,18 @@ void UIDispatch::on_cursor_pos(f64 x, f64 y) {
     pending_events_.push_back(e);
 }
 
-void UIDispatch::on_scroll(f64 y_offset) {
+void UIDispatch::on_scroll(f64 x_offset, f64 y_offset, i32 mods) {
+    const f64 notches = y_offset == 0.0 && (mods & GLFW_MOD_SHIFT) ? x_offset : y_offset;
+    const auto rotation = static_cast<i32>(std::lround(notches * kWheelDelta));
+    if (rotation == 0) {
+        return;
+    }
     UIEvent e;
     e.type = UIEventType::MOUSE_WHEEL;
     e.mouse_x = mouse_x_;
     e.mouse_y = mouse_y_;
-    e.wheel_delta = y_offset;
+    e.modifiers = mods;
+    e.wheel_rotation = rotation;
     e.buttons = buttons_down_;
     pending_events_.push_back(e);
 }
@@ -211,11 +217,14 @@ static void push_event_table(lua_State* L, const UIEvent& ev) {
     lua_pushnumber(L, ev.mouse_y);
     lua_rawset(L, -3);
 
-    if (ev.type == UIEventType::MOUSE_WHEEL) {
-        lua_pushstring(L, "WheelRotation");
-        lua_pushnumber(L, ev.wheel_delta);
-        lua_rawset(L, -3);
-    }
+    const bool wheel = ev.type == UIEventType::MOUSE_WHEEL;
+    lua_pushstring(L, "WheelRotation");
+    lua_pushnumber(L, wheel ? ev.wheel_rotation : 0);
+    lua_rawset(L, -3);
+
+    lua_pushstring(L, "WheelDelta");
+    lua_pushnumber(L, wheel ? UIDispatch::kWheelDelta : 0);
+    lua_rawset(L, -3);
 
     if (ev.type == UIEventType::CHAR) {
         lua_pushstring(L, "CharCode");
@@ -402,13 +411,42 @@ bool UIDispatch::fire_handle_event(lua_State* L, UIControl* ctrl, const UIEvent&
 }
 
 void UIDispatch::post_event(lua_State* L, UIControl* ctrl, const UIEvent& ev) {
+    const bool wheel = ev.type == UIEventType::MOUSE_WHEEL;
     while (ctrl) {
         UIControl* const parent = ctrl->parent();
+        if (wheel && ctrl->control_type() == UIControl::ControlType::Scrollbar) {
+            if (ctrl->scroll_axis() == "Vert") {
+                scroll_by(L, *ctrl, ev.wheel_rotation <= 0 ? 1.0f : -1.0f, false);
+            }
+            return;
+        }
         if (fire_handle_event(L, ctrl, ev)) {
+            return;
+        }
+        if (wheel && !ctrl->destroyed() && take_wheel(L, *ctrl, ev)) {
             return;
         }
         ctrl = parent;
     }
+}
+
+bool UIDispatch::take_wheel(lua_State* L, UIControl& ctrl, const UIEvent& ev) {
+    auto* view = dynamic_cast<WorldView*>(&ctrl);
+    if (!view && ctrl.control_type() != UIControl::ControlType::ItemList) {
+        return false;
+    }
+    lua_rawgeti(L, LUA_REGISTRYINDEX, ctrl.lua_table_ref());
+    const UILayout layout = read_ui_rect_layout(L, lua_gettop(L));
+    lua_pop(L, 1);
+    if (!view) {
+        scroll_item_list(ctrl, layout.height, ev.wheel_rotation <= 0 ? 1 : -1);
+    } else if (!view->is_input_locked()) {
+        view->zoom_scale(control_rect(layout.left, layout.top, layout.right, layout.bottom,
+                                      layout.width, layout.height),
+                         static_cast<f32>(ev.mouse_x), static_cast<f32>(ev.mouse_y),
+                         static_cast<f32>(ev.wheel_rotation), static_cast<f32>(kWheelDelta));
+    }
+    return true;
 }
 
 namespace {

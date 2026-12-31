@@ -996,6 +996,165 @@ TEST_CASE("FlushEvents drops the events not yet handled, as Moho's", "[ui][lua][
     CHECK(f.check("not pcall(FlushEvents, 1)"));
 }
 
+TEST_CASE("The wheel reaches the control under the mouse as Moho's: 120 a notch, the keys held",
+          "[ui][lua][input]") {
+    InputFixture f;
+    f.run("target = box('target', GetFrame(0), 0, 0, 100, 100, 1) target.eats = true");
+    f.dispatch.on_cursor_pos(50, 50);
+    f.dispatch.on_scroll(0, 1, 0);
+    f.dispatch.on_scroll(0, -2, GLFW_MOD_SHIFT | GLFW_MOD_CONTROL);
+    f.dispatch.on_scroll(0, 0.25, 0);
+    f.dispatch.on_scroll(0, 0.001, 0);
+    f.deliver();
+    CHECK(f.check("whos('WheelRotation') == 'target,target,target'"));
+    CHECK(f.check("of_type('WheelRotation')[1].event.WheelRotation == 120 "
+                  "and of_type('WheelRotation')[1].event.WheelDelta == 120 "
+                  "and of_type('WheelRotation')[1].event.MouseX == 50 "
+                  "and not of_type('WheelRotation')[1].event.Modifiers.Shift"));
+    CHECK(f.check("of_type('WheelRotation')[2].event.WheelRotation == -240 "
+                  "and of_type('WheelRotation')[2].event.Modifiers.Shift "
+                  "and of_type('WheelRotation')[2].event.Modifiers.Ctrl"));
+    CHECK(f.check("of_type('WheelRotation')[3].event.WheelRotation == 30"));
+    CHECK(f.check("of_type('MouseMotion')[1].event.WheelRotation == 0 "
+                  "and of_type('MouseMotion')[1].event.WheelDelta == 0"));
+
+    f.run("handled = {}");
+    f.dispatch.on_scroll(1, 0, GLFW_MOD_SHIFT);
+    f.dispatch.on_scroll(-1, 0, 0);
+    f.deliver();
+    CHECK(f.check("table.getn(of_type('WheelRotation')) == 1 "
+                  "and of_type('WheelRotation')[1].event.WheelRotation == 120 "
+                  "and of_type('WheelRotation')[1].event.Modifiers.Shift"));
+}
+
+TEST_CASE("The window's wheel goes to the UI", "[ui][input][renderer]") {
+    osc::renderer::Renderer renderer;
+    renderer.set_scripted_pointer({0, 0, 0, GLFW_MOD_SHIFT});
+    renderer.on_scroll(1, 0);
+    CHECK(renderer.ui_dispatch().pending_event_count() == 1);
+}
+
+TEST_CASE("A wheel notch scrolls the ItemList under the mouse a line, and a scrollbar its list",
+          "[ui][lua][scroll][input]") {
+    InputFixture f;
+    // Five rows of 20 show: 90 high, at the 14-point font's 18
+    f.run(R"(
+        list = setmetatable({}, { __index = moho.item_list_methods })
+        InternalCreateItemList(list, GetFrame(0))
+        list:SetNewFont('Arial', 14)
+        rawset(list, 'Left', 0) rawset(list, 'Top', 0)
+        rawset(list, 'Right', 200) rawset(list, 'Bottom', 90)
+        rawset(list, 'Width', 200) rawset(list, 'Height', 90) rawset(list, 'Depth', 1)
+        for i = 1, 20 do list:AddItem('row ' .. i) end
+        corner = box('corner', list, 180, 70, 200, 90, 2)
+        local function scrollbar(parent, axis, l, t, r, b)
+            local bar = setmetatable({}, { __index = moho.scrollbar_methods })
+            InternalCreateScrollbar(bar, parent, axis)
+            rawset(bar, 'Left', l) rawset(bar, 'Top', t)
+            rawset(bar, 'Right', r) rawset(bar, 'Bottom', b)
+            rawset(bar, 'Width', r - l) rawset(bar, 'Height', b - t) rawset(bar, 'Depth', 3)
+            bar:SetScrollable(list)
+            bar.HandleEvent = function(self, event)
+                table.insert(handled, { who = axis, event = event })
+                return true
+            end
+            return bar
+        end
+        scrollbar(GetFrame(0), 'Vert', 300, 0, 320, 90)
+        under = box('under', GetFrame(0), 0, 200, 200, 220, 1)
+        scrollbar(under, 'Horz', 0, 200, 200, 220)
+    )");
+    lua_State* L = f.lua.raw();
+    auto* list = control_of(L, "list");
+    REQUIRE(list);
+    const auto wheel = [&](double x, double y, double notches) {
+        f.dispatch.on_cursor_pos(x, y);
+        f.dispatch.on_scroll(0, notches, 0);
+        f.deliver();
+        return list->scroll_top();
+    };
+
+    CHECK(wheel(100, 10, -1) == 1);
+    CHECK(wheel(100, 10, -1) == 2);
+    CHECK(wheel(100, 10, 1) == 1);
+    CHECK(wheel(100, 10, -0.1) == 2);
+
+    f.run("list.HandleEvent = function(self, event) return event.Type == 'WheelRotation' end");
+    CHECK(wheel(100, 10, -1) == 2);
+    f.run("list.HandleEvent = nil");
+
+    CHECK(wheel(190, 80, -1) == 3);
+    CHECK(f.check("whos('WheelRotation') == 'corner'"));
+
+    f.run("handled = {}");
+    CHECK(wheel(310, 45, -1) == 4);
+    CHECK(wheel(100, 210, -1) == 4);
+    CHECK(f.check("table.getn(of_type('WheelRotation')) == 0"));
+}
+
+TEST_CASE("A wheel notch over a world view zooms its camera about the mouse, unless a control "
+          "over it takes it",
+          "[ui][lua][input]") {
+    InputFixture f;
+    lua_State* L = f.lua.raw();
+    osc::renderer::Camera camera;
+    camera.set_playable_rect(0, 0, 1024, 1024);
+    camera.set_viewport(800, 600);
+    camera.set_zoom(200);
+    osc::ui::WorldView* wv = nullptr;
+    {
+        auto view = std::make_unique<osc::ui::WorldView>();
+        wv = view.get();
+        wv->register_camera("WorldCamera", &camera);
+        wv->set_own_camera("WorldCamera", &camera);
+        f.registry.add(std::move(view));
+        f.run("world = {} __root_frame_table = GetFrame(0)");
+        lua_getglobal(L, "world");
+        lua_pushstring(L, "_c_object");
+        lua_pushlightuserdata(L, wv);
+        lua_rawset(L, -3);
+        wv->set_lua_table_ref(luaL_ref(L, LUA_REGISTRYINDEX));
+        wv->set_parent(control_of(L, "__root_frame_table"));
+    }
+    // 400 by 300 points from x 100, drawn at twice that in pixels
+    f.run(R"(
+        rawset(world, 'Left', 100) rawset(world, 'Top', 0)
+        rawset(world, 'Right', 500) rawset(world, 'Bottom', 300)
+        rawset(world, 'Width', 400) rawset(world, 'Height', 300)
+        rawset(world, 'Depth', 1)
+        panel = box('panel', GetFrame(0), 100, 0, 200, 100, 5)
+        panel.eats = true
+        marker = box('marker', world, 400, 200, 420, 220, 2)
+    )");
+    const auto wheel = [&](double x, double y, double dx, double dy, int mods) {
+        const float before = camera.requested_zoom();
+        f.dispatch.on_cursor_pos(x, y);
+        f.dispatch.on_scroll(dx, dy, mods);
+        f.deliver();
+        return camera.requested_zoom() - before;
+    };
+
+    using Catch::Matchers::WithinAbs;
+    CHECK(wheel(300, 150, 0, 1, 0) < 0.0f);
+    CHECK_THAT(camera.pivot()[0], WithinAbs(400.0, 0.01));
+    CHECK_THAT(camera.pivot()[1], WithinAbs(300.0, 0.01));
+    CHECK(wheel(300, 150, 0, -1, 0) > 0.0f);
+    CHECK(wheel(410, 210, 0, 1, 0) < 0.0f);
+    CHECK_THAT(camera.pivot()[0], WithinAbs(620.0, 0.01));
+    CHECK_THAT(camera.pivot()[1], WithinAbs(420.0, 0.01));
+
+    CHECK(wheel(150, 50, 0, 1, 0) == 0.0f);
+    f.run("panel.eats = false");
+    CHECK(wheel(150, 50, 0, 1, 0) == 0.0f);
+
+    CHECK(wheel(300, 150, 0, 1, GLFW_MOD_SHIFT) < 0.0f);
+    CHECK(wheel(300, 150, 1, 0, GLFW_MOD_SHIFT) < 0.0f);
+    CHECK(wheel(300, 150, 1, 0, 0) == 0.0f);
+
+    wv->set_input_locked(true);
+    CHECK(wheel(300, 150, 0, 1, 0) == 0.0f);
+}
+
 TEST_CASE("A press no control eats reaches each control under the mouse once", "[ui][lua][input]") {
     InputFixture f;
     f.run("item = box('item', GetFrame(0), 0, 0, 100, 100, 1) "

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ui/ui_control.hpp"
+#include "ui/ui_layout.hpp"
 
 #include <string>
 
@@ -58,7 +59,10 @@ public:
     bool get_mouse_world_pos(f32 sx, f32 sy, f32& wx, f32& wy, f32& wz) const;
 
     // --- Camera control ---
-    void zoom_scale(f32 x, f32 y, f32 rotation, f32 delta);
+    /// Moho's ZoomScale: its own camera zooms `rotation / delta` of the
+    /// wheel's notches about (x, y), a point of the UI over the view drawn
+    /// in `rect`
+    void zoom_scale(const ControlRect& rect, f32 x, f32 y, f32 rotation, f32 delta);
 
     // --- Flags ---
     bool is_cartographic() const { return cartographic_; }

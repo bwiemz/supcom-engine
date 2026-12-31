@@ -498,6 +498,61 @@ void test_world_views(TestContext& ui, TestContext& sim, ui::UIControlRegistry& 
                             meshes[0] * 100.0f, meshes[1] * 100.0f, apart * 100.0f));
     }
 
+    {
+        const renderer::Camera* right = r.cameras().find("WorldCamera2");
+        if (!right || !snap("WorldCamera", land_x, land_z) ||
+            !snap("WorldCamera2", land_x, land_z)) {
+            t.check(false, "Test 12: the views' cameras");
+            return;
+        }
+        const auto zooms = [&] {
+            return std::array<f32, 2>{r.camera().requested_zoom(), right->requested_zoom()};
+        };
+        const auto wheel = [&](f32 x, f32 y) {
+            r.ui_dispatch().on_cursor_pos(x, y);
+            r.ui_dispatch().on_scroll(0.0, 1.0, 0);
+            r.ui_dispatch().dispatch_events(L, registry);
+            return zooms();
+        };
+        const char* const right_view = "import('/lua/ui/game/worldview.lua').viewRight";
+        const f32 x = number(ui, fmt::format("{0}.Left() + {0}.Width() / 2", right_view).c_str());
+        const f32 y = number(ui, fmt::format("{0}.Top() + {0}.Height() / 2", right_view).c_str());
+        run(fmt::format(R"(
+            local cluster = import('/lua/ui/game/gamemain.lua').GetControlCluster()
+            local handle = cluster.HandleEvent
+            cluster.HandleEvent = function(self, event)
+                if event.Type == 'WheelRotation' then
+                    rawset(_G, '__osc_wv_wheel', event.WheelRotation)
+                end
+                return handle(self, event)
+            end
+            local panel = import('/lua/maui/bitmap.lua').Bitmap(cluster)
+            panel:SetSolidColor('ff000000')
+            panel.Left:Set({}) panel.Top:Set({})
+            panel.Width:Set(20) panel.Height:Set(20)
+            panel.Depth:Set(GetFrame(0):GetTopmostDepth() + 1)
+        )",
+                        x - 10.0f, y + 50.0f)
+                .c_str());
+        pump(1);
+        const std::array<f32, 2> before = zooms();
+        const auto over_view = wheel(x, y);
+        const f32 seen_over_view = number(ui, "rawget(_G, '__osc_wv_wheel') or 0");
+        const auto over_panel = wheel(x, y + 60.0f);
+        const f32 seen_over_panel = number(ui, "rawget(_G, '__osc_wv_wheel') or 0");
+        const f32 hidden = number(
+            ui, "import('/lua/ui/game/gamemain.lua').GetControlCluster():IsHidden() and 1 or 0");
+        t.check(over_view[0] == before[0] && over_view[1] < before[1] && seen_over_view == 0.0f &&
+                    over_panel[0] == before[0] && over_panel[1] < over_view[1] &&
+                    seen_over_panel == 120.0f,
+                fmt::format("Test 12: a wheel notch over the right view zooms its camera alone, "
+                            "and one over a panel of the control cluster over it too, as "
+                            "gamemain.lua hands it on (WheelRotation {}, the cluster hidden {}): "
+                            "WorldCamera {} to {} to {}, WorldCamera2 {} to {} to {}",
+                            seen_over_panel, hidden, before[0], over_view[0], over_panel[0],
+                            before[1], over_view[1], over_panel[1]));
+    }
+
     lua_pushstring(L, "__osc_renderer");
     lua_pushnil(L);
     lua_rawset(L, LUA_REGISTRYINDEX);

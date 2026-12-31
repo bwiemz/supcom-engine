@@ -230,9 +230,8 @@ public:
 
     /// Poll window events and update camera.
     void poll_events(f64 dt);
-    /// Moho's FlushEvents: the window's queued input is pumped through with
-    /// the input set aside (a wheel notch doesn't zoom), then the UI's
-    /// undelivered events are dropped.
+    /// Moho's FlushEvents: the window's queued input is pumped through, then
+    /// the UI's undelivered events are dropped.
     void flush_events();
     /// Moho's mouse scrubbing: the pointer is pinned to a world view's centre
     /// while its camera's spin or middle drag asks (Camera::scrubs), and put
@@ -246,8 +245,8 @@ public:
     void shutdown();
     ~Renderer() { shutdown(); }
 
-    /// Mouse scroll callback (called from GLFW callback).
-    void on_scroll(f64 y_offset);
+    /// The window's wheel: the UI's, with the modifier keys held now.
+    void on_scroll(f64 x_offset, f64 y_offset);
 
     /// Check if a GLFW key is currently pressed.
     bool is_key_pressed(int glfw_key) const;
@@ -267,7 +266,6 @@ public:
     Camera& add_camera(const std::string& name);
     std::vector<SceneView> drawn_views() const;
     const std::vector<SceneView>& scene_views() const { return scene_views_; }
-    SceneView view_at(f32 x, f32 y) const;
     SceneView view_of(const Camera* camera) const;
     std::vector<SceneView> ui_views() const;
     SceneView ui_view_at(f32 x, f32 y) const;
@@ -1255,7 +1253,6 @@ private:
     ProfileOverlay profile_overlay_;
     bool profile_overlay_hidden_ = false;
     ui::UIDispatch ui_dispatch_;
-    bool flushing_input_ = false; ///< flush_events is pumping the window's queue
     f64 last_frame_time_ = 0.0;
     f32 total_time_ = 0.0f;
     f32 frame_dt_ = 0.0f;

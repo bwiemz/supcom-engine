@@ -78,11 +78,15 @@ bool WorldView::get_mouse_world_pos(f32 sx, f32 sy,
     return camera_->pick_ground(sx, sy, w, h, terrain_, wx, wy, wz);
 }
 
-void WorldView::zoom_scale(f32 x, f32 y, f32 rotation, f32 delta) {
-    // Moho's ZoomScale: about (x, y), by the wheel's notches
-    if (!camera_ || delta == 0.0f) return;
-    camera_->set_pivot(x, y);
-    camera_->zoom(rotation / delta);
+void WorldView::zoom_scale(const ControlRect& rect, f32 x, f32 y, f32 rotation, f32 delta) {
+    if (!own_camera_ || delta == 0.0f) {
+        return;
+    }
+    if (rect.w > 0.0f && rect.h > 0.0f) {
+        own_camera_->set_pivot((x - rect.x) / rect.w * own_camera_->viewport_width(),
+                               (y - rect.y) / rect.h * own_camera_->viewport_height());
+    }
+    own_camera_->zoom(rotation / delta);
 }
 
 } // namespace osc::ui
