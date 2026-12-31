@@ -578,7 +578,7 @@ void OverlayRenderer::add_effect_particles(const sim::FrameView& view,
 
         auto type = fx_ptr->type;
 
-        // Dispatch directly by effect type so each effect checks at most its owning renderer.
+        // Dispatch by effect type so each effect checks only the renderers that can draw it.
         switch (type) {
         case sim::EffectType::DECAL:
         case sim::EffectType::SPLAT: continue;
@@ -590,9 +590,13 @@ void OverlayRenderer::add_effect_particles(const sim::FrameView& view,
         case sim::EffectType::TRAIL_EMITTER:
             if (trails_ && trails_->claims(fx_ptr->id)) continue;
             break;
+        case sim::EffectType::ATTACHED_EMITTER:
+            if (beams_ && beams_->drew_effect(fx_ptr->id)) {
+                continue;
+            }
+            [[fallthrough]];
         case sim::EffectType::EMITTER_AT_ENTITY:
         case sim::EffectType::EMITTER_AT_BONE:
-        case sim::EffectType::ATTACHED_EMITTER:
         case sim::EffectType::LIGHT_PARTICLE:
         case sim::EffectType::LIGHT_PARTICLE_INTEL:
             if (particles_ && particles_->claims(fx_ptr->id)) continue;

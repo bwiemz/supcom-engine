@@ -16,6 +16,7 @@
 #include "render_probe.hpp"
 
 #include "renderer/army_colors.hpp"
+#include "renderer/beam_renderer.hpp"
 #include "renderer/dds_decode.hpp"
 #include "renderer/dds_parser.hpp"
 #include "renderer/renderer.hpp"
@@ -1128,6 +1129,104 @@ void test_strategic_icons(TestContext& ctx) {
                 fmt::format("Test 33b: so in a cartographic main view ({}): {} lit around twice "
                             "its point, {} around the point itself",
                             big.cartographic_main(), lit, lit_1x));
+    }
+
+    {
+        const Spot at{sx + 48, sz + 40};
+        const sim::EntityId cyclone =
+            spawn_unit(ctx, "__osc_ic_cyclone", "uea0102", "ARMY_1", at, 20.0f);
+        (void)shots.shoot(*ctx.sim.terrain(), at.x, at.z, 300.0f);
+        (void)next();
+        shots.redraw_until_loaded(&selection);
+        f = drawn(r);
+        std::unordered_set<u32> exhaust;
+        for (const sim::EffectRecord& fx : seen.cur().effects) {
+            if (fx.entity_id == cyclone && fx.type == sim::EffectType::ATTACHED_EMITTER) {
+                exhaust.insert(fx.id);
+            }
+        }
+        const auto taken = std::count_if(exhaust.begin(), exhaust.end(),
+                                         [&](u32 id) { return r.beam_renderer().drew_effect(id); });
+        const auto point = [&]() -> std::optional<std::array<f32, 2>> {
+            const sim::EntityRecord* e = seen.cur().find(cyclone);
+            return e ? screen_of(r, e->position) : std::nullopt;
+        };
+        const auto marked = [&](const Frame& frame) {
+            const auto p = point();
+            return !p || quad_at(frame.overlay, (*p)[0], (*p)[1], 4.0f, 4.0f) != nullptr;
+        };
+        const bool marked_out = marked(f);
+
+        const auto file = ctx.vfs.read_file(icon_texture(ctx, "uea0102", "rest"));
+        const auto dds = file ? renderer::parse_dds(*file) : std::nullopt;
+        std::vector<u8> texels;
+        if (dds && dds->format == VK_FORMAT_BC3_UNORM_BLOCK && !dds->mips.empty()) {
+            texels = renderer::decode_bc3_to_rgba(reinterpret_cast<const u8*>(dds->mips[0].data),
+                                                  dds->width, dds->height);
+        }
+        const ImageRGBA8 image = shots.grab(&selection);
+        const auto icon = icons_at(f, cyclone);
+        const auto p = point();
+        const auto tint = army_tint(0);
+        int compared = 0;
+        int differ = 0;
+        if (p && !icon.empty() && !texels.empty() && image.width > 0) {
+            const Quad& q = f.icons[icon.front()];
+            const auto left = static_cast<i32>(q.x - q.w * 0.5f);
+            const auto top = static_cast<i32>(q.y - q.h * 0.5f);
+            const auto cx = static_cast<i32>(std::floor((*p)[0]));
+            const auto cy = static_cast<i32>(std::floor((*p)[1]));
+            for (i32 y = cy - 3; y <= cy + 3; ++y) {
+                for (i32 x = cx - 3; x <= cx + 3; ++x) {
+                    const i32 u = x - left;
+                    const i32 v = y - top;
+                    if (u < 0 || v < 0 || u >= static_cast<i32>(dds->width) ||
+                        v >= static_cast<i32>(dds->height) || x < 0 || y < 0 ||
+                        x >= static_cast<i32>(image.width) || y >= static_cast<i32>(image.height)) {
+                        continue;
+                    }
+                    const u8* texel =
+                        &texels[(static_cast<size_t>(v) * dds->width + static_cast<size_t>(u)) * 4];
+                    if (texel[3] != 255) {
+                        continue;
+                    }
+                    std::array<f32, 3> want{};
+                    f32 off_grey = 0.0f;
+                    for (size_t c = 0; c < 3; ++c) {
+                        want[c] = static_cast<f32>(texel[c]) / 255.0f;
+                        off_grey += (want[c] - 0.5f) * (want[c] - 0.5f);
+                    }
+                    if (off_grey < 0.25f) {
+                        want = tint;
+                    }
+                    const u8* px = &image.pixels[(static_cast<size_t>(y) * image.width +
+                                                  static_cast<size_t>(x)) *
+                                                 4];
+                    bool same = true;
+                    for (size_t c = 0; c < 3; ++c) {
+                        same = same && std::abs(static_cast<f32>(px[c]) - want[c] * 255.0f) <= 3.0f;
+                    }
+                    ++compared;
+                    differ += same ? 0 : 1;
+                }
+            }
+        }
+
+        r.camera().set_eye_distance(60.0f);
+        (void)next();
+        shots.redraw_until_loaded(&selection);
+        const bool marked_in = marked(drawn(r));
+        const auto& drawn_beams = r.beam_renderer().drawn();
+        const auto beams = std::count_if(
+            drawn_beams.begin(), drawn_beams.end(),
+            [&](const renderer::BeamRenderer::Drawn& b) { return exhaust.count(b.effect_id) > 0; });
+        t.check(exhaust.size() == 2 && taken == 2 && beams == 2 && compared > 0 && differ == 0 &&
+                    !marked_out && !marked_in,
+                fmt::format("Test 39: the interceptor's {} exhaust beams (2), the beam renderer's "
+                            "from 300 ({}) and drawn from 60 ({}): {} of the {} pixels around "
+                            "its point not as StrategicIconPS draws its icon's texels; an "
+                            "overlay mark there from 300 {}, from 60 {}",
+                            exhaust.size(), taken, beams, differ, compared, marked_out, marked_in));
     }
 
     spdlog::info("Strategic icon test: {}/{} passed", t.pass, t.pass + t.fail);
