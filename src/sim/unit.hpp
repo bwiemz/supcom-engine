@@ -3294,7 +3294,7 @@ private:
     /// CAiTarget::GetTargetPosGun for an attack's target, while it has one.
     std::optional<Vector3> attack_aim(const UnitCommand& cmd, const SimContext& ctx) const;
     /// The attack task's back-off from a target too close (TaskTick's Starting state).
-    void back_off(UnitCommand& cmd, const Entity& target, SimContext& ctx);
+    void back_off(UnitCommand& cmd, const Vector3& at, SimContext& ctx);
     /// CUnitAttackTargetTask::SetWeaponGoal
     void set_weapon_goal(const Weapon& weapon, f32 x, f32 z, f32 y, SimContext& ctx);
     bool attack_completes(UnitCommand& cmd, bool taken, SimContext& ctx);
