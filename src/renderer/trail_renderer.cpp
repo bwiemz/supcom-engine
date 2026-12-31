@@ -332,11 +332,8 @@ void TrailRenderer::update(const sim::FrameView& view, const Camera& camera, con
         for (const auto& [k, v] : tex_cache_scratch_) {
             if (k == bp) return v;
         }
-        const auto get = [&tex_cache](const std::string& path) {
-            return path.empty() ? nullptr : tex_cache.get(path);
-        };
-        const std::pair<const GPUTexture*, const GPUTexture*> res{get(bp->ramp_texture),
-                                                                  get(bp->repeat_texture)};
+        const std::pair<const GPUTexture*, const GPUTexture*> res{
+            tex_cache.drawable(bp->ramp_texture), tex_cache.drawable(bp->repeat_texture)};
         tex_cache_scratch_.emplace_back(bp, res);
         return res;
     };
@@ -356,7 +353,9 @@ void TrailRenderer::update(const sim::FrameView& view, const Camera& camera, con
             }
         }
         const auto [ramp, repeat] = lookup_textures(s.bp);
-        if (!ramp || !repeat) continue; // loading, or not there
+        if (!ramp || !repeat) {
+            continue;
+        }
 
         // PackTrailSegmentQuadVertices / TrailVS: each end pushed Size along
         // ±cross(view axis, its tangent); the negated side has V 1.

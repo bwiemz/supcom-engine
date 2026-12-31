@@ -47,10 +47,6 @@ public:
 
     u32 draw_count() const { return draw_count_; }
 
-    static constexpr u32 MAX_PARTICLES = ParticleSystem::MAX_PARTICLES;
-    static constexpr u32 FRAMES_IN_FLIGHT = 2;
-
-private:
     struct Group {
         bool under_water = false;
         i32 blendmode = 0;
@@ -58,6 +54,12 @@ private:
         VkDescriptorSet texture = VK_NULL_HANDLE, ramp = VK_NULL_HANDLE;
         u32 offset = 0, count = 0;
     };
+    const std::vector<Group>& groups() const { return groups_; }
+
+    static constexpr u32 MAX_PARTICLES = ParticleSystem::MAX_PARTICLES;
+    static constexpr u32 FRAMES_IN_FLIGHT = 2;
+
+private:
 
     std::array<VkPipeline, 5> pipelines_{};
     VkPipeline light_pipeline_ = VK_NULL_HANDLE;

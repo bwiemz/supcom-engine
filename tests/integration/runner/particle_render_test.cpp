@@ -20,8 +20,10 @@
 #include "tick_until.hpp"
 
 #include "renderer/effect_blueprint_file.hpp"
+#include "renderer/particle_renderer.hpp"
 #include "renderer/particle_system.hpp"
 #include "renderer/renderer.hpp"
+#include "renderer/texture_cache.hpp"
 #include "sim/entity.hpp"
 #include "sim/sim_state.hpp"
 #include "sim/unit.hpp"
@@ -106,15 +108,15 @@ void test_particle_render(TestContext& ctx) {
     // The test's emitters: seen or not (EmitIfVisible false) unless said,
     // emitting at their tick's start, no water, textures white unless said.
     const auto emitter_bp = [&](const char* file, const std::string& body,
-                                const char* ramp = "white") {
+                                const char* ramp = "white", const char* texture = "white") {
         std::ofstream(dir / file) << fmt::format(
             "EmitterBlueprint {{\n"
             "    Lifetime = -1, Repeattime = 10, LODCutoff = 500,\n"
             "    EmitIfVisible = false, InterpolateEmission = false, SnapToWaterline = false,\n"
             "    LocalVelocity = false,\n"
-            "    Texture = '{0}/white.dds', RampTexture = '{0}/{1}.dds',\n"
+            "    Texture = '{0}/{3}.dds', RampTexture = '{0}/{1}.dds',\n"
             "{2}}}\n",
-            kRoot, ramp, body);
+            kRoot, ramp, body, texture);
     };
     emitter_bp("count.bp", curve("EmitRateCurve", 3) + curve("LifetimeCurve", 4));
     emitter_bp("life.bp", curve("EmitRateCurve", 3) + curve("LifetimeCurve", 10));
@@ -170,6 +172,7 @@ void test_particle_render(TestContext& ctx) {
     emitter_bp("mod.bp", "    Blendmode = 1,\n" + big);
     emitter_bp("under.bp", "    Blendmode = 3, SortOrder = -102,\n" + big, "red");
     emitter_bp("over.bp", "    Blendmode = 3,\n" + big, "red");
+    emitter_bp("unloaded.bp", "    Blendmode = 3,\n" + big, "no_such", "no_such");
     emitter_bp("lowoff.bp", "    LowFidelity = false,\n" + curve("EmitRateCurve", 1) +
                                 curve("LifetimeCurve", 20));
     ctx.vfs.mount(kRoot, std::make_unique<vfs::DirectoryMount>(dir));
@@ -749,6 +752,25 @@ void test_particle_render(TestContext& ctx) {
                 fmt::format("Test 15: a light flat where made {} ({} particles), through the "
                             "ground adds {:+.2f}; after its lifetime gone {}, {:+.2f}",
                             flat, ps.size(), added, gone, left));
+    }
+
+    {
+        look_at(q0.x, q0.z, 60.0f);
+        const u32 fx = make("__osc_pt_unloaded", "AtEntity", "__osc_pt_q", bp("unloaded.bp"));
+        step();
+        shots.redraw_until_loaded();
+        const renderer::GPUTexture* fallback =
+            r.texture_cache().get("/textures/engine/b_fails_to_load.dds");
+        const auto& runs = r.particle_renderer().groups();
+        const bool fell_back =
+            fallback && std::any_of(runs.begin(), runs.end(), [&](const auto& run) {
+                return run.texture == fallback->descriptor_set &&
+                       run.ramp == fallback->descriptor_set;
+            });
+        t.check(!particles_of(r, fx).empty() && fell_back,
+                fmt::format("Test 16: an emitter whose textures don't load ({} particles) draws "
+                            "with b_fails_to_load.dds: {}",
+                            particles_of(r, fx).size(), fell_back));
     }
 
     spdlog::info("Particle test: {}/{} passed", t.pass, t.pass + t.fail);

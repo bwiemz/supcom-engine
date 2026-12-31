@@ -275,8 +275,10 @@ void BeamRenderer::update(const sim::FrameView& view, const Camera& camera,
                                       bp->lod_cutoff * lod_cutoff_scale_) {
             return;
         }
-        const GPUTexture* tex = bp->texture.empty() ? nullptr : tex_cache.get(bp->texture);
-        if (!tex) return; // loading, or not there
+        const GPUTexture* tex = tex_cache.drawable(bp->texture);
+        if (!tex) {
+            return;
+        }
 
         // EmitInterpolatedBeamQuadVertices / BeamVS: the axis from end to
         // start, the strip pushed Thickness each way across it and the view;
