@@ -124,22 +124,18 @@ MeshVertexInput mesh_vertex_input() {
 }
 } // namespace
 
-void Renderer::on_scroll(f64 y_offset) {
-    // A wheel notch over the world zooms about the cursor (CUIWorldView's
-    // HandleEvent): the pivot, then CameraZoom, of the view under it. Not
-    // while FlushEvents drops the queued input.
-    if (!window_ || flushing_input_) {
-        return;
+void Renderer::on_scroll(f64 x_offset, f64 y_offset) {
+    i32 mods = 0;
+    if (is_key_pressed(GLFW_KEY_LEFT_SHIFT) || is_key_pressed(GLFW_KEY_RIGHT_SHIFT)) {
+        mods |= GLFW_MOD_SHIFT;
     }
-    f64 mx = 0;
-    f64 my = 0;
-    mouse_position(mx, my);
-    const SceneView v = view_at(static_cast<f32>(mx), static_cast<f32>(my));
-    if (!v.camera->accepts_mouse()) {
-        return;
+    if (is_key_pressed(GLFW_KEY_LEFT_CONTROL) || is_key_pressed(GLFW_KEY_RIGHT_CONTROL)) {
+        mods |= GLFW_MOD_CONTROL;
     }
-    v.camera->set_pivot(static_cast<f32>(mx) - v.x, static_cast<f32>(my) - v.y);
-    v.camera->zoom(static_cast<f32>(y_offset));
+    if (is_key_pressed(GLFW_KEY_LEFT_ALT) || is_key_pressed(GLFW_KEY_RIGHT_ALT)) {
+        mods |= GLFW_MOD_ALT;
+    }
+    ui_dispatch_.on_scroll(x_offset, y_offset, mods);
 }
 
 bool Renderer::init(u32 width, u32 height, const std::string& title,
@@ -244,8 +240,10 @@ bool Renderer::create_window(u32 width, u32 height, const std::string& title, bo
     });
 
     glfwSetWindowUserPointer(window_.get(), this);
-    glfwSetScrollCallback(window_.get(), [](GLFWwindow* w, double, double y_offset) {
-        if (auto* r = static_cast<Renderer*>(glfwGetWindowUserPointer(w))) r->on_scroll(y_offset);
+    glfwSetScrollCallback(window_.get(), [](GLFWwindow* w, double x_offset, double y_offset) {
+        if (auto* r = static_cast<Renderer*>(glfwGetWindowUserPointer(w))) {
+            r->on_scroll(x_offset, y_offset);
+        }
     });
     glfwSetKeyCallback(window_.get(), [](GLFWwindow* w, int key, int, int action, int mods) {
         if (auto* r = static_cast<Renderer*>(glfwGetWindowUserPointer(w)))
@@ -2794,10 +2792,6 @@ std::vector<SceneView> Renderer::drawn_views() const {
     return views;
 }
 
-SceneView Renderer::view_at(f32 x, f32 y) const {
-    return view_under(drawn_views(), x, y);
-}
-
 SceneView Renderer::view_of(const Camera* camera) const {
     const std::vector<SceneView> views = drawn_views();
     for (const SceneView& v : views) {
@@ -5172,9 +5166,7 @@ bool Renderer::is_mouse_pressed(int glfw_button) const {
 
 void Renderer::flush_events() {
     if (window_) {
-        flushing_input_ = true;
         glfwPollEvents();
-        flushing_input_ = false;
     }
     ui_dispatch_.drop_pending_events();
 }

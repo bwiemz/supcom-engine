@@ -79,9 +79,11 @@ std::optional<MouseStep> parse_mouse_step(std::string_view text) {
     if (when.empty() || ec != std::errc{} || end != when.data() + when.size()) {
         return std::nullopt;
     }
-    if (w[1] == "move") {
+    if (w[1] == "move" || w[1] == "wheel") {
         std::string_view where = w[2];
-        if (!where.empty() && where.front() == 'w') {
+        if (w[1] == "wheel") {
+            step.verb = MouseStep::Verb::Wheel;
+        } else if (!where.empty() && where.front() == 'w') {
             step.world = true;
             where.remove_prefix(1);
         }
@@ -126,6 +128,12 @@ void ScriptedMouse::frame(std::optional<u32> tick, const MouseSink& sink) {
 }
 
 bool ScriptedMouse::deliver(const MouseStep& step, const MouseSink& sink) {
+    if (step.verb == MouseStep::Verb::Wheel) {
+        if (sink.wheel) {
+            sink.wheel(step.x, step.y, pointer_.mods);
+        }
+        return true;
+    }
     if (step.verb == MouseStep::Verb::Move) {
         std::array<f64, 2> at{step.x, step.y};
         if (step.world) {

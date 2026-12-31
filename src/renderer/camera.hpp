@@ -123,6 +123,7 @@ public:
         pivot_x_ = screen_x;
         pivot_y_ = screen_y;
     }
+    std::array<f32, 2> pivot() const { return {pivot_x_, pivot_y_}; }
     /// CameraPan: a drag of (dx, dy) pixels across the ground, from a place
     /// (TargetNothing).
     void pan(f32 dx, f32 dy);
@@ -299,8 +300,6 @@ public:
     /// control.
     void set_mouse_enabled(bool enabled) { mouse_enabled_ = enabled; }
     bool input_enabled() const { return input_enabled_; }
-    /// Whether the mouse is the world view's now (the wheel's zoom).
-    bool accepts_mouse() const { return input_enabled_ && mouse_enabled_; }
 
     // --- The view (UpdateCoords) ---
     void eye_position(f32& out_x, f32& out_y, f32& out_z) const;
