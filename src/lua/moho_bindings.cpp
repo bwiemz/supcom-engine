@@ -2201,9 +2201,76 @@ void push_unit_for_ui(lua_State* L, sim::Entity* entity) {
     push_user_unit(L, entity->entity_id(), entity->army());
 }
 
+namespace {
+
+constexpr const char* kUiUnitsKey = "__osc_ui_units";
+constexpr const char* kUiUnitsGenerationKey = "__osc_ui_units_generation";
+constexpr const char* kUiUnitsTickKey = "__osc_ui_units_tick";
+
+lua_Number registry_number(lua_State* L, const char* key) {
+    lua_pushstring(L, key);
+    lua_rawget(L, LUA_REGISTRYINDEX);
+    const lua_Number value = lua_isnumber(L, -1) ? lua_tonumber(L, -1) : -1;
+    lua_pop(L, 1);
+    return value;
+}
+
+void set_registry_number(lua_State* L, const char* key, lua_Number value) {
+    lua_pushstring(L, key);
+    lua_pushnumber(L, value);
+    lua_rawset(L, LUA_REGISTRYINDEX);
+}
+
+/// The session's unit objects by id, as Moho's UserUnit keeps one Lua object: pushed, and its
+/// stack index returned. Those of units gone from the sim are dropped once a tick.
+int push_ui_units(lua_State* L) {
+    const auto generation = static_cast<lua_Number>(sim::SimState::sim_generation());
+    lua_pushstring(L, kUiUnitsKey);
+    lua_rawget(L, LUA_REGISTRYINDEX);
+    if (!lua_istable(L, -1) || registry_number(L, kUiUnitsGenerationKey) != generation) {
+        lua_pop(L, 1);
+        lua_newtable(L);
+        lua_pushstring(L, kUiUnitsKey);
+        lua_pushvalue(L, -2);
+        lua_rawset(L, LUA_REGISTRYINDEX);
+        set_registry_number(L, kUiUnitsGenerationKey, generation);
+    }
+    const int units = lua_gettop(L);
+    const auto* sim = get_sim(L);
+    const auto tick = sim ? static_cast<lua_Number>(sim->tick_count()) : -1;
+    if (!sim || sim->ticking_elsewhere() || registry_number(L, kUiUnitsTickKey) == tick) {
+        return units;
+    }
+    set_registry_number(L, kUiUnitsTickKey, tick);
+    lua_pushnil(L);
+    while (lua_next(L, units) != 0) {
+        lua_pop(L, 1);
+        const sim::EntityId id = sim::to_entity_key(L, -1);
+        if (!sim->entity_registry().find(id) && !sim->find_blip(id)) {
+            lua_pushvalue(L, -1);
+            lua_pushnil(L);
+            lua_rawset(L, units);
+        }
+    }
+    return units;
+}
+
+} // namespace
+
 void push_user_unit(lua_State* L, sim::EntityId id, i32 army) {
+    const int units = push_ui_units(L);
+    sim::push_entity_key(L, id);
+    lua_rawget(L, units);
+    if (lua_istable(L, -1)) {
+        lua_remove(L, units);
+        return;
+    }
+    lua_pop(L, 1);
     lua_newtable(L);
     int tbl = lua_gettop(L);
+    sim::push_entity_key(L, id);
+    lua_pushvalue(L, tbl);
+    lua_rawset(L, units);
 
     // A handle by id, never a raw pointer: UI scripts keep these across
     // beats (avatars, idle lists, selections), and check_entity resolves the
@@ -2249,6 +2316,7 @@ void push_user_unit(lua_State* L, sim::EntityId id, i32 army) {
         lua_rawset(L, LUA_REGISTRYINDEX);
     }
     lua_setmetatable(L, tbl);
+    lua_remove(L, units);
 }
 
 

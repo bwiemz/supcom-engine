@@ -32,7 +32,7 @@ inline Cost requested(sim::SimState& sim, sim::EntityId id) {
     lua::register_moho_bindings(ui, sim);
     lua::register_user_bindings(ui);
     renderer::InputHandler input;
-    input.set_selected({id});
+    input.set_hovered(id);
     lua_State* L = ui.raw();
     lua_pushstring(L, "__osc_input_handler");
     lua_pushlightuserdata(L, &input);

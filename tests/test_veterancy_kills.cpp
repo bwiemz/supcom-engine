@@ -138,7 +138,7 @@ TEST_CASE("GetRolloverInfo reports the unit's KILLS", "[veterancy][ui]") {
     lua_pushlightuserdata(L, &input);
     lua_rawset(L, LUA_REGISTRYINDEX);
     REQUIRE(w.check("killer = CreateUnit('tank', 1, 0, 0, 0) killer:SetStat('KILLS', 4)"));
-    input.set_selected({w.unit("killer")->entity_id()});
+    input.set_hovered(w.unit("killer")->entity_id());
     CHECK(w.check("assert(GetRolloverInfo().kills == 4, 'kills ' .. GetRolloverInfo().kills)"));
 }
 
@@ -156,9 +156,9 @@ TEST_CASE("GetRolloverInfo reports the unit's fuel ratio, and -1 for a unit with
         plane:SetFuelRatio(0.25)
         tank = CreateUnit('tank', 1, 5, 0, 0)
     )"));
-    input.set_selected({w.unit("plane")->entity_id()});
+    input.set_hovered(w.unit("plane")->entity_id());
     CHECK(w.check("assert(GetRolloverInfo().fuelRatio == 0.25, GetRolloverInfo().fuelRatio)"));
-    input.set_selected({w.unit("tank")->entity_id()});
+    input.set_hovered(w.unit("tank")->entity_id());
     CHECK(w.check("assert(GetRolloverInfo().fuelRatio == -1, GetRolloverInfo().fuelRatio)"));
 }
 
@@ -193,7 +193,7 @@ TEST_CASE("GetRolloverInfo of another army's unit tells only its army unseen, el
     };
     input.set_frame_view(osc::sim::FrameView(&snap, &snap, 1.0f));
     input.set_recon(&recon);
-    input.set_selected({id});
+    input.set_hovered(id);
 
     tick(0, 1);
     CHECK(w.check(R"(
@@ -250,7 +250,7 @@ TEST_CASE("GetRolloverInfo reports banked production without reclaim after a sta
     // Late script changes apply to the next banking step.
     economy.production_mass = 100.0;
     economy.production_energy = 200.0;
-    input.set_selected({producer->entity_id()});
+    input.set_hovered(producer->entity_id());
     CHECK(w.check("local e = GetRolloverInfo() assert(e.massProduced == 1, e.massProduced)"
                   " assert(e.energyProduced == 5, e.energyProduced)"));
 }
@@ -274,7 +274,7 @@ TEST_CASE("GetRolloverInfo leaves a unit's economy as it was", "[ui][economy]") 
     tank->manage_resources(w.sim.get_army(0));
     REQUIRE(tank->economy_quiet());
     for (const auto* u : {plain, tank}) {
-        input.set_selected({u->entity_id()});
+        input.set_hovered(u->entity_id());
         CHECK(w.check("assert(GetRolloverInfo().massRequested == 0)"));
     }
     CHECK_FALSE(plain->has_economy());
@@ -300,7 +300,7 @@ TEST_CASE("GetRolloverInfo reports whole units a second, as Moho's does", "[ui][
     REQUIRE(w.check("moho.unit_methods.SetConsumptionPerSecondMass(worker, 2.5) "
                     "moho.unit_methods.SetConsumptionPerSecondEnergy(worker, 30.75) "
                     "moho.unit_methods.SetConsumptionActive(worker, true)"));
-    input.set_selected({worker->entity_id()});
+    input.set_hovered(worker->entity_id());
     CHECK(w.check("local e = GetRolloverInfo()"
                   " assert(e.massConsumed == 1 and e.energyConsumed == 14, e.energyConsumed)"
                   " assert(e.massProduced == 0 and e.energyProduced == 9, e.energyProduced)"
@@ -322,7 +322,7 @@ TEST_CASE("On FAF's data GetRolloverInfo reports the float, as FAF's exe does", 
     // A T2 extractor's 6 beside storage, and a fraction of a unit
     worker->economy().produced_mass = 6.75;
     worker->economy().spent_energy = 14.4;
-    input.set_selected({worker->entity_id()});
+    input.set_hovered(worker->entity_id());
     CHECK(w.check("local e = GetRolloverInfo()"
                   " assert(e.massProduced == 6.75, e.massProduced)"
                   " assert(math.abs(e.energyConsumed - 14.4) < 1e-5, e.energyConsumed)"));

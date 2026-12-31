@@ -714,7 +714,7 @@ TEST_CASE("Each UserUnit method reads the unit's tick", "[userunit]") {
     // Another unit: this one's creator, the focus of its build, and the one
     // it guards.
     auto other = std::make_unique<osc::sim::Unit>();
-    other->set_army(1);
+    other->set_army(0);
     const osc::sim::EntityId other_id = w.sim.entity_registry().register_entity(std::move(other));
     u.set_creator_id(other_id);
     u.set_build_target_id(other_id);
@@ -772,7 +772,7 @@ TEST_CASE("Each UserUnit method reads the unit's tick", "[userunit]") {
         expect('HasUnloadCommandQueuedUp', u:HasUnloadCommandQueuedUp(), true)
         expect('GetFocus', u:GetFocus():GetEntityId(), ')" +
                                  std::to_string(osc::sim::EntityRegistry::moho_id(other_id)) + R"(')
-        expect('GetCreator', u:GetCreator():GetArmy(), 2)
+        expect('GetCreator', u:GetCreator():GetArmy(), 1)
         expect('GetGuardedEntity', u:GetGuardedEntity():GetEntityId(), ')" +
                                  std::to_string(osc::sim::EntityRegistry::moho_id(other_id)) + R"(')
         u:AddSelectionSet('1')
@@ -812,7 +812,7 @@ TEST_CASE("A guard fighting for its guard still guards, as a UI script sees it",
     UiWorld w;
     auto& u = w.unit();
     auto ward = std::make_unique<osc::sim::Unit>();
-    ward->set_army(1);
+    ward->set_army(0);
     const osc::sim::EntityId ward_id = w.sim.entity_registry().register_entity(std::move(ward));
     osc::sim::UnitCommand fight;
     fight.type = osc::sim::CommandType::Attack;
