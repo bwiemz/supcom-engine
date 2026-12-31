@@ -11,6 +11,7 @@
 #include "map/heightmap.hpp"
 #include "map/terrain.hpp"
 #include "renderer/input_handler.hpp"
+#include "renderer/recon_view.hpp"
 #include "sim/army_brain.hpp"
 #include "sim/manipulator.hpp"
 #include "sim/prop.hpp"
@@ -127,6 +128,28 @@ struct BlipWorld {
     EntityId blip(const Unit& u) const {
         const osc::sim::ReconBlip* b = sim.blip_of(u, 0);
         return b ? b->id : EntityId();
+    }
+
+    void sense(const Unit& u) {
+        for (int i = 0; i < 12 && !blip(u); ++i) {
+            sim.tick();
+        }
+        REQUIRE(blip(u));
+    }
+
+    osc::sim::Weapon& arm(osc::u8 layers) {
+        auto gun = std::make_unique<osc::sim::Weapon>();
+        gun->weapon_index = static_cast<osc::i32>(own->weapons().size());
+        gun->fire_target_layer_caps = layers;
+        osc::sim::Weapon& armed = *gun;
+        own->add_weapon(std::move(gun));
+        return armed;
+    }
+
+    void aim(osc::sim::Weapon& gun, const Unit* target) {
+        const osc::sim::Weapon::TargetMark previous = gun.target_mark();
+        gun.set_target_entity(target ? target->entity_id() : EntityId());
+        gun.script_target_changed(*own, sim.entity_registry(), nullptr, previous, &sim);
     }
 
     void focus(int army) {
@@ -305,9 +328,7 @@ TEST_CASE("GetRolloverInfo of the player's unit: its custom name, and what it wo
     if (what == "named") {
         w.own->set_custom_name("Bob");
     } else if (what == "target") {
-        auto gun = std::make_unique<osc::sim::Weapon>();
-        gun->set_target_entity(w.foe->entity_id());
-        w.own->add_weapon(std::move(gun));
+        w.aim(w.arm(0xFF), w.foe);
     } else if (what == "build" || what == "upgrade") {
         w.own->set_build_target_id(extra.entity_id());
         w.own->set_unit_state(osc::sim::UnitState::Upgrading, what == "upgrade");
@@ -440,4 +461,111 @@ TEST_CASE("A jammer's fake the player can't tell from real is under the cursor, 
     CHECK(osc::lua::blinky_box_unit(w.sim, w.blip(*w.foe)) == w.foe->entity_id());
     w.focus(2);
     CHECK(w.check("assert(GetUnitById(fake) == nil, 'its own army holds no fake of it')"));
+}
+
+TEST_CASE("GetRolloverInfo's focus is the target the player's unit took last, of the weapon that "
+          "names it",
+          "[ui][blip][rollover][weapons]") {
+    const bool air_last = GENERATE(true, false);
+    CAPTURE(air_last);
+    BlipWorld w;
+    const Unit& foe = *w.foe;
+    Unit& flier = w.add(2, "uea0102", 92.0f, 104.0f);
+    flier.set_layer(osc::sim::UnitLayer::Air);
+    w.sense(flier);
+    osc::sim::Weapon& gun = w.arm(osc::sim::layer_to_bit("Land"));
+    osc::sim::Weapon& aa = w.arm(0xFF);
+    if (air_last) {
+        w.aim(gun, &foe);
+        w.aim(aa, &flier);
+    } else {
+        w.aim(aa, &flier);
+        w.aim(gun, &foe);
+    }
+    const Unit& last = air_last ? flier : foe;
+    CHECK(w.own->target_blip_id() == w.blip(last));
+    w.input.set_hovered(w.own->entity_id());
+    const std::string focus =
+        "assert(GetRolloverInfo().focus.blueprintId == '" + last.blueprint_id() + "')";
+    CHECK(w.check(focus));
+
+    w.aim(aa, &foe);
+    CHECK(w.own->target_blip_id() == w.blip(last));
+    w.aim(aa, nullptr);
+    CHECK(w.check(focus));
+    w.aim(gun, nullptr);
+    CHECK_FALSE(w.own->target_blip_id());
+    CHECK(w.check("assert(GetRolloverInfo().focus == nil)"));
+}
+
+TEST_CASE("GetRolloverInfo's focus on a target gone out of sight is the structure as the player "
+          "saw it last, if it was ever seen",
+          "[ui][blip][rollover][recon]") {
+    const bool seen = GENERATE(true, false);
+    CAPTURE(seen);
+    BlipWorld w;
+    Unit& pd = w.add(2, "ueb2101", 95.0f, 104.0f);
+    w.sense(pd);
+    w.aim(w.arm(0xFF), &pd);
+    REQUIRE(w.own->target_blip_id() == w.blip(pd));
+
+    osc::sim::WorldSnapshot snap;
+    snap.armies.resize(3);
+    snap.sight.army = 0;
+    osc::sim::EntityRecord& record = snap.entities.emplace_back();
+    record.id = pd.entity_id();
+    record.army = 2;
+    record.is_unit = true;
+    record.blueprint_id = osc::InternedString("ueb2101");
+    record.position = pd.position();
+    record.health = 60.0f;
+    record.max_health = 100.0f;
+    osc::renderer::ReconView recon;
+    recon.set_focus_army(0);
+    for (const osc::u32 los : {seen ? 1u : 0u, 0u}) {
+        ++snap.tick;
+        snap.entities.front().los_now = los;
+        snap.entities.front().detected = 1;
+        recon.update(osc::sim::FrameView(&snap, &snap, 1.0f));
+    }
+    snap.entities.clear();
+    ++snap.tick;
+    recon.update(osc::sim::FrameView(&snap, &snap, 1.0f));
+    REQUIRE(recon.ghosts().size() == (seen ? 1u : 0u));
+    w.input.set_frame_view(osc::sim::FrameView(&snap, &snap, 1.0f));
+    w.input.set_recon(&recon);
+    w.sim.entity_registry().unregister_entity(pd.entity_id());
+
+    w.input.set_hovered(w.own->entity_id());
+    CHECK(w.check(seen ? "local f = GetRolloverInfo().focus"
+                         " assert(f.blueprintId == 'ueb2101' and f.health == 60"
+                         " and f.maxHealth == 100)"
+                       : "assert(GetRolloverInfo().focus.blueprintId == 'unknown')"));
+}
+
+TEST_CASE("A capture's target is its unit's target, as the blip its order names, until it ends",
+          "[ui][blip][rollover][capture]") {
+    const bool named = GENERATE(true, false);
+    CAPTURE(named);
+    BlipWorld w;
+    Unit& prize = w.add(2, "uel0201", 101.0f, 100.0f);
+    w.sense(prize);
+    w.own->set_build_rate(10.0f);
+    osc::sim::UnitCommand capture;
+    capture.type = osc::sim::CommandType::Capture;
+    capture.target_id = prize.entity_id();
+    capture.target_pos = prize.position();
+    capture.blip = named ? w.blip(prize) : EntityId();
+    w.own->push_command(capture, true);
+    for (int i = 0; i < 5 && !w.own->is_capturing(); ++i) {
+        w.sim.tick();
+    }
+    REQUIRE(w.own->is_capturing());
+    CHECK(w.own->target_blip_id() == capture.blip);
+    w.input.set_hovered(w.own->entity_id());
+    CHECK(w.check(named ? "assert(GetRolloverInfo().focus.blueprintId == 'uel0201')"
+                        : "assert(GetRolloverInfo().focus == nil)"));
+
+    w.own->stop_capturing(w.sim_lua.raw(), w.sim.entity_registry());
+    CHECK_FALSE(w.own->target_blip_id());
 }

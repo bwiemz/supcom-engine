@@ -590,10 +590,45 @@ void Weapon::fire_step(Unit& owner, EntityRegistry& registry, lua_State* L, cons
     }
 }
 
+void Weapon::keep_target_blip(Unit& owner, const EntityRegistry& registry, const SimState* sim) {
+    const TargetMark mark = target_mark();
+    if (mark == blip_lane_mark) {
+        return;
+    }
+    blip_lane_mark = mark;
+    const Entity* target = target_entity_id ? registry.find(target_entity_id) : nullptr;
+    const Weapon* names = nullptr;
+    for (const auto& weapon : owner.weapons()) {
+        const bool attacks =
+            !weapon->dummy &&
+            (target ? weapon->can_attack(*target, sim)
+                    : has_ground_target &&
+                          weapon->can_attack_ground(ground_target, sim ? sim->terrain() : nullptr));
+        if (attacks) {
+            names = weapon.get();
+            break;
+        }
+    }
+    if (!names) {
+        names = primary_weapon(owner);
+    }
+    if (names != this) {
+        return;
+    }
+    EntityId blip = target_blip;
+    if (!blip && target && target->is_unit() && sim && owner.army() >= 0) {
+        const ReconBlip* held =
+            sim->blip_of(static_cast<const Unit&>(*target), static_cast<u32>(owner.army()));
+        blip = held ? held->id : EntityId();
+    }
+    owner.set_target_blip_id(blip);
+}
+
 void Weapon::acquire_step(Unit& owner, EntityRegistry& registry, lua_State* L, const SimState* sim,
                           const Entity*& cached_target, EntityId& cached_target_id) {
     // What changed its target since its last step (its fire step, an order) changes the lists.
     sync_shooter(owner, registry);
+    keep_target_blip(owner, registry, sim);
     // Moho's CAcquireTargetTask forgets the targets ReTargetOnMiss gave up on a tick its unit
     // moved, ahead of its weapon's own checks
     if (!blacklist.empty() && owner.moved_last_tick() && !unpack_search_paused(owner)) {
@@ -621,6 +656,7 @@ void Weapon::acquire_step(Unit& owner, EntityRegistry& registry, lua_State* L, c
             target_entity_id = EntityId();
             target_blip = EntityId();
             target_held = true;
+            blip_lane_mark = target_mark();
             cached_target_id = EntityId{};
             cached_target = nullptr;
         }
@@ -628,6 +664,7 @@ void Weapon::acquire_step(Unit& owner, EntityRegistry& registry, lua_State* L, c
     const TargetMark previous = target_mark();
     update_targeting(owner, registry, sim);
     sync_shooter(owner, registry);
+    keep_target_blip(owner, registry, sim);
     // A change to a new target ages them (Moho's UnitWeapon::SetTarget)
     if (!blacklist.empty() && !(target_mark() == previous) && (has_target() || target_held)) {
         age_blacklist(registry);
@@ -810,11 +847,12 @@ bool Weapon::blacklisted(EntityId id) const {
 }
 
 void Weapon::script_target_changed(Unit& owner, EntityRegistry& registry, lua_State* L,
-                                   const TargetMark& previous) {
+                                   const TargetMark& previous, const SimState* sim) {
     if (target_mark() == previous) {
         return;
     }
     sync_shooter(owner, registry);
+    keep_target_blip(owner, registry, sim);
     if (!blacklist.empty() && (has_target() || target_held)) {
         age_blacklist(registry);
     }

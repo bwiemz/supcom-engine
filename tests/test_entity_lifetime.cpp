@@ -756,6 +756,7 @@ TEST_CASE("Unit hot/cold lazy sidecars and pooled Projectiles round-trip through
     auto u_full = std::make_unique<Unit>();
     u_full->set_army(0);
     u_full->set_position({24.0f, 0.0f, 24.0f});
+    u_full->set_target_blip_id(def_id);
     u_full->set_armor_type("Commander");
     u_full->add_category("MOBILE");
     u_full->add_category("TECH3");
@@ -772,6 +773,8 @@ TEST_CASE("Unit hot/cold lazy sidecars and pooled Projectiles round-trip through
         launcher->counted_projectile = true;
         launcher->nuke_weapon = true;
         launcher->max_projectile_storage = 3;
+        launcher->blip_lane_mark.entity = def_id;
+        launcher->blip_lane_mark.held = true;
         u_full->add_weapon(std::move(launcher));
     }
     u_full->give_nuke_silo_ammo(2);
@@ -886,6 +889,10 @@ TEST_CASE("Unit hot/cold lazy sidecars and pooled Projectiles round-trip through
     CHECK(r_full->air_dv().z == -2.0f);
     CHECK(r_full->air_facing().x == 1.0f);
     CHECK(r_full->recoil_impulse().x != 0.0f);
+    CHECK(r_full->target_blip_id() == def_id);
+    REQUIRE(r_full->weapon_count() == 1);
+    CHECK(r_full->weapons().front()->blip_lane_mark.entity == def_id);
+    CHECK(r_full->weapons().front()->blip_lane_mark.held);
 
     // Restored projectiles are pool-backed and preserve all fields.
     CHECK(restored.entity_registry().projectile_pool().live_count() == 4);

@@ -2342,6 +2342,9 @@ public:
     /// Moho's focus entity where focus_id() has none: what a reclaim or a script made it.
     EntityId focus_entity_id() const { return focus_entity_id_; }
     void set_focus_entity_id(EntityId id) { focus_entity_id_ = id; }
+    /// Moho's TargetBlipEntityRef: the recon blip its weapons or its capture were last set on.
+    EntityId target_blip_id() const { return target_blip_id_; }
+    void set_target_blip_id(EntityId id) { target_blip_id_ = id; }
 
     /// Dead: Moho's Kill hands the death to the unit's script, whose death
     /// thread plays it out (animation, death weapon, wreck) and destroys the
@@ -4090,6 +4093,7 @@ private:
     InternedString armor_type_{"Default"};
     std::array<f32, kUnitIntelCount> intel_radii_{};
     EntityId focus_entity_id_{};
+    EntityId target_blip_id_{};
     EntityId shield_entity_id_{}; // entity ID of shield (set by _c_CreateShield)
     EntityId last_attacker_id_{};
     EntityId creator_id_{};

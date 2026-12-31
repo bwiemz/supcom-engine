@@ -501,10 +501,13 @@ public:
     TargetMark target_mark() const {
         return {target_entity_id, has_ground_target, ground_target, target_held, target_blip};
     }
+    TargetMark blip_lane_mark;
+    /// Moho's MaintainTargetBlip, once its target has changed (UnitWeapon::SetTarget).
+    void keep_target_blip(Unit& owner, const EntityRegistry& registry, const SimState* sim);
     /// After a script's UnitWeapon::SetTarget (SetTargetEntity, SetTargetGround, ResetTarget,
     /// TransferTarget): its unit's place among the shooters, and its script's event.
     void script_target_changed(Unit& owner, EntityRegistry& registry, lua_State* L,
-                               const TargetMark& previous);
+                               const TargetMark& previous, const SimState* sim);
 
 private:
     void update_targeting(Unit& owner, EntityRegistry& registry, const SimState* sim);
