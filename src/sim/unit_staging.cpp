@@ -105,6 +105,9 @@ bool Unit::is_staging_platform() const {
 bool Unit::docks_at(EntityId platform_id) const {
     if (command_queue_.empty()) return false;
     const UnitCommand& head = command_queue_.front();
+    if (head.type == CommandType::AssistCommander) {
+        return head.assigned_id == platform_id && head.pod_phase == PodPhase::Starting;
+    }
     return refuels(head) && head.target_id == platform_id && head.dock_phase == DockPhase::Approach;
 }
 

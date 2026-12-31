@@ -81,6 +81,8 @@ bool bomb_release_ok(const Vector3& position, const Vector3& forward, const Vect
 /// each tick by its spin.
 Vector3 predict_ahead(const Entity& target, f32 seconds);
 
+const Vector3& velocity_now(const Unit& unit);
+
 /// A winged aircraft attacking `target` this tick: its tactics, the velocity
 /// they ask (ComputeAirCombatTactics), and the air controller toward it as
 /// in any flight (ComputeAirControl, CalcWingedOrientation in its combat
@@ -119,6 +121,7 @@ struct AirMove {
     bool top_speed = false;
     bool landing = false;
     bool winged = false; ///< a hovering one's winged flight on guard
+    bool held = false;
 };
 
 /// One tick of Moho's CalcMoveAir out of combat; whether it met the ground (ground_collision).

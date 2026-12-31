@@ -135,6 +135,7 @@ enum class MotionType : u8 {
 /// so bit iteration via std::countr_zero matches std::sort order in sim_checksum.cpp.
 enum class UnitState : u8 {
     AssistMoving = 0,
+    AssistingCommander,
     Attached,
     Attacking,
     BeingBuilt,
@@ -186,6 +187,7 @@ static_assert(kUnitStateCount <= 64, "UnitState bitmask must fit in u64");
 
 inline constexpr std::array<std::string_view, kUnitStateCount> kUnitStateNames = {
     "AssistMoving",
+    "AssistingCommander",
     "Attached",
     "Attacking",
     "BeingBuilt",
@@ -647,13 +649,14 @@ struct CircleAround {
 /// The flight an aircraft's orders leave for its motion step: Moho's
 /// CalcMoveAir flies what the tasks set.
 struct AirCourse {
-    enum class Kind : u8 { None, Run, Circle, Winged, Hold, HoverLow, Settle };
+    enum class Kind : u8 { None, Run, Circle, Winged, Hold, HoverLow, Settle, Dock };
     Kind kind = Kind::None;
     EntityId target_id{};
     Vector3 at{};
     f32 altitude = 0.0f;
     f32 heading = 0.0f;
     CircleAround around{};
+    Vector3 facing{};
 };
 
 /// A blueprint's Economy.BuildTime, BuildCostMass and BuildCostEnergy (0
@@ -910,6 +913,13 @@ public:
     /// Its build is help to an unfinished unit, which Moho's CUnitRepairTask
     /// runs: Repairing, not Building.
     bool build_repairs() const { return build_target_id_ && build_repairs_; }
+    /// UNITSTATE_Building.
+    bool building_state() const {
+        return (is_building() && !build_repairs()) || (awaits_rebuild() && !upgrades()) ||
+               (!command_queue_.empty() &&
+                command_queue_.front().type == CommandType::BuildMobile &&
+                command_queue_.front().building);
+    }
     /// This factory's build came from the queue of a factory it guards
     /// (M206h): the guard order runs it, and cancels it when it ends.
     bool factory_assist_build() const { return factory_assist_build_; }
@@ -2530,6 +2540,9 @@ public:
     i32 docking_slots() const { return docking_slots_; }
     /// An air or pod staging platform (Moho's TransportIsAirStagingPlatform).
     bool is_staging_platform() const;
+    /// Unit::mIsNotPod, negated.
+    bool is_pod() const;
+    const UnitCommand* pod_assist_order() const;
     /// Whether the unit's head order is a refuel at that platform that holds
     /// a slot there (M206r): the platform keeps the slot while it comes.
     bool docks_at(EntityId platform_id) const;
@@ -3623,6 +3636,22 @@ private:
     bool settle_over(const Vector3& at, f32 heading, bool& glided, SimContext& ctx,
                      std::optional<f32> facing_cos = std::nullopt);
     void settle_step(const Vector3& at, f32 heading, f64 dt, const map::Terrain* terrain);
+    /// CUnitPodAssist::CUnitPodAssist.
+    void begin_pod_assist(UnitCommand& cmd, SimContext& ctx);
+    /// CUnitPodAssist::Execute.
+    OrderStep order_pod_assist(UnitCommand& cmd, SimContext& ctx);
+    /// ~CUnitPodAssist.
+    void end_pod_assist(EntityId assist, SimContext& ctx);
+    /// CUnitPodAssist::Kill.
+    void pod_assist_kill(EntityId& assist, SimContext& ctx);
+    /// CUnitPodAssist::TryIssueFocusedAssistTask.
+    bool pod_focused_assist(UnitCommand& cmd, SimContext& ctx);
+    /// CUnitPodAssist::TryIssueNearbyAssistTask.
+    bool pod_nearby_assist(UnitCommand& cmd, SimContext& ctx);
+    /// CUnitPodAssist::DispatchRepairTask and DispatchReclaimTask.
+    void pod_dispatch(UnitCommand& cmd, CommandType type, Entity* target, bool silo,
+                      SimContext& ctx);
+    void dock_step(const AirCourse& course, f64 dt, SimContext& ctx);
     /// A staging platform's unload (M206r): its aircraft go from where they
     /// sit to the drop point.
     OrderStep order_staging_release(UnitCommand& cmd, SimContext& ctx);

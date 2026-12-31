@@ -443,6 +443,7 @@ void StateIO::save(StateWriter& w, const UnitCommand& c) {
     w.b(c.guard_ward_unfinished);
     w.b(c.guard_bound);
     w.b(c.silo_assist);
+    enum8(w, c.pod_phase);
     w.ids(c.patrol_claimed);
     w.vec3(c.patrol_from);
     w.i32v(c.patrol_runs);
@@ -530,6 +531,7 @@ void StateIO::load(StateReader& r, UnitCommand& c) {
     c.guard_ward_unfinished = r.b();
     c.guard_bound = r.b();
     c.silo_assist = r.b();
+    c.pod_phase = enum8<PodPhase>(r);
     c.patrol_claimed = r.ids();
     c.patrol_from = r.vec3();
     c.patrol_runs = r.i32v();

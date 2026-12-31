@@ -1077,6 +1077,8 @@ public:
     /// the order), and every order its mInstanceSerial.
     void number_command(UnitCommand& command);
     u32 next_player_command_id() const;
+    /// Unit::MotionTick's IssueCommandToSelectedUnits.
+    void issue_pod_assist(Unit& unit);
 
     // VFX / IEffect registry
     /// Which armies see a decal or splat as it is made (M212c; Moho's

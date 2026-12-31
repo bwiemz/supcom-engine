@@ -194,7 +194,7 @@ AirWant air_want(Unit& unit, const AirMove& move, SimState* sim, const map::Terr
         w.want.y = unit.has_category(kTransportation) ? std::min(w.want.y, -3.0f)
                                                       : std::min(w.want.y * 0.5f, -0.25f);
     }
-    if (!(move.landing && move.elevation == 0.0f) && move.elevation > 0.0f &&
+    if (!(move.landing && (move.elevation == 0.0f || move.held)) && move.elevation > 0.0f &&
         w.height < move.elevation * 0.5f) {
         const Vector3 v0 = unit.air_velocity();
         const f32 lv = unit.lift_velocity();
@@ -220,6 +220,8 @@ bool in_map(const SimState& sim, const Unit& unit, const Vector3& p, f32 margin)
     return within_map(sim, p.x, p.z, margin, brain && brain->use_whole_map());
 }
 
+} // namespace
+
 /// Unit::GetVelocity as it stands: off the air layer the motion's mVelocity, which here a unit
 /// carried or driving without path tables doesn't keep.
 const Vector3& velocity_now(const Unit& unit) {
@@ -228,6 +230,8 @@ const Vector3& velocity_now(const Unit& unit) {
                       !unit.parent_entity_id();
     return kept && !unit.on_air_layer() ? unit.motion_velocity() : unit.tick_velocity();
 }
+
+namespace {
 
 /// ComputeAirCombatTactics' way to the target.
 struct TargetWay {
@@ -814,7 +818,7 @@ AirWant compute_air_want_readonly(const Unit& unit, const AirMove& move,
         w.want.y = unit.has_category(kTransportation) ? std::min(w.want.y, -3.0f)
                                                       : std::min(w.want.y * 0.5f, -0.25f);
     }
-    if (!(move.landing && move.elevation == 0.0f) && move.elevation > 0.0f &&
+    if (!(move.landing && (move.elevation == 0.0f || move.held)) && move.elevation > 0.0f &&
         w.height < move.elevation * 0.5f) {
         const Vector3 v0 = unit.air_velocity();
         const f32 lv = unit.lift_velocity();

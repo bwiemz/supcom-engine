@@ -833,7 +833,7 @@ bool Unit::tick_orders(f64 dt, SimContext& ctx, f32 econ_eff) {
         if (!command_queue_.front().begun) {
             // Moho's IAiCommandDispatchImpl::Execute, on UNITSTATE_Attached or
             // UNITSTATE_BlockCommandQueue.
-            if ((parent_entity_id() && is_mobile()) || block_command_queue_) {
+            if (((parent_entity_id() || transport_id_) && is_mobile()) || block_command_queue_) {
                 return true;
             }
             // Moho's dispatch makes no task for a build the unit may not make: the order goes.
@@ -938,6 +938,10 @@ void Unit::begin_order(UnitCommand& cmd, SimContext& ctx) {
     mobile_build_ended_ = false;
     // A move task hears only aborts made while it lives (~CUnitMoveTask unlinks its listener).
     aborted_command_ = 0;
+    if (cmd.type == CommandType::AssistCommander) {
+        begin_pod_assist(cmd, ctx);
+        return;
+    }
     // CUnitReclaimTask's constructor (CUnitReclaimTask.cpp:254-256)
     if (cmd.type == CommandType::Reclaim && !cmd.from_patrol) {
         abort_move();
@@ -1123,6 +1127,7 @@ OrderStep Unit::run_order(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_ef
     case CommandType::SpecialAction: return order_special_action(cmd, ctx);
     case CommandType::Pause: return order_pause(ctx.L);
     case CommandType::AssistMove: return order_assist_move(cmd, ctx);
+    case CommandType::AssistCommander: return order_pod_assist(cmd, ctx);
     default: // an order no handler runs: dropped
         command_queue_.pop_front();
         return OrderStep::Next;

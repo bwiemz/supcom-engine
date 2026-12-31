@@ -263,11 +263,7 @@ static int unit_IsUnitState(lua_State* L) {
     bool result = false;
     if (u) {
         if (std::strcmp(state, "Building") == 0) {
-            result = (u->is_building() && !u->build_repairs()) ||
-                     (u->awaits_rebuild() && !u->upgrades()) ||
-                     (!u->command_queue().empty() &&
-                      u->command_queue().front().type == sim::CommandType::BuildMobile &&
-                      u->command_queue().front().building);
+            result = u->building_state();
         } else if (std::strcmp(state, "Moving") == 0) {
             // Moho's move task holds UNITSTATE_Moving from its start (CUnitMoveTask, 0x006180E0),
             // before it has a path.
