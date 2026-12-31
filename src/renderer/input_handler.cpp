@@ -762,7 +762,7 @@ std::optional<sim::SimCallbackEntry> InputHandler::release_order_drag(sim::SimSt
     cb.func_name = sim::kSetCommandTargetCallback;
     cb.args["Command"] = static_cast<f64>(command);
     if (target) {
-        cb.args["Target"] = static_cast<f64>(target.key());
+        cb.args["Target"] = static_cast<f64>(session_id(sim, target).key());
         drop.at = sim.entity_registry().find(target)->position();
     } else {
         cb.args["X"] = static_cast<f64>(drop.at.x);
@@ -1251,7 +1251,7 @@ InputHandler::right_click_orders(sim::SimState& sim, f32 wx, f32 wz, bool* inval
     cmd.target_pos = {wx, wy, wz};
     if (mode) {
         cmd.type = *mode;
-        cmd.target_id = target;
+        cmd.target_id = session_id(sim, target);
         cmd.target_pos = view_.position(*t);
     }
     return {{cmd, std::move(ids)}};
@@ -1647,7 +1647,8 @@ std::optional<IssuedCommand> InputHandler::click_in_command_mode(sim::SimState& 
             target ? target->position() : sim::Vector3{wx, surface_y(wx, wz), wz};
         std::vector<sim::EntityId> selection(selected_.begin(), selected_.end());
         std::sort(selection.begin(), selection.end());
-        const auto verdict = mode.verify_script(selection, cmd.target_id, at, !shift);
+        const auto verdict =
+            mode.verify_script(selection, session_id(sim, cmd.target_id), at, !shift);
         if (!verdict) return std::nullopt;
         cmd.script_args = verdict->args;
         out.type = "Script";
@@ -1709,6 +1710,7 @@ std::optional<IssuedCommand> InputHandler::click_in_command_mode(sim::SimState& 
         if (ids.empty()) out.type = "AggressiveMove";
     }
     cmd.target_pos = {wx, surface_y(wx, wz), wz};
+    cmd.target_id = session_id(sim, cmd.target_id);
     out.position = cmd.target_pos;
     out.target_id = cmd.target_id;
     if (ids.empty() && attack_movers.empty()) {
@@ -2073,6 +2075,16 @@ sim::EntityId InputHandler::unit_under(sim::SimState& sim, f32 wx, f32 wz, bool 
         }
     }
     return best_id;
+}
+
+sim::EntityId InputHandler::session_id(const sim::SimState& sim, sim::EntityId id) const {
+    const sim::Entity* e = id ? sim.entity_registry().find(id) : nullptr;
+    if (!e || !e->is_unit() || player_army_ < 0 || e->army() == player_army_) {
+        return id;
+    }
+    const sim::ReconBlip* blip =
+        sim.blip_of(static_cast<const sim::Unit&>(*e), static_cast<u32>(player_army_));
+    return blip ? blip->id : id;
 }
 
 void InputHandler::transport_order(sim::SimState& sim, sim::UnitCommand& cmd, IssuedCommand& out,

@@ -232,6 +232,7 @@ struct EntityRecord {
     /// sense (stealth defeats radar and sonar; radar reaches it only above
     /// the water, sonar only in or under it).
     u32 los_now = 0, detected = 0;
+    u32 held = 0;               ///< a recon blip's: the armies that hold it, bit per army
     EntityId build_target_id{}; ///< building when non-zero
     EntityId reclaim_target_id{};
     EntityId repair_target_id{};
@@ -531,6 +532,8 @@ struct WorldSnapshot {
     /// army's start.
     f32 no_rush_radius = 0;
     std::vector<FakeBlipRecord> fake_blips; ///< in jammer, army, fake order
+    /// Units' recon blips as a session holds them (Moho's UserUnit of a ReconBlip), ascending id
+    std::vector<EntityRecord> blips;
     /// The sim's debug drawing, both canvases (Sim::Sync ships them): the last tick's, then
     /// what has been drawn since
     std::vector<DebugLine> debug_lines;
@@ -553,6 +556,7 @@ struct WorldSnapshot {
 
     const EntityRecord* find(EntityId id) const;
     const EntityRecord* find_unit(EntityId id) const;
+    const EntityRecord* find_blip(EntityId id) const;
     bool has_valid_kind_indices() const {
         return kind_indices_built && kind_indexed_count == entities.size();
     }

@@ -598,9 +598,11 @@ const EntityRecord* WorldSnapshot::find(EntityId id) const {
         return &*it;
     }
     if (static_props && !is_static_prop_tombstoned(id)) {
-        return static_props->find(id);
+        if (const EntityRecord* prop = static_props->find(id)) {
+            return prop;
+        }
     }
-    return nullptr;
+    return find_blip(id);
 }
 
 const EntityRecord* WorldSnapshot::find_unit(EntityId id) const {
@@ -611,10 +613,16 @@ const EntityRecord* WorldSnapshot::find_unit(EntityId id) const {
         if (it != unit_indices.end() && entities[*it].id == id) {
             return &entities[*it];
         }
-        return nullptr;
+        return find_blip(id);
     }
     const EntityRecord* r = find(id);
     return r && r->is_unit ? r : nullptr;
+}
+
+const EntityRecord* WorldSnapshot::find_blip(EntityId id) const {
+    const auto it = std::lower_bound(blips.begin(), blips.end(), id,
+                                     [](const EntityRecord& e, EntityId v) { return e.id < v; });
+    return it != blips.end() && it->id == id ? &*it : nullptr;
 }
 
 std::span<const CommandRecord> WorldSnapshot::orders_of(const EntityRecord& e) const {
@@ -799,6 +807,49 @@ void fill_effect_record(const SimState& sim, const IEffect& fx, EffectRecord& r)
     case EffectType::EMITTER_AT_BONE:
     case EffectType::LIGHT_PARTICLE:
     case EffectType::LIGHT_PARTICLE_INTEL: capture_frame(sim, fx, r); break;
+    }
+}
+
+/// ReconBlip::CreateInterface and SyncInterface: the unit's blueprint at the blip's place, without
+/// the unit's orders, economy or the units it works on.
+static void capture_blips(const SimState& sim, WorldSnapshot& out) {
+    out.blips.clear();
+    for (const auto& [id, blip] : sim.recon_blips()) {
+        if (blip.fake || blip.destroyed || blip.in_use == 0) {
+            continue;
+        }
+        EntityRecord& r = out.blips.emplace_back();
+        r.id = id;
+        r.is_unit = true;
+        r.army = blip.army;
+        r.held = blip.in_use;
+        r.position = blip.position;
+        r.orientation = blip.orientation;
+        r.build_rate = 1.0f;
+        const EntityRecord* unit = out.find_unit(blip.source);
+        if (!unit) {
+            r.blueprint_id = InternedString(blip.blueprint_id);
+            continue;
+        }
+        r.blueprint_id = unit->blueprint_id;
+        r.unit_id = unit->unit_id;
+        r.icon = unit->icon;
+        r.is_mobile = unit->is_mobile;
+        r.is_structure = unit->is_structure;
+        r.footprint_size_x = unit->footprint_size_x;
+        r.footprint_size_z = unit->footprint_size_z;
+        r.skirt_size_x = unit->skirt_size_x;
+        r.skirt_size_z = unit->skirt_size_z;
+        r.skirt_offset_x = unit->skirt_offset_x;
+        r.skirt_offset_z = unit->skirt_offset_z;
+        r.strategic_underlay = unit->strategic_underlay;
+        r.is_being_built = unit->is_being_built;
+        r.health = unit->health;
+        r.max_health = unit->max_health;
+        r.fraction_complete = unit->fraction_complete;
+        r.stunned = unit->stunned;
+        r.attached = unit->attached;
+        r.is_dying = unit->is_dying;
     }
 }
 
@@ -1016,6 +1067,7 @@ void capture_world_impl(const SimState& sim, WorldSnapshot& out, i32 sight_army,
     }
     out.kind_indices_built = true;
     out.kind_indexed_count = out.entities.size();
+    capture_blips(sim, out);
 
     out.decal_table.reset();
     out.decal_tombstones.clear();

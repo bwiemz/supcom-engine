@@ -744,8 +744,8 @@ static int l_AddCommandFeedbackBlip(lua_State* L) {
 /// flash in its army's colour for the player, from off, `onTime` seconds on
 /// and `offTime` off, until `totalTime` seconds have passed or it is gone
 /// (faf-re cfunc_AddBlinkyBoxL, func_PushBlinkyBox). An id the session
-/// doesn't know is an error, and a player's session knows no other army's
-/// units; the times are read last to first, as Moho's are.
+/// doesn't know is an error: a player's session knows another army's unit
+/// only as its blip; the times are read last to first, as Moho's are.
 static int l_AddBlinkyBox(lua_State* L) {
     if (lua_gettop(L) != 4) {
         return arg_count_error(L, "AddBlinkyBox(entityId, onTime, offTime, totalTime)", 4,
@@ -759,8 +759,7 @@ static int l_AddBlinkyBox(lua_State* L) {
     const sim::EntityId id = sim ? sim->entity_registry().live_id(moho_id) : sim::EntityId();
     const sim::WorldSnapshot* world = id ? ui_world(L) : nullptr;
     const sim::EntityRecord* entity = world ? world->find(id) : nullptr;
-    const int focus = focus_army(L);
-    if (!entity || (focus >= 0 && entity->is_unit && entity->army != focus)) {
+    if (!entity || !session_holds(*world, *entity, focus_army(L))) {
         return luaL_error(L, "Invalid entity id");
     }
     f32 times[3] = {};
@@ -770,8 +769,9 @@ static int l_AddBlinkyBox(lua_State* L) {
         }
         times[arg - 2] = static_cast<f32>(lua_tonumber(L, arg));
     }
+    const sim::ReconBlip* blip = world->find_blip(id) ? sim->find_blip(id) : nullptr;
     if (auto* r = get_renderer(L)) {
-        r->add_blinky_box(id, times[0], times[1], times[2]);
+        r->add_blinky_box(blip ? blip->source : id, times[0], times[1], times[2]);
     }
     return 0;
 }
@@ -2527,8 +2527,8 @@ static int l_GetRolloverInfo(lua_State* L) {
         lua_rawset(L, -3);
     };
 
-    // Moho's rollover of a blip (faf-re BuildUserUnitRolloverInfo): never
-    // seen, only its army; seen before, its blueprint without its stats.
+    // Moho's rollover of a blip, as a player's session holds another army's unit (faf-re
+    // BuildUserUnitRolloverInfo): unseen, only its army; else its blueprint, in sight its health.
     const renderer::Sight sight = input ? input->sight(*unit) : renderer::Sight::Seen;
     if (sight == renderer::Sight::Blip) {
         lua_newtable(L);
@@ -2536,10 +2536,15 @@ static int l_GetRolloverInfo(lua_State* L) {
         set_num("armyIndex", static_cast<lua_Number>(unit->army()));
         return 1;
     }
-    if (sight != renderer::Sight::Seen) {
+    const int focus = focus_army(L);
+    if (sight != renderer::Sight::Seen || (focus >= 0 && unit->army() != focus)) {
         lua_newtable(L);
         set_str("blueprintId", unit->blueprint_id().c_str());
         set_num("armyIndex", static_cast<lua_Number>(unit->army()));
+        if (sight == renderer::Sight::Seen) {
+            set_num("health", static_cast<lua_Number>(unit->health()));
+            set_num("maxHealth", static_cast<lua_Number>(unit->max_health()));
+        }
         for (const char* key :
              {"kills", "energyRequested", "massRequested", "tacticalSiloBuildCount",
               "tacticalSiloStorageCount", "tacticalSiloMaxStorageCount", "nukeSiloBuildCount",

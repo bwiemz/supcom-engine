@@ -143,6 +143,9 @@ void push_user_unit(lua_State* L, sim::EntityId id, i32 army);
 /// The world as the UI sees it: the sim's current tick, captured the first
 /// time the UI asks after each tick (lua/bindings/ui/user_unit.cpp).
 const sim::WorldSnapshot* ui_world(lua_State* L);
+/// Whether the session of focus army `focus` holds `r`: an observer's (-1) everything; a
+/// player's their army's units, the recon blips their army holds, and anything not a unit.
+bool session_holds(const sim::WorldSnapshot& world, const sim::EntityRecord& r, int focus);
 /// IsDestroyed(obj) in the UI state: Moho's rule -- true unless obj holds a
 /// live C object (a _c_object that isn't null, or a unit the UI's tick still
 /// shows). FAF's UI asks it of nil controls.
@@ -156,6 +159,8 @@ int game_object_error(lua_State* L, int idx);
 /// The UI unit object at `idx` as the UI's tick shows it; null for anything
 /// else, or once it is gone.
 const sim::EntityRecord* user_unit_record(lua_State* L, int idx);
+/// The recon blip a UI unit object at `idx` is, as the UI's tick shows it; else null.
+const sim::EntityRecord* user_blip_record(lua_State* L, int idx);
 f32 get_unit_threat_for_type(const sim::Unit* unit, const char* type);
 void request_world_sound(lua_State* L, const sim::Entity& e, std::string_view bank,
                          std::string_view cue, std::string_view lod_cutoff);
