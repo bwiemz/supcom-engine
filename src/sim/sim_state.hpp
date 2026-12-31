@@ -804,6 +804,9 @@ public:
     void join_formation(const Unit& unit, const UnitCommand& cmd);
     /// The formation `cmd`'s units share; none while only one unit has the order
     const Formation* formation_of(const UnitCommand& cmd) const;
+    /// CAiFormationInstance::GetPriority of `unit` in the formation of its order (the first in its
+    /// queue that is no patrol's or guard's fight)
+    i32 formation_priority(const Unit& unit) const;
     /// The middle of the cell `unit` has in `cmd`'s formation, its own without a slot; none
     /// without a formation. `under_way`: the unit is in it, whose units leave it their places.
     std::optional<Vector3> formation_place(const Unit& unit, const UnitCommand& cmd,

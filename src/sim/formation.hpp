@@ -29,6 +29,7 @@ using PushFormationMember = std::function<void(lua_State*, const FormationMember
 struct FormationSlot {
     EntityId unit_id{};
     f32 x = 0, z = 0;
+    f32 weight = 0;
 };
 
 /// Moho's SOffsetInfo
@@ -79,6 +80,7 @@ struct Formation {
     std::vector<EntityId> units;
     i32 max_size = 0;
     std::map<EntityId, std::array<f32, 2>> offsets; ///< from x, z
+    std::map<EntityId, f32> weights;                ///< its slot's
     std::map<EntityId, std::array<f32, 2>> places;
     std::vector<Taken> taken;
     f32 pace = 0; ///< its slowest surface unit's speed, 0 with none

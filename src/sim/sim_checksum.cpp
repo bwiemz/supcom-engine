@@ -645,6 +645,11 @@ void mix_formation(Fnv& orders, u32 command, const Formation& formation) {
             orders.mix_f32(at[1]);
         }
     }
+    orders.mix(static_cast<u64>(formation.weights.size()));
+    for (const auto& [id, weight] : formation.weights) {
+        orders.mix(id);
+        orders.mix_f32(weight);
+    }
     orders.mix(static_cast<u64>(formation.taken.size()));
     for (const Formation::Taken& t : formation.taken) {
         orders.mix_f32(t.x);

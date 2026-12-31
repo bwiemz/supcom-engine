@@ -445,7 +445,9 @@ void Navigator::navigate(Unit& unit, PrepareMoveCache* cache) {
         moho_regoal_ = false;
         if (!same) {
             moho_.set_unit(fp, cls, unit.layer_enum() == UnitLayer::Water);
-            moho_.set_goal(goal, pos.x, pos.z);
+            moho_.set_goal(
+                goal, pos.x, pos.z,
+                unit.has_unit_state(UnitState::WaitForFerry) ? 1 : sim_->formation_priority(unit));
             // ApplyGoalAndStartPathing leaves a unit's steering as it is.
             if (!moho_active_) {
                 reset_steering();
