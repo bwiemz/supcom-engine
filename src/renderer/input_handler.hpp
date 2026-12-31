@@ -281,6 +281,7 @@ public:
     /// The player's intel: a click can't target a unit it doesn't show (a
     /// blip or a remembered structure it can; null: everything; M215b).
     void set_recon(const ReconView* recon) { recon_ = recon; }
+    const ReconView* recon() const { return recon_; }
     /// How the player's army sees `e`: Seen without recon or a record of it.
     Sight sight(const sim::Entity& e) const;
 

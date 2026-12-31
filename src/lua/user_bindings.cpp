@@ -2578,50 +2578,35 @@ void push_unit_rollover(lua_State* L, const sim::SimState& sim, const sim::Unit&
     }
 }
 
-/// Moho's BuildFocusUnitRolloverInfo: a target the player's army knows (a mobile unit in sight,
-/// a structure seen once), its blueprint and health; else "unknown".
-void push_target_rollover(lua_State* L, const sim::Unit& target, renderer::Sight sight) {
+/// Moho's BuildFocusUnitRolloverInfo: a target the player's army knows (a mobile unit in sight, a
+/// structure seen once, as last seen if it is gone), its blueprint and health; else "unknown".
+void push_target_rollover(lua_State* L, const sim::SimState& sim,
+                          const renderer::InputHandler* input, const sim::ReconBlip& blip) {
     lua_newtable(L);
-    const bool known =
-        target.is_mobile() ? sight == renderer::Sight::Seen : sight != renderer::Sight::Blip;
-    if (!known) {
-        set_rollover_string(L, "blueprintId", "unknown");
-        return;
-    }
-    set_rollover_string(L, "blueprintId", target.blueprint_id().c_str());
-    set_rollover_number(L, "health", static_cast<lua_Number>(target.health()));
-    set_rollover_number(L, "maxHealth", static_cast<lua_Number>(target.max_health()));
-}
-
-/// The unit Moho's target blip lane names (Unit::SetTargetBlipEntity): what it captures, else
-/// the target of its first weapon no weapon before it could attack (MaintainTargetBlip, with
-/// CAiAttackerImpl::GetTargetWeapon), when its army holds a blip of it.
-const sim::Unit* target_of(const sim::SimState& sim, const sim::Unit& unit) {
-    const auto& registry = sim.entity_registry();
-    const auto unit_at = [&](sim::EntityId id) -> const sim::Unit* {
-        const sim::Entity* e = id ? registry.find(id) : nullptr;
-        return e && e->is_unit() && !e->destroyed() ? static_cast<const sim::Unit*>(e) : nullptr;
-    };
-    const sim::Unit* target = unit_at(unit.capture_target_id());
-    const auto& weapons = unit.weapons();
-    for (size_t i = 0; !target && i < weapons.size(); ++i) {
-        const sim::Weapon& weapon = *weapons[i];
-        const sim::Unit* aimed = unit_at(weapon.target_blip ? sim.blip_target(weapon.target_blip)
-                                                            : weapon.target_entity_id);
-        const bool controls =
-            aimed &&
-            std::none_of(weapons.begin(), weapons.begin() + static_cast<long>(i),
-                         [&](const auto& before) {
-                             return before->can_attack_target_of(unit, weapon, registry, &sim);
-                         });
-        if (controls) {
-            target = aimed;
+    const sim::Entity* source = blip.fake ? nullptr : sim.entity_registry().find(blip.source);
+    if (source && source->is_unit() && !source->destroyed()) {
+        const auto& target = static_cast<const sim::Unit&>(*source);
+        const renderer::Sight sight = rollover_sight(input, target);
+        if (target.is_mobile()
+                ? sight == renderer::Sight::Seen
+                : sight != renderer::Sight::Blip && sight != renderer::Sight::Hidden) {
+            set_rollover_string(L, "blueprintId", target.blueprint_id().c_str());
+            set_rollover_number(L, "health", static_cast<lua_Number>(target.health()));
+            set_rollover_number(L, "maxHealth", static_cast<lua_Number>(target.max_health()));
+            return;
+        }
+    } else if (!blip.fake && input && input->recon()) {
+        const auto& ghosts = input->recon()->ghosts();
+        const auto ghost = std::find_if(ghosts.begin(), ghosts.end(),
+                                        [&](const auto& r) { return r.id == blip.source; });
+        if (ghost != ghosts.end()) {
+            set_rollover_string(L, "blueprintId", ghost->blueprint_id.c_str());
+            set_rollover_number(L, "health", static_cast<lua_Number>(ghost->health));
+            set_rollover_number(L, "maxHealth", static_cast<lua_Number>(ghost->max_health));
+            return;
         }
     }
-    return target && target->army() != unit.army() &&
-                   sim.blip_of(*target, static_cast<u32>(unit.army()))
-               ? target
-               : nullptr;
+    set_rollover_string(L, "blueprintId", "unknown");
 }
 
 } // namespace
@@ -2654,9 +2639,12 @@ static int l_GetRolloverInfo(lua_State* L) {
     const auto held = [&](const sim::Entity* e) {
         return e && !e->destroyed() && (focus < 0 || !e->is_unit() || e->army() == focus);
     };
-    if (const sim::Unit* target = target_of(*sim, unit)) {
+    const sim::WorldSnapshot* world = unit.target_blip_id() ? ui_world(L) : nullptr;
+    const sim::EntityRecord* lane = world ? world->find_blip(unit.target_blip_id()) : nullptr;
+    const sim::ReconBlip* blip = lane ? sim->find_blip(lane->id) : nullptr;
+    if (blip && session_holds(*world, *lane, focus)) {
         lua_pushstring(L, "focus");
-        push_target_rollover(L, *target, rollover_sight(input, *target));
+        push_target_rollover(L, *sim, input, *blip);
         lua_rawset(L, -3);
         return 1;
     }
