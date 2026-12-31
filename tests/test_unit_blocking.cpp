@@ -751,3 +751,72 @@ TEST_CASE("The path speculator's key of a unit's state tells a move from an atta
     driven.advance_coords();
     CHECK(keys().first != move);
 }
+
+namespace {
+
+osc::sim::CollisionShape box_shape(f32 half_x, f32 half_y, f32 half_z) {
+    osc::sim::CollisionShape s;
+    s.type = osc::sim::CollisionShapeType::BOX;
+    s.sx = half_x;
+    s.sy = half_y;
+    s.sz = half_z;
+    return s;
+}
+
+} // namespace
+
+TEST_CASE("units_meeting_sphere's inner box meets a unit's box by its corners' bounds",
+          "[unit_blocking][corners]") {
+    World w;
+    Unit& u = *w.make("tank", 66.7f, 40.0f);
+    u.set_collision_shape(box_shape(2.7f, 0.5f, 2.7f));
+    const Vector3 p = u.position();
+    REQUIRE(p.x == 66.7f);
+    const f32 r = 10.0f;
+    const f32 inner = r * 0.70700002f;
+    // The box's centre less its half-extent; its corners' bounds begin at 64.
+    const f32 short_of = 66.7f - 2.7f;
+    REQUIRE(short_of < 64.0f);
+    const auto edge_at = [inner](f32 x) {
+        f32 cx = x - inner;
+        for (int i = 0; i < 64 && cx + inner != x; ++i) {
+            cx = std::nextafter(cx, cx + inner < x ? 1000.0f : -1000.0f);
+        }
+        REQUIRE(cx + inner == x);
+        return cx;
+    };
+    const auto met = [&](f32 cx) {
+        const Vector3 c{cx, p.y + 0.5f + (inner - 0.1f), (p.z - 2.7f) - (inner - 0.1f)};
+        for (const osc::sim::Entity* e : osc::sim::units_meeting_sphere(w.sim, c, r)) {
+            if (e == &u) {
+                return true;
+            }
+        }
+        return false;
+    };
+    CHECK(met(edge_at(64.0f)));
+    CHECK_FALSE(met(edge_at(short_of)));
+}
+
+TEST_CASE("A swept path's box is turned across its way as Moho's MultQuadVec turns it",
+          "[unit_blocking][corners]") {
+    using osc::sim::path::WorldPoint;
+    World w;
+    const Unit& owner = *w.make("tank", 60.5f, 60.5f);
+    Unit& side = *w.make("tank", 2.0f, 15.0f);
+    // A box 0.25 each way whose near side is where a cross axis of exactly (1, 0, 0) would end
+    // a sweep along z at x = 0.6.
+    const f32 square_end = 0.6f + owner.size_x() * 0.55555558f;
+    side.set_position({1.29444456f, side.position().y, 15.0f});
+    side.place_now();
+    side.set_collision_shape(box_shape(0.25f, 0.25f, 0.25f));
+    Vector3 lo;
+    Vector3 hi;
+    REQUIRE(side.cached_world_aabb(lo, hi));
+    REQUIRE(lo.x == square_end);
+    const f32 y = side.position().y;
+    CHECK_FALSE(w.blockers().swept_blocked(owner.entity_id(), WorldPoint{0.6f, y, 10.0f},
+                                           WorldPoint{0.6f, y, 20.0f}, 2));
+    CHECK(w.blockers().swept_blocked(owner.entity_id(), WorldPoint{0.7f, y, 10.0f},
+                                     WorldPoint{0.7f, y, 20.0f}, 2));
+}

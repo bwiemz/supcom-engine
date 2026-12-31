@@ -1395,16 +1395,13 @@ Entity::Walk SimState::step_entity(Entity& e, bool attached, SimContext& ctx,
                             const OrientedBox box = oriented_box(
                                 unit.position(), unit.orientation(),
                                 {unit.size_x() * 0.5f, unit.size_y(), unit.size_z() * 0.5f});
-                            f32 reach_x = 0.0f;
-                            f32 reach_z = 0.0f;
-                            for (int i = 0; i < 3; ++i) {
-                                reach_x += std::abs(box.axis[i].x) * box.extent[i];
-                                reach_z += std::abs(box.axis[i].z) * box.extent[i];
-                            }
-                            const f32 qmin_x = box.centre.x - reach_x;
-                            const f32 qmax_x = box.centre.x + reach_x;
-                            const f32 qmin_z = box.centre.z - reach_z;
-                            const f32 qmax_z = box.centre.z + reach_z;
+                            Vector3 qlo;
+                            Vector3 qhi;
+                            box_bounds(box, qlo, qhi);
+                            const f32 qmin_x = qlo.x;
+                            const f32 qmax_x = qhi.x;
+                            const f32 qmin_z = qlo.z;
+                            const f32 qmax_z = qhi.z;
                             for (const RaisedPlatformBox& pb : raised_platform_boxes_) {
                                 if (pb.unit == &unit || pb.max_x < qmin_x || pb.min_x > qmax_x ||
                                     pb.max_z < qmin_z || pb.min_z > qmax_z) {
@@ -4730,16 +4727,13 @@ void SimState::update_entities() {
                                 const OrientedBox box = oriented_box(
                                     u.position(), u.orientation(),
                                     {u.size_x() * 0.5f, u.size_y(), u.size_z() * 0.5f});
-                                f32 rx = 0.0f;
-                                f32 rz = 0.0f;
-                                for (int ax = 0; ax < 3; ++ax) {
-                                    rx += std::abs(box.axis[ax].x) * box.extent[ax];
-                                    rz += std::abs(box.axis[ax].z) * box.extent[ax];
-                                }
-                                const f32 qmin_x = box.centre.x - rx;
-                                const f32 qmax_x = box.centre.x + rx;
-                                const f32 qmin_z = box.centre.z - rz;
-                                const f32 qmax_z = box.centre.z + rz;
+                                Vector3 qlo;
+                                Vector3 qhi;
+                                box_bounds(box, qlo, qhi);
+                                const f32 qmin_x = qlo.x;
+                                const f32 qmax_x = qhi.x;
+                                const f32 qmin_z = qlo.z;
+                                const f32 qmax_z = qhi.z;
                                 for (const RaisedPlatformBox& pb : raised_platform_boxes_) {
                                     if (pb.unit == &u || pb.max_x < qmin_x || pb.min_x > qmax_x ||
                                         pb.max_z < qmin_z || pb.min_z > qmax_z) {
