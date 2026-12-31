@@ -176,6 +176,7 @@ constexpr Mode kModesBefore[] = {
     {"--effect-intel-test", test_effect_intel, false},
     {"--strategic-icon-test", test_strategic_icons, false},
     {"--economy-overlay-test", test_economy_overlay, false},
+    {"--attached-lifebar-test", test_attached_lifebars, false},
     {"--resource-icon-render-test", test_resource_icon_render, false},
     {"--counter-intel-test", test_counter_intel, false},
     {"--beam-render-test", test_beam_render, false},
@@ -446,6 +447,7 @@ std::string IntegrationModes::usage() const {
               << "  --effect-intel-test Effects, beams, shields and clicks through intel\n"
               << "  --strategic-icon-test FA's strategic icons\n"
               << "  --economy-overlay-test RenderOverlayEconomy's per-unit readout\n"
+              << "  --attached-lifebar-test An attached unit's health bar\n"
               << "  --resource-icon-render-test The deposits' icons and their pulsing glow\n"
               << "  --counter-intel-test Cloak, stealth, the water, and maybe-dead structures\n"
               << "  --beam-render-test FA's beams: strips, colours, UV scroll, blends, LOD\n"

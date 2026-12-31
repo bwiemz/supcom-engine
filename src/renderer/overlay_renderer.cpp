@@ -248,7 +248,8 @@ void OverlayRenderer::emit_lifebars(const sim::EntityRecord& e, const sim::Vecto
     // than ui_LifebarLOD, not dead, its blueprint's LifeBarRender; the
     // player's and allies' units, another's only while hovered (its health
     // known: the caller drew only seen ones); none for a unit being upgraded
-    // (the upgrade's own progress shows), one on a transport unless the
+    // (the upgrade's own progress shows), one attached to anything (a
+    // transport's cargo, a factory's unit being built) unless the
     // show_attached_unit_lifebars option says, or one whose
     // Display.HideLifebars.
     if (e.is_dying || !e.life_bar_render) return;

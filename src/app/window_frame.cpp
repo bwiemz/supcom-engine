@@ -870,7 +870,7 @@ void App::Window::update_ui(double dt, double ui_wall_dt) {
                                             sim_state->playable_x1(), sim_state->playable_z1());
     }
     renderer.set_nis_mode(osc::core::ui_nis_mode(ui_lua_state.raw()));
-    // A transported unit's lifebar, as the player's option says: Moho's
+    // An attached unit's lifebar, as the player's option says: Moho's
     // RenderStrategicIcons asks prefs.lua's GetOption each frame it draws
     if (sim_state)
         renderer.set_attached_lifebars(
