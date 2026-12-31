@@ -966,12 +966,8 @@ public:
 
     // State flags
     bool busy() const { return busy_; }
-    /// Moho's IsIdleState: nothing queued, and not building, being built,
-    /// repairing or capturing.
-    bool is_idle_state() const {
-        return command_queue_.empty() && !is_building() && !is_being_built() && !is_repairing() &&
-               !is_capturing();
-    }
+    /// Moho's Unit::IsIdleState.
+    bool is_idle_state() const { return command_queue_.empty(); }
     void set_busy(bool b) {
         if (busy_ == b) {
             return;
@@ -3222,6 +3218,8 @@ private:
     void issue_auto_attack(Weapon& weapon, EntityId target_id, SimContext& ctx);
     /// Fuel, the layer, the step its orders asked for, coasting.
     bool motion_tick(f64 dt, SimContext& ctx);
+    /// CUnitMotion::CalcMoveCommon off its valid layers.
+    void stand_off_layer(const EntityRegistry& registry);
     /// Moho's CUnitMotion::UpdateCurrentLayer starting a shore crossing:
     /// from where it stands to `to`, facing `to_facing`.
     void begin_layer_transition(const Vector3& to, const Quaternion& to_facing);

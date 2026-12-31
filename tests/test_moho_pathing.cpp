@@ -2076,3 +2076,281 @@ TEST_CASE("With Moho pathing a unit let go after a stun or a hold sets off again
         CHECK(tank.position().x == held_at);
     }
 }
+
+namespace {
+
+/// The world's map as a lake: its bed at 0 west of x = 40, a ramp up to land at 10 from x = 64,
+/// and its water at 5. A walker's class stands on both, whatever its motion type.
+struct LakeWorld : World {
+    LakeWorld() : World(true) {
+        std::vector<osc::u16> heights(static_cast<size_t>(kMap + 1) * (kMap + 1), 1280);
+        for (size_t z = 0; z <= kMap; ++z) {
+            for (size_t x = 0; x < 64; ++x) {
+                heights[z * (kMap + 1) + x] =
+                    x < 40 ? 0 : static_cast<osc::u16>((x - 40) * 1280 / 24);
+            }
+        }
+        osc::map::Heightmap hm(kMap, kMap, 1.0f / 128.0f, std::move(heights));
+        sim.set_terrain(std::make_unique<osc::map::Terrain>(std::move(hm), 5.0f, true));
+        NamedFootprint walks = land_class(1, "Amphibious1x1");
+        walks.caps = oc::kLand | oc::kSeabed;
+        walks.max_water_depth = 25.0f;
+        store.add_footprint_class(walks);
+        sim.build_pathfinding_grid();
+        add_blueprint("walker", "{BlueprintId = 'walker', Categories = {'LAND', 'MOBILE'},"
+                                " Defense = {MaxHealth = 100}, SizeX = 0.7, SizeY = 0.5,"
+                                " SizeZ = 0.9, Footprint = {SizeX = 1, SizeZ = 1},"
+                                " Physics = {MotionType = 'RULEUMT_Amphibious', MaxSpeed = 4,"
+                                "  MaxAcceleration = 4, MaxBrake = 4, TurnRate = 180,"
+                                "  TurnRadius = 0}}");
+    }
+
+    Unit& walking() {
+        Unit& u = *make("walker", 10.5f, 20.5f);
+        REQUIRE(u.layer() == "Seabed");
+        move(u, 34.5f, 20.5f);
+        for (int t = 0; t < 15; ++t) {
+            sim.tick();
+        }
+        REQUIRE(u.position().x > 12.0f);
+        REQUIRE(u.motion_horz() != Unit::MotionHorz::Stopped);
+        return u;
+    }
+};
+
+} // namespace
+
+TEST_CASE("A unit on a layer its motion type can't be on stands and wears away, whatever its order",
+          "[moho_pathing][layer]") {
+    const bool valid = GENERATE(true, false);
+    INFO((valid ? "amphibious" : "land") << " on the seabed");
+    LakeWorld w;
+    Unit& u = w.walking();
+    if (!valid) {
+        u.set_motion_type("RULEUMT_Land");
+    }
+    const osc::sim::Vector3 at = u.position();
+    const osc::sim::Quaternion facing = u.orientation();
+    for (int t = 1; t <= 20; ++t) {
+        w.sim.tick();
+        CAPTURE(t);
+        CHECK(u.layer() == "Seabed");
+        if (valid) {
+            CHECK(u.health() == 100.0f);
+            CHECK(u.motion_horz() != Unit::MotionHorz::Stopped);
+        } else {
+            CHECK(u.health() == Catch::Approx(100.0f - static_cast<f32>(t)));
+            CHECK(u.motion_horz() == Unit::MotionHorz::Stopped);
+            CHECK(u.position().x == at.x);
+            CHECK(u.position().z == at.z);
+        }
+    }
+    CHECK(u.command_queue().size() == 1);
+    if (valid) {
+        CHECK(u.position().x > at.x + 4.0f);
+        return;
+    }
+    CHECK(u.orientation().y == Catch::Approx(facing.y));
+    u.set_motion_type("RULEUMT_Amphibious");
+    for (int t = 0; t < 40; ++t) {
+        w.sim.tick();
+    }
+    CHECK(u.health() == Catch::Approx(80.0f));
+    CHECK(u.position().x > at.x + 4.0f);
+}
+
+TEST_CASE("A unit off its layers dies where it stands, at its hundredth tick there",
+          "[moho_pathing][layer]") {
+    LakeWorld w;
+    Unit& u = w.walking();
+    u.set_motion_type("RULEUMT_Land");
+    const osc::sim::Vector3 at = u.position();
+    const osc::sim::EntityId id = u.entity_id();
+    f32 last = 0.0f;
+    const int ticks = tick_until(
+        [&] {
+            last = u.position().x;
+            w.sim.tick();
+        },
+        "the unit dies", 110,
+        [&] {
+            const osc::sim::Entity* e = w.sim.entity_registry().find(id);
+            return !e || e->destroyed() || static_cast<const Unit*>(e)->is_dying();
+        });
+    CHECK(ticks == 100);
+    CHECK(last == at.x);
+}
+
+TEST_CASE("A unit turns its hull to a parked attack's facing only on a layer of its own, held or "
+          "free",
+          "[moho_pathing][layer]") {
+    const bool valid = GENERATE(true, false);
+    const bool held = GENERATE(true, false);
+    INFO((valid ? "amphibious" : "land") << " on the seabed, " << (held ? "held" : "free"));
+    LakeWorld w;
+    Unit& u = *w.make("walker", 10.5f, 20.5f);
+    if (!valid) {
+        u.set_motion_type("RULEUMT_Land");
+    }
+    u.set_immobile(held);
+    const osc::sim::Quaternion facing = u.orientation();
+    u.set_attack_facing({1.0f, 0.0f, 0.0f});
+    w.sim.tick();
+    CHECK(u.turned_in_place() == valid);
+    CHECK((u.motion_horz() != Unit::MotionHorz::Stopped) == valid);
+    CHECK((u.orientation().y != facing.y) == (valid && !held));
+    CHECK(u.health() == Catch::Approx(valid ? 100.0f : 99.0f));
+}
+
+TEST_CASE("A unit set down starts from rest, picked up on the move or standing",
+          "[moho_pathing][transport]") {
+    const bool moving = GENERATE(true, false);
+    INFO("picked up " << (moving ? "moving" : "at rest"));
+    World w(true);
+    Unit& carrier = *w.make("bigtank", 40.5f, 40.5f);
+    Unit& tank = *w.make("tank", 20.5f, 20.5f);
+    carrier.set_transport_capacity(1);
+    if (moving) {
+        World::move(tank, 60.5f, 20.5f);
+    }
+    for (int t = 0; t < 10; ++t) {
+        w.sim.tick();
+    }
+    REQUIRE((tank.motion_velocity().x > 0.1f) == moving);
+    tank.clear_commands();
+    tank.attach_to_transport(&carrier, w.sim.entity_registry(), w.state.raw());
+    REQUIRE(tank.transport_id());
+    w.sim.tick();
+    for (int t = 0; t < 30; ++t) {
+        w.sim.tick();
+        CAPTURE(t);
+        CHECK(tank.motion_velocity().x == 0.0f);
+        CHECK(tank.motion_pos().x == tank.position().x);
+        CHECK(tank.motion_pos().z == tank.position().z);
+    }
+    w.sim.transport_detach_unit(carrier, tank, w.sim.terrain());
+    REQUIRE_FALSE(tank.transport_id());
+    carrier.set_position({100.5f, carrier.position().y, 100.5f}); // off it, so they don't push
+    carrier.place_now();
+    const osc::sim::Vector3 at = tank.pending_position();
+    for (int t = 0; t < 10; ++t) {
+        w.sim.tick();
+        CAPTURE(t);
+        CHECK(tank.position().x == at.x);
+        CHECK(tank.position().z == at.z);
+    }
+}
+
+namespace {
+
+osc::sim::UnitCommand order(osc::sim::CommandType type, f32 x, f32 z) {
+    osc::sim::UnitCommand cmd;
+    cmd.type = type;
+    cmd.target_pos = {x, 10.0f, z};
+    return cmd;
+}
+
+/// A tank or a carrier driving east, or standing, and then given a move it doesn't begin and
+/// `next` in the same tick: the move, not begun, ends without a stop.
+void give(World& w, Unit& u, bool moving, const osc::sim::UnitCommand& next) {
+    if (moving) {
+        World::move(u, 110.5f, u.position().z);
+    }
+    for (int t = 0; t < 15; ++t) {
+        w.sim.tick();
+    }
+    REQUIRE((u.motion_velocity().x > 0.3f) == moving);
+    if (moving) {
+        World::move(u, 110.5f, u.position().z + 20.0f);
+    }
+    u.push_command(next, true);
+}
+
+/// From 4 a second at a MaxBrake of 4, a stop takes less than this.
+constexpr f32 kBrakingRoom = 2.0f;
+
+} // namespace
+
+TEST_CASE("A unit told to teleport stands through its charge, moving before it or not",
+          "[moho_pathing][orders]") {
+    const bool moving = GENERATE(true, false);
+    INFO((moving ? "moving" : "standing"));
+    World w(true);
+    REQUIRE(
+        w.state.do_string("charges = 0 Plain.OnTeleportUnit = function() charges = charges + 1 end")
+            .ok());
+    Unit& tank = *w.make("tank", 20.5f, 20.5f);
+    give(w, tank, moving, order(osc::sim::CommandType::Teleport, 100.5f, 100.5f));
+    const osc::sim::Vector3 at = tank.position();
+    for (int t = 0; t < 15; ++t) {
+        w.sim.tick();
+    }
+    CHECK(tank.position().x < at.x + kBrakingRoom);
+    CHECK((tank.position().x > at.x) == moving);
+    CHECK_FALSE(tank.moved_last_tick());
+    REQUIRE(tank.command_queue().size() == 1);
+    CHECK(tank.command_queue().front().type == osc::sim::CommandType::Teleport);
+    REQUIRE(w.state.do_string("return charges").ok());
+    CHECK(lua_tonumber(w.state.raw(), -1) == 1);
+}
+
+TEST_CASE("A transport with cargo stops for its unload order, an empty one doesn't",
+          "[moho_pathing][orders][transport]") {
+    const auto [moving, laden] =
+        GENERATE(table<bool, bool>({{true, true}, {true, false}, {false, true}}));
+    INFO((moving ? "moving, " : "standing, ") << (laden ? "laden" : "empty"));
+    World w(true);
+    Unit& carrier = *w.make("bigtank", 20.5f, 20.5f);
+    Unit& other = *w.make("bigtank", 20.5f, 90.5f);
+    Unit& aboard = *w.make("tank", 20.5f, 60.5f);
+    Unit& elsewhere = *w.make("tank", 40.5f, 90.5f);
+    carrier.set_transport_capacity(1);
+    other.set_transport_capacity(1);
+    elsewhere.attach_to_transport(&other, w.sim.entity_registry(), w.state.raw());
+    if (laden) {
+        aboard.attach_to_transport(&carrier, w.sim.entity_registry(), w.state.raw());
+    }
+    // Cargo another transport holds: the order has nothing to set down here, and ends.
+    osc::sim::UnitCommand unload = order(osc::sim::CommandType::TransportUnload, 20.5f, 100.5f);
+    unload.unload_ids = {elsewhere.entity_id()};
+    give(w, carrier, moving, unload);
+    const osc::sim::Vector3 at = carrier.position();
+    for (int t = 0; t < 15; ++t) {
+        w.sim.tick();
+    }
+    CHECK(carrier.command_queue().empty());
+    CHECK((carrier.position().x > at.x) == moving);
+    CHECK((carrier.position().x > at.x + kBrakingRoom) == (moving && !laden));
+    CHECK(static_cast<bool>(aboard.transport_id()) == laden);
+}
+
+TEST_CASE("A transport given an unload order on the move still goes to its point and unloads",
+          "[moho_pathing][orders][transport]") {
+    World w(true);
+    Unit& carrier = *w.make("bigtank", 20.5f, 20.5f);
+    Unit& tank = *w.make("tank", 20.5f, 60.5f);
+    carrier.set_transport_capacity(1);
+    tank.attach_to_transport(&carrier, w.sim.entity_registry(), w.state.raw());
+    give(w, carrier, true, order(osc::sim::CommandType::TransportUnload, 24.5f, 60.5f));
+    tick_until([&] { w.sim.tick(); }, "the cargo is set down", 300,
+               [&] { return !tank.transport_id(); });
+    CHECK(std::abs(tank.position().z - 60.5f) < 8.0f);
+}
+
+TEST_CASE("A ferry order that ends for want of a beacon stops its transport",
+          "[moho_pathing][orders][transport]") {
+    const bool moving = GENERATE(true, false);
+    INFO((moving ? "moving" : "standing"));
+    World w(true);
+    Unit& carrier = *w.make("bigtank", 20.5f, 20.5f); // its blueprint names no beacon
+    carrier.set_transport_capacity(1);
+    give(w, carrier, moving, order(osc::sim::CommandType::Ferry, 20.5f, 100.5f));
+    const osc::sim::Vector3 at = carrier.position();
+    for (int t = 0; t < 15; ++t) {
+        w.sim.tick();
+    }
+    CHECK(carrier.command_queue().empty());
+    CHECK(carrier.position().x < at.x + kBrakingRoom);
+    CHECK((carrier.position().x > at.x) == moving);
+    CHECK_FALSE(carrier.moved_last_tick());
+}

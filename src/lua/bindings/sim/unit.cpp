@@ -359,12 +359,13 @@ static int unit_GetNumBuildOrders(lua_State* L) {
     auto* u = check_unit(L);
     int count = 0;
     if (u) {
-        // Active build command stays in queue while building, so just
-        // count Build commands in the queue (no separate is_building check);
-        // a factory build counts the units it still makes.
         for (const auto& cmd : u->command_queue()) {
-            if (cmd.type == sim::CommandType::BuildMobile) count++;
-            else if (cmd.type == sim::CommandType::BuildFactory) count += std::max(cmd.count, 1);
+            // A build its Guard takes up is a task of the guard's in Moho, not a command.
+            if (cmd.from_guard || (cmd.type != sim::CommandType::BuildMobile &&
+                                   cmd.type != sim::CommandType::BuildFactory)) {
+                continue;
+            }
+            count += cmd.count;
         }
     }
     lua_pushnumber(L, count);
@@ -717,7 +718,7 @@ static int unit_GetNavigator(lua_State* L) {
 
 static int unit_IsMoving(lua_State* L) {
     auto* unit = check_unit(L);
-    lua_pushboolean(L, unit && unit->is_moving() ? 1 : 0);
+    lua_pushboolean(L, unit && unit->moved_last_tick() ? 1 : 0);
     return 1;
 }
 

@@ -1,5 +1,6 @@
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include "map/heightmap.hpp"
 #include "map/terrain.hpp"
@@ -626,4 +627,23 @@ TEST_CASE("The site's props are cleared nearest the builder first", "[build][wre
     CHECK(w.engineer->reclaim_target_id() == near);
     tick_until([&] { w.sim.tick(); }, "the engineer turns to the far prop", 40,
                [&] { return w.engineer->reclaim_target_id() == far; });
+}
+
+TEST_CASE("A prop destroyed earlier in the tick is still on the site: the builder takes it, and "
+          "the next prop on the tick after",
+          "[build][wreck]") {
+    const bool destroyed = GENERATE(false, true);
+    CAPTURE(destroyed);
+    WreckSite w;
+    const auto far = w.prop(11.0f, 12.3f, nullptr, true);
+    const auto near = w.prop(11.0f, 9.7f, nullptr, true);
+    w.build("uab1103");
+    if (destroyed) {
+        w.sim.entity_registry().destroy(*w.sim.entity_registry().find(near));
+    }
+    const auto clearing = [&] { return w.engineer->command_queue().front().clearing_prop_id; };
+    w.sim.tick();
+    CHECK(clearing() == near);
+    w.sim.tick();
+    CHECK(clearing() == (destroyed ? far : near));
 }

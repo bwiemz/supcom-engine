@@ -10813,13 +10813,20 @@ void test_formation(TestContext& ctx) {
                 end)()
             )");
                });
-    lua_check("Test 1: a formation order ends with every unit in its slot, none moving", R"(
+    const std::string none_moving = R"(
         for _, g in {__osc_south, __osc_east} do
             for i, u in g.all do
                 if u:IsMoving() then error('unit ' .. i .. ' still moving') end
             end
         end
-    )");
+    )";
+    const auto at_rest = [&] {
+        return lua_true(ctx.lua_state, "pcall(function() " + none_moving + " end)");
+    };
+    tick_until([&] { run(1); }, "every unit of both formations comes to rest", 30, at_rest);
+    run(10);
+    lua_check("Test 1: a formation order ends with every unit at rest in its slot",
+              none_moving.c_str());
     lua_check("Test 2: the front row runs across the facing, the footprint + 2 apart", R"(
         -- Facing south: the Strikers' row runs along x at one z; spaced 3
         -- (a footprint of 1, plus 2).
