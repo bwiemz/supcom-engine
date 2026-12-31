@@ -541,6 +541,37 @@ TEST_CASE("An engineer killed as it begins a sacrifice is gone with the tick",
     CHECK(target.health() == 50.0f);
 }
 
+TEST_CASE(
+    "A sacrifice to an enhancing unit banks on its script's WorkProgress, and leaves its work "
+    "progress to the enhancement's next step",
+    "[sacrifice][enhance]") {
+    World w;
+    w.run("local bp = __blueprints.builder bp.Enhancements.Gun.BuildTime = 1000"
+          " bp.Economy.BuildCostMass = 10 bp.Economy.BuildCostEnergy = 100"
+          " bp.Economy.SacrificeMassMult = 1 bp.Economy.SacrificeEnergyMult = 1");
+    Unit& e = w.make("e", "builder", 1, 24.5f, 20.5f);
+    w.order(e, CommandType::Enhance, "Gun", 0.0f, 0.0f);
+    tick_until([&] { w.sim.tick(); }, "it enhances", 20,
+               [&] { return e.is_enhancing() && e.work_progress() > 0.0f; });
+    w.run("e.WorkItemBuildCostMass = 100 e.WorkItemBuildCostEnergy = 1000");
+    Unit& a = w.make("a", "builder", 1, 20.5f, 20.5f);
+    const EntityId id = a.entity_id();
+    w.order(a, CommandType::Sacrifice, e);
+    tick_until([&] { w.sim.tick(); }, "the sacrifice begins", 120,
+               [&] { return w.heard().find("a OnStartSacrifice") != std::string::npos; });
+    REQUIRE(e.is_enhancing());
+    e.add_command_cap("RULEUCC_Pause");
+    w.run("e:SetPaused(true) banked = e.WorkProgress e:SetWorkProgress(0)");
+    tick_until([&] { w.sim.tick(); }, "the sacrifice is made", 30,
+               [&] {
+                   const Unit* left = w.unit(id);
+                   return !left || left->destroyed();
+               });
+    w.run("assert(banked > 0.01 and math.abs(e.WorkProgress - banked - 0.1) < 1e-5,"
+          " e.WorkProgress .. ' banked on ' .. banked)");
+    CHECK(e.work_progress() == 0.0f);
+}
+
 TEST_CASE("A builder destroyed without a kill ends its work after its OnDestroy", "[kill][build]") {
     World w;
 

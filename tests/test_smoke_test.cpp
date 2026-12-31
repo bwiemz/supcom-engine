@@ -1623,6 +1623,38 @@ TEST_CASE("An enhancement begun while paused pays without progress", "[session][
     CHECK(h.sim.get_army(0)->economy().energy.requested == Catch::Approx(rate));
 }
 
+TEST_CASE("StopSiloBuild zeroes the work progress of a unit building or enhancing, whose work goes "
+          "on from its own the next tick",
+          "[session][rules][silo]") {
+    const bool enhancing = GENERATE(false, true);
+    CAPTURE(enhancing);
+    BuildRuleHarness h;
+    osc::sim::Unit* f = nullptr;
+    if (enhancing) {
+        f = enhancing_factory(h);
+    } else {
+        REQUIRE(h.state.do_string("__osc_factory = CreateUnit('test_factory', 1, 0, 0, 0)\n"
+                                  "IssueBuildFactory({__osc_factory}, 'test_tank', 1)\n"));
+        f = find_factory(h);
+    }
+    REQUIRE(f);
+    auto launcher = std::make_unique<osc::sim::Weapon>();
+    launcher->counted_projectile = true;
+    f->add_weapon(std::move(launcher));
+    osc::test::tick_until([&] { h.sim.tick(); }, "it works", 20,
+                          [&] {
+                              return (enhancing ? f->is_enhancing() : f->is_building()) &&
+                                     f->work_progress() > 0.0f;
+                          });
+    h.sim.tick();
+    const osc::f32 work = f->work_progress();
+    REQUIRE(h.state.do_string("moho.unit_methods.StopSiloBuild(__osc_factory)\n"));
+    CHECK(f->work_progress() == 0.0f);
+    h.sim.tick();
+    CHECK((enhancing ? f->is_enhancing() : f->is_building()));
+    CHECK(f->work_progress() > work);
+}
+
 TEST_CASE("An enhancing unit is Upgrading, so its OnUnpaused resumes paying",
           "[session][rules][pause]") {
     BuildRuleHarness h;

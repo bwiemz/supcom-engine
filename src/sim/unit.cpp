@@ -4183,10 +4183,12 @@ bool Unit::progress_enhance(f64 dt, lua_State* L, f32 efficiency) {
         return true;
     }
 
-    work_progress_ =
-        std::min(1.0f, work_progress_ + static_cast<f32>(static_cast<f64>(build_rate_) /
-                                                         enhance_->enhance_build_time * dt) *
-                                            efficiency);
+    // EnhanceTask counts on in its script's WorkProgress, SetWorkProgress copying that each tick
+    const f32 current =
+        lua_table_ref() >= 0 ? script_number(L, *this, "WorkProgress") : work_progress_;
+    work_progress_ = std::min(1.0f, current + static_cast<f32>(static_cast<f64>(build_rate_) /
+                                                               enhance_->enhance_build_time * dt) *
+                                                  efficiency);
 
     // Update WorkProgress on Lua table
     if (lua_table_ref() >= 0) {
@@ -7543,9 +7545,7 @@ void Unit::stop_silo_build(lua_State* L) {
             return;
         }
     }
-    if (!is_building() && !enhancing_) {
-        work_progress_ = 0;
-    }
+    work_progress_ = 0;
     if (!silo_) {
         return;
     }
