@@ -1990,8 +1990,10 @@ static int l_SelectUnits(lua_State* L) {
         if (renderer::selectable(*entity)) {
             new_sel.insert(entity->entity_id());
         } else {
+            static const sim::CategoryName kTransportation{"TRANSPORTATION"};
             const auto* carrier = sim->entity_registry().find(renderer::carrier_of(*entity));
-            if (carrier && renderer::selectable(*carrier)) {
+            if (carrier && renderer::selectable(*carrier) &&
+                static_cast<const sim::Unit*>(carrier)->has_category(kTransportation)) {
                 new_sel.insert(carrier->entity_id());
             }
         }
