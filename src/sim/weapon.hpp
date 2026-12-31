@@ -412,7 +412,7 @@ public:
     /// Aim at nothing now, its script told OnLostTarget at once if it had a
     /// target, a held one too (Moho's UnitWeapon::SetTarget with a cleared
     /// target).
-    void drop_target(lua_State* L);
+    void drop_target(Unit& owner, lua_State* L);
     /// Moho's UnitWeapon::SetTarget keeps its targets' shooter lists: a change of target takes
     /// its unit off the old target's list and puts it on the new one's (Projectile::shooters),
     /// neither of them when it is gone. Called when its target may have changed.
@@ -509,7 +509,7 @@ public:
     }
     TargetMark blip_lane_mark;
     /// Moho's MaintainTargetBlip, once its target has changed (UnitWeapon::SetTarget).
-    void keep_target_blip(Unit& owner, const EntityRegistry& registry, const SimState* sim);
+    void keep_target_blip(Unit& owner, EntityRegistry& registry, const SimState* sim);
     /// After a script's UnitWeapon::SetTarget (SetTargetEntity, SetTargetGround, ResetTarget,
     /// TransferTarget): its unit's place among the shooters, and its script's event.
     void script_target_changed(Unit& owner, EntityRegistry& registry, lua_State* L,

@@ -96,6 +96,15 @@ static void target_changed(lua_State* L, sim::Weapon& w, const sim::Weapon::Targ
     }
 }
 
+/// UnitWeapon::SetTarget's MaintainTargetBlip, ahead of its PickNewTargetAimSpot.
+static void keep_target_blip(lua_State* L, sim::Weapon& w, int idx = 1) {
+    auto* sim = get_sim(L);
+    sim::Unit* u = check_weapon_unit(L, idx);
+    if (sim && u) {
+        w.keep_target_blip(*u, sim->entity_registry(), sim);
+    }
+}
+
 /// weapon:PlaySound(sound) -- a one-shot at the weapon's unit
 static int weapon_PlaySound(lua_State* L) {
     auto* unit = check_weapon_unit(L);
@@ -214,7 +223,8 @@ static int weapon_SetTargetEntity(lua_State* L) {
     if (!w) return 0;
     auto* target = check_entity(L, 2);
     auto* sim = get_sim(L);
-    if (!target || target->destroyed() || !target->is_unit() || !w->can_attack(*target, sim)) {
+    if (!target || target->destroyed() || !target->is_unit() ||
+        !w->can_attack(*target, sim, sim ? &sim->entity_registry().sim_random() : nullptr)) {
         return 0;
     }
     const sim::Weapon::TargetMark previous = w->target_mark();
@@ -223,6 +233,7 @@ static int weapon_SetTargetEntity(lua_State* L) {
         (void)unit.pick_target_point(sim->entity_registry().sim_random());
     }
     w->set_target_entity(target->entity_id());
+    keep_target_blip(L, *w);
     if (sim && w->aim_spot_target != w->target_key()) {
         w->pick_aim_spot(sim->entity_registry(), sim);
     }
@@ -461,6 +472,7 @@ static int weapon_TransferTarget(lua_State* L) {
         dst->set_target_entity(src->target_entity_id, src->target_blip);
     }
     dst->shots_at_target = 0;
+    keep_target_blip(L, *dst, 2);
     if (sim) dst->pick_aim_spot(sim->entity_registry(), sim);
     target_changed(L, *dst, previous, 2);
     return 0;

@@ -543,29 +543,71 @@ TEST_CASE("GetRolloverInfo's focus on a target gone out of sight is the structur
                        : "assert(GetRolloverInfo().focus.blueprintId == 'unknown')"));
 }
 
-TEST_CASE("A capture's target is its unit's target, as the blip its order names, until it ends",
+TEST_CASE("A capture's task makes its target the unit's focus and the blip its order names its "
+          "target blip, from the order's start through its walk, and its end clears them",
           "[ui][blip][rollover][capture]") {
     const bool named = GENERATE(true, false);
-    CAPTURE(named);
+    const std::string then = GENERATE("replaced", "moved");
+    CAPTURE(named, then);
     BlipWorld w;
-    Unit& prize = w.add(2, "uel0201", 101.0f, 100.0f);
+    Unit& prize = w.add(2, "uel0201", 100.0f, 112.0f);
+    Unit& other = w.add(2, "uel0201", 106.0f, 112.0f);
     w.sense(prize);
+    w.sense(other);
     w.own->set_build_rate(10.0f);
+    w.own->set_max_speed(2.0f);
+    Unit::Drive drive;
+    drive.max_accel = 50.0f;
+    w.own->set_drive(drive);
+    w.own->set_target_blip_id(w.blip(*w.foe));
     osc::sim::UnitCommand capture;
     capture.type = osc::sim::CommandType::Capture;
     capture.target_id = prize.entity_id();
     capture.target_pos = prize.position();
     capture.blip = named ? w.blip(prize) : EntityId();
+    capture.command_id = 7;
     w.own->push_command(capture, true);
-    for (int i = 0; i < 5 && !w.own->is_capturing(); ++i) {
-        w.sim.tick();
-    }
-    REQUIRE(w.own->is_capturing());
+    w.sim.tick();
+    REQUIRE(w.own->capture_task_order() == 7);
+    CHECK_FALSE(w.own->is_capturing());
+    CHECK(w.own->focus_entity_id() == prize.entity_id());
     CHECK(w.own->target_blip_id() == capture.blip);
     w.input.set_hovered(w.own->entity_id());
     CHECK(w.check(named ? "assert(GetRolloverInfo().focus.blueprintId == 'uel0201')"
                         : "assert(GetRolloverInfo().focus == nil)"));
 
-    w.own->stop_capturing(w.sim_lua.raw(), w.sim.entity_registry());
+    if (then == "moved") {
+        osc::sim::SimCallbackEntry cb;
+        cb.func_name = osc::sim::kSetCommandTargetCallback;
+        cb.args["Command"] = 7.0;
+        cb.args["Target"] = static_cast<double>(w.blip(other).key());
+        cb.unit_ids = {w.own->entity_id()};
+        w.sim.run_sim_callback(cb);
+        REQUIRE_FALSE(w.own->command_queue().empty());
+        const osc::sim::UnitCommand& head = w.own->command_queue().front();
+        REQUIRE(head.target_id == other.entity_id());
+        CHECK(w.own->capture_task_order() == 7);
+        CHECK(w.own->focus_entity_id() == other.entity_id());
+        CHECK(w.own->target_blip_id() == head.blip);
+        return;
+    }
+    osc::sim::UnitCommand move;
+    move.type = osc::sim::CommandType::Move;
+    move.target_pos = {90.0f, 7.8f, 100.0f};
+    w.own->push_command(move, true);
+    w.sim.tick();
+    CHECK_FALSE(w.own->capture_task_order());
+    CHECK_FALSE(w.own->focus_entity_id());
+    CHECK_FALSE(w.own->target_blip_id());
+}
+
+TEST_CASE("Stopping a unit's attacker clears its target blip at once", "[ui][blip][weapons]") {
+    BlipWorld w;
+    const Unit& foe = *w.foe;
+    osc::sim::Weapon& gun = w.arm(0xFF);
+    w.aim(gun, &foe);
+    REQUIRE(w.own->target_blip_id() == w.blip(foe));
+    w.own->stop_attacker(nullptr);
+    CHECK_FALSE(gun.target_entity_id);
     CHECK_FALSE(w.own->target_blip_id());
 }
