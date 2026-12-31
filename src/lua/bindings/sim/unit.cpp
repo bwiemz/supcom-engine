@@ -1472,34 +1472,17 @@ static int unit_ShieldIsOn(lua_State* L) {
     return 1;
 }
 
-// unit:CanPathTo(destPos) -> reachable, bestPos
-// Whether the unit can get to destPos at all, and where it would end up:
-// destPos when reachable, else the reachable point closest to it (retail AI
-// retargets to bestPos). A connectivity query, not a path search, so a
-// movement-heavy tick can't make it answer "unreachable" -- the AI would
-// then wait for transports that never come.
-static int push_path_reachability(lua_State* L) {
-    auto* unit = check_unit(L);
+static int push_grid_reachability(lua_State* L, const sim::Unit& unit, const sim::Vector3& dest) {
     auto* sim = get_sim(L);
-    sim::Vector3 dest{0, 0, 0};
-    if (lua_istable(L, 2)) {
-        lua_rawgeti(L, 2, 1);
-        dest.x = static_cast<f32>(lua_tonumber(L, -1));
-        lua_rawgeti(L, 2, 2);
-        dest.y = static_cast<f32>(lua_tonumber(L, -1));
-        lua_rawgeti(L, 2, 3);
-        dest.z = static_cast<f32>(lua_tonumber(L, -1));
-        lua_pop(L, 3);
-    }
-    if (!unit || !sim || !sim->pathfinder()) {
+    if (!sim || !sim->pathfinder()) {
         lua_pushboolean(L, 1); // no pathfinding grid: nothing blocks
         push_vector3(L, dest);
         return 2;
     }
-    const auto& pos = unit->position();
-    const auto reach = sim->pathfinder()->reachability(
-        pos.x, pos.z, dest.x, dest.z, unit->layer(), unit->naval_draft(),
-        unit->is_amphibious() || unit->is_hover());
+    const auto& pos = unit.position();
+    const auto reach = sim->pathfinder()->reachability(pos.x, pos.z, dest.x, dest.z, unit.layer(),
+                                                       unit.naval_draft(),
+                                                       unit.is_amphibious() || unit.is_hover());
     lua_pushboolean(L, reach.reachable ? 1 : 0);
     if (reach.reachable) {
         push_vector3(L, dest);
@@ -1511,12 +1494,46 @@ static int push_path_reachability(lua_State* L) {
     return 2;
 }
 
-static int unit_CanPathTo(lua_State* L) { return push_path_reachability(L); }
+static int push_path_answer(lua_State* L, bool reached, const sim::Vector3& at) {
+    lua_pushboolean(L, reached ? 1 : 0);
+    push_vector3(L, at);
+    return 2;
+}
 
-// unit:CanPathToCell(destPos) -> reachable, bestPos
-// Retail's cell-granular variant; the reachability answer is already
-// cell-granular, so it is the same query.
-static int unit_CanPathToCell(lua_State* L) { return push_path_reachability(L); }
+// unit:CanPathTo(position) -> reached, where its way there ends (cfunc_UnitCanPathToL)
+static int unit_CanPathTo(lua_State* L) {
+    const auto* unit = check_unit(L);
+    if (!unit) {
+        return luaL_error(L, "Game object has been destroyed");
+    }
+    sim::Vector3 dest{0, 0, 0};
+    if (lua_istable(L, 2)) {
+        lua_rawgeti(L, 2, 1);
+        dest.x = static_cast<f32>(lua_tonumber(L, -1));
+        lua_rawgeti(L, 2, 2);
+        dest.y = static_cast<f32>(lua_tonumber(L, -1));
+        lua_rawgeti(L, 2, 3);
+        dest.z = static_cast<f32>(lua_tonumber(L, -1));
+        lua_pop(L, 3);
+    }
+    auto* sim = get_sim(L);
+    if (!sim || !sim->moho_pathing() || !sim->path_tables() || !sim->terrain()) {
+        return push_grid_reachability(L, *unit, dest);
+    }
+    blueprints::Footprint fp = unit->footprint();
+    fp.flags |= blueprints::kFootprintIgnoreStructures;
+    if (sim->footprint_fits_at(fp, dest.x, dest.z) == 0) {
+        return push_path_answer(L, false, unit->position());
+    }
+    const auto answer =
+        sim::can_path_to(*sim, *unit, {sim::footprint_rect(fp, dest.x, dest.z), {}});
+    return push_path_answer(L, answer.reached, answer.at);
+}
+
+// Not Moho's, and nothing in retail or FAF calls it.
+static int unit_CanPathToCell(lua_State* L) {
+    return unit_CanPathTo(L);
+}
 
 // unit:GetArmorMult(damageType) → multiplier
 static int unit_GetArmorMult(lua_State* L) {

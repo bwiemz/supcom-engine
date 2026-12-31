@@ -1,10 +1,12 @@
 // Snapshots of Moho pathing (roadmap item 4c-2c): each unit's path
 // navigator and finder, each army's path queue with its search in flight,
-// and each footprint class's cluster map's dirty bits. Moho restarts a
+// and each footprint class's cluster map's dirty bits and the clusters whose
+// ground was flattened since they were built. Moho restarts a
 // search in flight on a load; the engine resumes it, so a loaded game goes
 // on exactly as the saved one would (the save/load oracle compares them).
 
 #include "core/worker_pool.hpp"
+#include "map/terrain.hpp"
 #include "sim/army_brain.hpp"
 #include "sim/entity_registry.hpp"
 #include "sim/navigator.hpp"
@@ -18,7 +20,10 @@
 #include "sim/state_io.hpp"
 #include "sim/unit.hpp"
 
+#include <array>
 #include <span>
+#include <unordered_map>
+#include <vector>
 
 namespace osc::sim {
 
@@ -405,10 +410,19 @@ void StateIO::load(StateReader& r, path::PathQueue& q, SimState& sim) {
 
 void StateIO::save_path_maps(StateWriter& w, const SimState& sim) {
     // ClusterMap: source_, cache_, width_, height_, size_x_, size_z_ and
-    // levels_ follow from the map and the classes (levels_ rebuilt below)
+    // levels_ follow from the map and the classes (levels_ rebuilt below),
+    // but for the clean clusters flattened since: they keep the old ground
     const PathTables* tables = sim.path_tables_.get();
     w.size(tables ? tables->size() : 0);
     if (!tables) return;
+    std::unordered_map<const path::Cluster*, path::OccupationWindow> built_from;
+    if (!tables->terrain().flattenings().empty()) {
+        for (const auto& [window, cluster] : tables->cache().by_window_) {
+            if (const path::ClusterRef live = cluster.lock()) {
+                built_from.emplace(live.get(), window);
+            }
+        }
+    }
     for (size_t m = 0; m < tables->size(); ++m) {
         const path::ClusterMap& map = tables->map(m);
         for (u32 level = 1; level <= path::kClusterLevels; ++level) {
@@ -420,6 +434,37 @@ void StateIO::save_path_maps(StateWriter& w, const SimState& sim) {
         }
         w.u32v(map.progress_);
         w.b(map.done_);
+        path::BitGrid flattened(map.clusters_x(1), map.clusters_z(1));
+        constexpr i32 kShift = path::kClusterShift[1];
+        for (const map::Flattening& f : tables->terrain().flattenings()) {
+            flattened.fill({(f.x0 - 1 - map.size_x_) >> kShift, (f.z0 - 1 - map.size_z_) >> kShift,
+                            (f.x1 >> kShift) + 1, (f.z1 >> kShift) + 1},
+                           true);
+        }
+        struct Stale {
+            i32 cx = 0;
+            i32 cz = 0;
+            path::OccupationWindow window;
+        };
+        std::vector<Stale> stale;
+        flattened.for_each_set_from(0, [&](u32, i32 cx, i32 cz) {
+            if (!map.dirty(1, cx, cz)) {
+                const auto was = built_from.find(map.cluster(1, cx, cz));
+                if (was != built_from.end() &&
+                    !(was->second == map.source_.window(cx << kShift, cz << kShift))) {
+                    stale.push_back({cx, cz, was->second});
+                }
+            }
+            return true;
+        });
+        w.size(stale.size());
+        for (const Stale& s : stale) {
+            w.i32v(s.cx);
+            w.i32v(s.cz);
+            for (const u16 row : s.window.rows) {
+                w.u16v(row);
+            }
+        }
     }
 }
 
@@ -441,6 +486,32 @@ void StateIO::load_path_maps(StateReader& r, SimState& sim) {
         map.progress_ = r.u32v();
         map.done_ = r.b();
         map.rebuild_clean(&WorkerPool::instance());
+        const size_t stale = r.size(26);
+        for (size_t i = 0; i < stale && r.ok(); ++i) {
+            const i32 cx = r.i32v();
+            const i32 cz = r.i32v();
+            path::OccupationWindow window;
+            for (u16& row : window.rows) {
+                row = r.u16v();
+            }
+            if (cx < 0 || cz < 0 || cx >= map.clusters_x(1) || cz >= map.clusters_z(1)) {
+                return r.fail("a path cluster off its map");
+            }
+            map.levels_[1][map.index(1, cx, cz)] = map.cache_.fetch(window);
+            const i32 px = cx >> 2;
+            const i32 pz = cz >> 2;
+            if (map.dirty(2, px, pz)) {
+                continue;
+            }
+            std::array<path::ClusterRef, 16> children;
+            size_t child = 0;
+            for (i32 z = 0; z < 4; ++z) {
+                for (i32 x = 0; x < 4; ++x) {
+                    children[child++] = map.cluster_ref(1, px * 4 + x, pz * 4 + z);
+                }
+            }
+            map.levels_[2][map.index(2, px, pz)] = map.cache_.fetch(children, 1);
+        }
     }
 }
 

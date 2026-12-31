@@ -385,6 +385,14 @@ private:
     int suppressed_requests_ = 0;
 };
 
+/// Moho's IAiNavigator::CanPathTo for `unit`; false and where it stands for a unit Moho makes
+/// no navigator.
+struct PathAnswer {
+    bool reached = false;
+    Vector3 at{};
+};
+PathAnswer can_path_to(SimState& sim, const Unit& unit, const path::NavGoal& goal);
+
 /// 3-phase parallel `SimState::navigate_units()` helper (bit-exact to serial `Navigator::navigate`
 /// in canonical `ids` order; `pool == nullptr` forces strictly serial execution).
 void navigate_units_parallel(SimState& sim, const std::vector<EntityId>& ids,

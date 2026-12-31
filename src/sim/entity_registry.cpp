@@ -417,7 +417,7 @@ EntityId EntityRegistry::register_entity(EntityPtr entity) {
     live_by_moho_[id.moho()] = id;
     ++live_count_;
 
-    notify_collision_shape_changed(*made);
+    notify_collision_shape_changed(*made, true);
     if (made->is_unit()) {
         auto& u = static_cast<Unit&>(*made);
         if (!command_holders_dirty_ && !u.destroyed()) {
@@ -1652,12 +1652,12 @@ void EntityRegistry::props_touching(f32 x0, f32 z0, f32 x1, f32 z1,
     }
 }
 
-void EntityRegistry::notify_collision_shape_changed(Entity& entity) {
+void EntityRegistry::notify_collision_shape_changed(Entity& entity, bool made) {
     if (entity.shape_reach() > COLLIDER_REACH) large_colliders_.insert(entity.entity_id());
     else large_colliders_.erase(entity.entity_id());
     // As Moho installs a new collision primitive: relinked at once.
     if (grid_initialized_) {
-        cells_.link(entity);
+        cells_.link(entity, !made);
         if (entity.is_prop()) {
             mark_prop_checksum_dirty(entity);
         }

@@ -534,6 +534,11 @@ after none and `OnLostTarget` only for none after a target, as Moho's `UnitWeapo
 keeps the weapon's slot until its next look, which turns it to the next target unheard or drops it; under hold fire
 that look drops a target the weapon doesn't keep (`CAcquireTargetTask::Execute`).*
 
+*A factory's skirt in the collision cells: done (2026-12-31) — fix/spatial-queries: a unit with a box is filed in the
+collision cells by a copy of its box as wide and deep as its blueprint's skirt, or its size where that is greater, as
+Moho's `Unit::UpdateCollision`, as it is made and whenever it moves or turns; a shape a script sets files it by that shape
+until it next moves.*
+
 *Orders' waits: done — an order that returns n is looked at again n−1 ticks on, as Moho's task thread counts it
 (`kTaskRetryTicks`, `kRefuelPollTicks`, an attack's `backoff_wait`, a sacrifice's: 9 ticks for Moho's 10).*
 

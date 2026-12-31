@@ -1,6 +1,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "blueprints/blueprint_store.hpp"
+#include "blueprints/footprint.hpp"
 #include "lua/lua_state.hpp"
 #include "lua/moho_bindings.hpp"
 #include "lua/sim_bindings.hpp"
@@ -8,6 +9,9 @@
 #include "map/pathfinding_grid.hpp"
 #include "map/terrain.hpp"
 #include "sim/game_setup.hpp"
+#include "sim/path_finder.hpp"
+#include "sim/path_search.hpp"
+#include "sim/path_tables.hpp"
 #include "sim/saved_game.hpp"
 #include "sim/sim_snapshot.hpp"
 #include "sim/sim_state.hpp"
@@ -482,4 +486,132 @@ TEST_CASE("Published terrain changes remain independent until the next settled c
     CHECK(published.get_terrain_height(11, 11) == 11);
     CHECK(published.flattenings().empty());
     CHECK(published.flattenings_resets() == source->flattenings_resets());
+}
+
+namespace {
+
+std::unique_ptr<osc::map::Terrain> plain() {
+    std::vector<osc::u16> heights(129 * 129, static_cast<osc::u16>(10.0f / kScale));
+    return std::make_unique<osc::map::Terrain>(osc::map::Heightmap(128, 128, kScale, heights), 0.0f,
+                                               false);
+}
+
+struct PathWorld : World {
+    PathWorld() : World(plain()) {
+        osc::blueprints::NamedFootprint land;
+        land.name = "Vehicle1x1";
+        land.size_x = 1;
+        land.size_z = 1;
+        land.caps = osc::blueprints::occupancy::kLand;
+        land.max_water_depth = 0.05f;
+        land.max_slope = 0.75f;
+        store.add_footprint_class(land);
+        sim.build_pathfinding_grid();
+        osc::sim::GameSetup game;
+        game.scenario = "/maps/test/test_scenario.lua";
+        game.seed = 3;
+        sim.set_game_setup(game);
+        sim.path_tables()->update_background(1 << 28);
+        lua_settop(state.raw(), 0);
+    }
+
+    std::vector<osc::sim::path::Cell> path() {
+        namespace path = osc::sim::path;
+        const osc::blueprints::Footprint& land = store.footprint_classes()[0];
+        path::PathFinder finder;
+        finder.set_unit(land, 0, false);
+        finder.prepare({sim.terrain(), &sim.occupancy(), {0, 0, 128, 128}, false, 100000},
+                       path::SearchType::None, {4, 60}, 4.5f, 60.5f);
+        finder.set_goal({{120, 60, 121, 61}, {}});
+        path::PathSearch search;
+        search.begin(finder);
+        osc::i32 budget = 1 << 28;
+        const auto step = search.run(*sim.path_tables(), budget);
+        search.finish(step == path::PathSearch::Step::GoalReached);
+        REQUIRE(finder.reached());
+        return finder.path();
+    }
+
+    int marked() const {
+        const auto& map = sim.path_tables()->map(0);
+        int count = 0;
+        for (osc::u32 level = 1; level <= osc::sim::path::kClusterLevels; ++level) {
+            for (int cz = 0; cz < map.clusters_z(level); ++cz) {
+                for (int cx = 0; cx < map.clusters_x(level); ++cx) {
+                    count += map.dirty(level, cx, cz) ? 1 : 0;
+                }
+            }
+        }
+        return count;
+    }
+};
+
+bool straight_over(const std::vector<osc::sim::path::Cell>& cells) {
+    for (const auto& c : cells) {
+        if (c.x >= 48 && c.x <= 72 && (c.z < 48 || c.z > 72)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// A ridge 20 high across the way, no land unit's slope, with room past either end.
+const char* const kRidge = "FlattenMapRect(60, 24, 2, 72, 30)";
+
+} // namespace
+
+TEST_CASE("FlattenMapRect leaves the path tables' clusters as they were built, till a structure "
+          "marks them",
+          "[terrain][pathing]") {
+    PathWorld w;
+    REQUIRE(w.marked() == 0);
+    const auto before = w.path();
+    REQUIRE(straight_over(before));
+    const auto stamp = w.sim.terrain()->stamp();
+
+    REQUIRE(w.state.do_string(kRidge).ok());
+    CHECK(w.marked() == 0);
+    CHECK(w.sim.path_tables()->done());
+    CHECK(w.path() == before);
+    CHECK(w.sim.terrain()->stamp() != stamp); // what a search run ahead is kept by
+
+    // Claimed, the ground there is classed again, as it lies now.
+    w.sim.occupy_cells(osc::blueprints::occupancy::kLand, {60, 24, 63, 97}, true);
+    w.sim.occupy_cells(osc::blueprints::occupancy::kLand, {60, 24, 63, 97}, false);
+    CHECK(w.marked() > 0);
+    CHECK_FALSE(straight_over(w.path()));
+}
+
+TEST_CASE("A load keeps the path clusters a flatten left as their old ground made them",
+          "[terrain][pathing]") {
+    PathWorld saved;
+    REQUIRE(saved.state.do_string(kRidge).ok());
+    // One of them marked since and built on the new ground
+    saved.sim.occupy_cells(osc::blueprints::occupancy::kLand, {60, 84, 63, 97}, true);
+    saved.sim.occupy_cells(osc::blueprints::occupancy::kLand, {60, 84, 63, 97}, false);
+    saved.sim.path_tables()->update_background(1 << 28);
+    lua_settop(saved.state.raw(), 0);
+    saved.sim.set_recording(true);
+    saved.sim.tick();
+    const osc::sim::SavedGame save = osc::sim::save_game(saved.sim, "ridge");
+    REQUIRE_FALSE(save.snapshot.empty());
+
+    PathWorld loaded;
+    const std::string err = osc::sim::load_snapshot(loaded.sim, save.snapshot);
+    INFO(err);
+    REQUIRE(err.empty());
+    const auto& was = saved.sim.path_tables()->map(0);
+    const auto& is = loaded.sim.path_tables()->map(0);
+    for (osc::u32 level = 1; level <= osc::sim::path::kClusterLevels; ++level) {
+        for (int cz = 0; cz < was.clusters_z(level); ++cz) {
+            for (int cx = 0; cx < was.clusters_x(level); ++cx) {
+                INFO("level " << level << " cluster " << cx << ", " << cz);
+                REQUIRE(was.cluster(level, cx, cz));
+                REQUIRE(is.cluster(level, cx, cz));
+                CHECK(is.cluster(level, cx, cz)->same_content(*was.cluster(level, cx, cz)));
+            }
+        }
+    }
+    CHECK(loaded.path() == saved.path());
+    CHECK(straight_over(loaded.path()));
 }

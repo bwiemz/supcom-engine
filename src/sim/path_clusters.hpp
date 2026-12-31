@@ -146,6 +146,7 @@ Cluster build_cluster(const std::array<const Cluster*, 16>& children, u32 child_
 /// Moho's ClusterCache: built clusters by what they were built from, held
 /// while any map holds them.
 class ClusterCache {
+    friend struct osc::sim::StateIO; // snapshots (state_io.hpp)
 public:
     ClusterRef fetch(const OccupationWindow& window);
     ClusterRef fetch(const std::array<ClusterRef, 16>& children, u32 child_level);
@@ -302,7 +303,8 @@ public:
     bool done() const { return done_; }
     /// Every clean cluster built, at no cost: a loaded game's maps, whose
     /// clean clusters the original had built (a clean cluster is exactly
-    /// what its window or its children make).
+    /// what its window or its children make, but for ground flattened since:
+    /// StateIO::save_path_maps keeps those windows).
     void rebuild_clean(WorkerPool* pool);
     /// What is dirty and where the background work has got to, for the
     /// sync checksum (a clean cluster is what its cells make).

@@ -185,7 +185,7 @@ Vector3 collision_centre(const Entity& e) {
     const CollisionShape& s = e.collision_shape();
     const Vector3& p = e.position();
     if (s.type == CollisionShapeType::NONE) return p;
-    const Vector3 c = quat_rotate(e.orientation(), {s.cx, s.cy, s.cz});
+    const Vector3 c = mult_quad_vec(e.orientation(), {s.cx, s.cy, s.cz});
     return {p.x + c.x, p.y + c.y, p.z + c.z};
 }
 
@@ -194,7 +194,7 @@ std::optional<std::pair<Vector3, Vector3>> collision_bounds(const Entity& e) {
     if (s.type == CollisionShapeType::NONE) return std::nullopt;
     const Vector3& p = e.position();
     const QuatBasis qb(e.orientation());
-    const Vector3 rc = qb.rotate({s.cx, s.cy, s.cz});
+    const Vector3 rc = mult_quad_vec(e.orientation(), {s.cx, s.cy, s.cz});
     const Vector3 c{p.x + rc.x, p.y + rc.y, p.z + rc.z};
     Vector3 half{s.sx, s.sx, s.sx};
     if (s.type == CollisionShapeType::BOX) {
@@ -230,8 +230,9 @@ bool collision_bounds_xz(const Entity& e, f32& min_x, f32& min_z, f32& max_x, f3
     const f32 m20 = t7 - t3;
     const f32 m21 = t2 + t9;
     const f32 m22 = t5 + t8;
-    const f32 cx = p.x + (2.0f * (m00 * s.cx + m01 * s.cy + m02 * s.cz) + s.cx);
-    const f32 cz = p.z + (2.0f * (m20 * s.cx + m21 * s.cy + m22 * s.cz) + s.cz);
+    const Vector3 rc = mult_quad_vec(q, {s.cx, s.cy, s.cz});
+    const f32 cx = p.x + rc.x;
+    const f32 cz = p.z + rc.z;
     f32 hx = s.sx;
     f32 hz = s.sx;
     if (s.type == CollisionShapeType::BOX) {
@@ -285,7 +286,7 @@ std::optional<OrientedBox> collision_box(const Entity& e) {
     }
     const Vector3& p = e.position();
     const QuatBasis qb(e.orientation());
-    const Vector3 rc = qb.rotate({s.cx, s.cy, s.cz});
+    const Vector3 rc = mult_quad_vec(e.orientation(), {s.cx, s.cy, s.cz});
     OrientedBox b;
     b.centre = {p.x + rc.x, p.y + rc.y, p.z + rc.z};
     b.axis[0] = qb.axis_x();
@@ -306,7 +307,7 @@ bool collision_bounds_and_box(const Entity& e, Vector3& out_min, Vector3& out_ma
     }
     const Vector3& p = e.position();
     const QuatBasis qb(e.orientation());
-    const Vector3 rc = qb.rotate({s.cx, s.cy, s.cz});
+    const Vector3 rc = mult_quad_vec(e.orientation(), {s.cx, s.cy, s.cz});
     const Vector3 c{p.x + rc.x, p.y + rc.y, p.z + rc.z};
     if (s.type == CollisionShapeType::BOX) {
         const Vector3 ax = qb.rotate_x(s.sx);

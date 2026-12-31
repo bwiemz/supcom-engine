@@ -215,6 +215,8 @@ struct CellLink {
     /// First node of this entity's chain in its CollisionCells pool (kNil when none;
     /// repurposed from the obsolete gather mark, never serialized).
     u32 mark = 0xFFFFFFFFu;
+    /// Linked as its shape was set: by that shape, though it is a unit with a skirt.
+    bool by_shape = false;
 };
 
 /// Attachment child record.

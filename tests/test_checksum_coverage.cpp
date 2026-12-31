@@ -652,6 +652,34 @@ TEST_CASE("The collision cells' order changes the sync checksum, though nothing 
     CHECK(changed_domains(b.checksum_parts(), c.checksum_parts()).empty());
 }
 
+TEST_CASE("A snapshot keeps which units' collision cells their skirts widen",
+          "[sync][checksum][collision_cells][skirt]") {
+    LuaGuard ga;
+    SimState a(ga.L, nullptr);
+    auto ids = setup_played(a);
+    const std::vector set_up = ids;
+    for (int i = 0; i < 2; ++i) {
+        ids.push_back(add_boxed(a, 0, {110.5f, 0.0f, 101.5f}));
+        auto& unit = static_cast<Unit&>(*a.entity_registry().find(ids.back()));
+        unit.set_skirt(16.0f, 1.0f, 0.0f, 0.0f);
+        unit.set_position({109.5f, 0.0f, 101.5f});
+        unit.place_now();
+    }
+    // The skirts reach the cell at (100, 100); the first's shape, set anew, doesn't.
+    REQUIRE(cell_order(a) == std::vector{ids[3], ids[2]});
+    a.entity_registry().find(ids[2])->revert_collision_shape();
+    REQUIRE(cell_order(a) == std::vector{ids[3]});
+
+    const osc::sim::SavedGame save = osc::sim::save_game(a, "skirts");
+    REQUIRE_FALSE(save.snapshot.empty());
+    LuaGuard gb;
+    SimState b(gb.L, nullptr);
+    restore(b, save, set_up);
+    CHECK(cell_order(b) == cell_order(a));
+    CHECK(b.compute_sync_checksum() == a.compute_sync_checksum());
+    play_on_together(a, b, 30);
+}
+
 TEST_CASE("The order entities step in changes the sync checksum, and a snapshot keeps it",
           "[sync][checksum]") {
     LuaGuard ga, gb;

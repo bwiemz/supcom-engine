@@ -542,6 +542,35 @@ void Navigator::navigate(Unit& unit, PrepareMoveCache* cache) {
     set_status(st == State::HasPath ? Status::Moving : Status::WaitingForPath);
 }
 
+PathAnswer can_path_to(SimState& sim, const Unit& unit, const path::NavGoal& goal) {
+    if (unit.can_fly()) {
+        constexpr f32 kNaN = std::numeric_limits<f32>::quiet_NaN();
+        return {true, {kNaN, kNaN, kNaN}};
+    }
+    const Vector3& pos = unit.position();
+    PathTables* tables = sim.path_tables();
+    const map::Terrain* map = sim.terrain();
+    const ArmyBrain* army = sim.get_army(unit.army());
+    if (!unit.has_motion() || !tables || !map || !army) {
+        return {false, pos};
+    }
+    path::PathWorld world{map, &sim.occupancy(), sim.move_bounds(unit.army(), false),
+                          army->use_whole_map(), unit_pathcap(*army, unit, *map)};
+    world.owner = unit.entity_id();
+    world.caps_cache = &tables->caps_cache();
+    const blueprints::Footprint& fp = unit.footprint();
+    const path::PathNavigator::Probe probe = path::PathNavigator::can_path_to(
+        fp, unit.footprint_class(), unit.layer_enum() == UnitLayer::Water, world, *tables, goal,
+        pos.x, pos.z);
+    // COORDS_ToWorldPos
+    const f32 x = static_cast<f32>(probe.cell.x) + static_cast<f32>(fp.size_x) * 0.5f;
+    const f32 z = static_cast<f32>(probe.cell.z) + static_cast<f32>(fp.size_z) * 0.5f;
+    const bool seabed = (fp.caps & blueprints::occupancy::kSeabed) != 0;
+    const f32 y =
+        seabed || !map->has_water() ? map->get_terrain_height(x, z) : map->get_surface_height(x, z);
+    return {probe.reached, {x, y, z}};
+}
+
 void navigate_units_parallel(SimState& sim, const std::vector<EntityId>& ids,
                              PrepareMoveCache& cache, WorkerPool* pool) {
     const EntityRegistry& reg = sim.entity_registry();

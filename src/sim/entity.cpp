@@ -151,7 +151,7 @@ void Entity::update_world_aabb_cache() {
     // value finite its rotate_x/y/z differ from quat_rotate's only in zeros' signs, which the
     // abs() below drops.
     const QuatBasis qb(q);
-    Vector3 offset = qb.rotate({s.cx, s.cy, s.cz});
+    const Vector3 offset = mult_quad_vec(q, {s.cx, s.cy, s.cz});
     Vector3 half{s.sx, s.sx, s.sx};
     if (s.type == CollisionShapeType::BOX) {
         const Vector3 ax = qb.rotate_x(s.sx);
@@ -163,9 +163,8 @@ void Entity::update_world_aabb_cache() {
     }
     bool ok = reliable(offset, half);
     if (!ok && s.type == CollisionShapeType::BOX) {
-        // A broken orientation or shape (an infinity, a NaN): the four full rotations, so even
-        // the unreliable values are bit for bit what they always were.
-        offset = quat_rotate(q, {s.cx, s.cy, s.cz});
+        // A broken orientation or shape (an infinity, a NaN): the three full rotations, so even
+        // the unreliable half-extents are bit for bit what they always were.
         const Vector3 ax = quat_rotate(q, {s.sx, 0.0f, 0.0f});
         const Vector3 ay = quat_rotate(q, {0.0f, s.sy, 0.0f});
         const Vector3 az = quat_rotate(q, {0.0f, 0.0f, s.sz});
