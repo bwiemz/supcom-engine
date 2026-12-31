@@ -3,6 +3,8 @@
 #include "sim/collision.hpp"
 #include "sim/collision_cells.hpp"
 #include "sim/entity_registry.hpp"
+#include "sim/flight_math.hpp"
+#include "sim/pose.hpp"
 #include "sim/sim_state.hpp"
 #include "sim/steering.hpp"
 #include "sim/unit.hpp"
@@ -414,28 +416,20 @@ bool swept_blocked_with_ctx(const SimState& sim, const OwnerBlockCtx& ctx, f32 s
                             const path::WorldPoint& from, const path::WorldPoint& to, i32 mode) {
     if (from.x == to.x && from.y == to.y && from.z == to.z) return false;
     // A box from centre to centre, 1.11 of the blueprint's SizeX wide.
-    Vector3 dir{to.x - from.x, 0.0f, to.z - from.z};
-    const f32 flat = std::sqrt(dir.x * dir.x + dir.z * dir.z);
-    if (flat > 0.0f) dir = {dir.x / flat, 0.0f, dir.z / flat};
-    else dir = {0.0f, 0.0f, 0.0f};
+    const Vector3 way{to.x - from.x, 0.0f, to.z - from.z};
+    const Vector3 dir = normalized_moho(way);
+    constexpr Quaternion kQuarterTurn{0.0f, 0.70710677f, 0.0f, 0.70710677f};
     OrientedBox box;
     box.centre = {(from.x + to.x) * 0.5f, (from.y + to.y) * 0.5f, (from.z + to.z) * 0.5f};
-    box.axis[0] = {dir.z, 0.0f, -dir.x}; // a quarter turn about Y
+    box.axis[0] = mult_quad_vec(kQuarterTurn, dir);
     box.axis[1] = {0, 1, 0};
     box.axis[2] = dir;
     box.extent[0] = size_x * 0.55555558f;
     box.extent[1] = 1000.0f;
-    box.extent[2] = flat * 0.5f;
-    // The box's world bounds, each axis spanning its turned half-extents.
-    const auto reach = [&](f32 Vector3::* m) {
-        f32 r = 0.0f;
-        for (int i = 0; i < 3; ++i) r += std::abs(box.axis[i].*m) * box.extent[i];
-        return r;
-    };
-    const Vector3 lo{box.centre.x - reach(&Vector3::x), box.centre.y - reach(&Vector3::y),
-                     box.centre.z - reach(&Vector3::z)};
-    const Vector3 hi{box.centre.x + reach(&Vector3::x), box.centre.y + reach(&Vector3::y),
-                     box.centre.z + reach(&Vector3::z)};
+    box.extent[2] = std::sqrt(way.x * way.x + way.z * way.z) * 0.5f;
+    Vector3 lo;
+    Vector3 hi;
+    box_bounds(box, lo, hi);
     return any_unit_touching(
         sim, lo, hi,
         [&](const Unit& c) {

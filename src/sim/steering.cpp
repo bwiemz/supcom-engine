@@ -622,14 +622,7 @@ void for_each_unit_meeting_sphere(SimState& sim, const Vector3& c, f32 r, PreFil
                 }
             }
             const OrientedBox box = *collision_box(e);
-            Vector3 half{};
-            for (int i = 0; i < 3; ++i) {
-                half.x += std::abs(box.axis[i].x) * box.extent[i];
-                half.y += std::abs(box.axis[i].y) * box.extent[i];
-                half.z += std::abs(box.axis[i].z) * box.extent[i];
-            }
-            lo = {box.centre.x - half.x, box.centre.y - half.y, box.centre.z - half.z};
-            hi = {box.centre.x + half.x, box.centre.y + half.y, box.centre.z + half.z};
+            box_bounds(box, lo, hi);
             meets = box_collides_sphere(box, c, r);
         } else if (shape.type == CollisionShapeType::SPHERE) {
             const Vector3 at = collision_centre(e);
@@ -1112,16 +1105,9 @@ struct SteerGrid {
                             }
                         }
                         const OrientedBox box = *collision_box(*e.unit);
-                        Vector3 half{};
-                        for (int ax = 0; ax < 3; ++ax) {
-                            half.x += std::abs(box.axis[ax].x) * box.extent[ax];
-                            half.y += std::abs(box.axis[ax].y) * box.extent[ax];
-                            half.z += std::abs(box.axis[ax].z) * box.extent[ax];
-                        }
-                        const Vector3 lo{box.centre.x - half.x, box.centre.y - half.y,
-                                         box.centre.z - half.z};
-                        const Vector3 hi{box.centre.x + half.x, box.centre.y + half.y,
-                                         box.centre.z + half.z};
+                        Vector3 lo;
+                        Vector3 hi;
+                        box_bounds(box, lo, hi);
                         const bool meets = box_collides_sphere(box, c, r);
                         const bool in_inner = has_inner && !(c.x - inner > hi.x) &&
                                               !(lo.x > c.x + inner) && !(c.y - inner > hi.y) &&
@@ -1590,20 +1576,15 @@ bool compute_surface_collision_hits(const EntityRegistry& registry, const Unit& 
     const OrientedBox box =
         oriented_box(owner.position(), owner.orientation(),
                      {owner.size_x() * 0.5f, owner.size_y(), owner.size_z() * 0.5f});
-    f32 reach_x = 0;
-    f32 reach_y = 0;
-    f32 reach_z = 0;
-    for (size_t i = 0; i < 3; ++i) {
-        reach_x += std::abs(box.axis[i].x) * box.extent[i];
-        reach_y += std::abs(box.axis[i].y) * box.extent[i];
-        reach_z += std::abs(box.axis[i].z) * box.extent[i];
-    }
-    const f32 lo_x = box.centre.x - reach_x;
-    const f32 lo_y = box.centre.y - reach_y;
-    const f32 lo_z = box.centre.z - reach_z;
-    const f32 hi_x = box.centre.x + reach_x;
-    const f32 hi_y = box.centre.y + reach_y;
-    const f32 hi_z = box.centre.z + reach_z;
+    Vector3 lo;
+    Vector3 hi;
+    box_bounds(box, lo, hi);
+    const f32 lo_x = lo.x;
+    const f32 lo_y = lo.y;
+    const f32 lo_z = lo.z;
+    const f32 hi_x = hi.x;
+    const f32 hi_y = hi.y;
+    const f32 hi_z = hi.z;
     const auto meet = [&](const Entity& e) {
         if (&e == &owner) {
             return;

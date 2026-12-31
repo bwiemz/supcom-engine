@@ -82,6 +82,9 @@ struct OrientedBox {
 
 OrientedBox oriented_box(const Vector3& centre, const Quaternion& orientation, const Vector3& half);
 
+/// box_bounds of a box with its own axes (Moho's AxisAlignedBoundsFromBox).
+void box_bounds(const OrientedBox& box, Vector3& lo, Vector3& hi);
+
 /// `e`'s box collision shape in the world; none for a sphere or no shape.
 std::optional<OrientedBox> collision_box(const Entity& e);
 

@@ -220,16 +220,28 @@ void box_bounds(const Vector3& centre, const Quaternion& q, const Vector3& half,
     const f32 xy = two_y * q.x;
     const f32 xz = two_z * q.x;
     const f32 yz = two_z * q.y;
-    const f32 axes[3][3] = {{1.0f - (zz + yy), wz + xy, xz - wy},
-                            {xy - wz, 1.0f - (zz + xx), yz + xw},
-                            {wy + xz, yz - xw, 1.0f - (yy + xx)}};
-    const f32 c[3] = {centre.x, centre.y, centre.z};
+    OrientedBox box;
+    box.centre = centre;
+    box.axis[0] = {1.0f - (zz + yy), wz + xy, xz - wy};
+    box.axis[1] = {xy - wz, 1.0f - (zz + xx), yz + xw};
+    box.axis[2] = {wy + xz, yz - xw, 1.0f - (yy + xx)};
+    box.extent[0] = half.x;
+    box.extent[1] = half.y;
+    box.extent[2] = half.z;
+    box_bounds(box, lo, hi);
+}
+
+void box_bounds(const OrientedBox& box, Vector3& lo, Vector3& hi) {
+    const f32 c[3] = {box.centre.x, box.centre.y, box.centre.z};
+    const auto lane_of = [](const Vector3& v, int lane) {
+        return lane == 0 ? v.x : (lane == 1 ? v.y : v.z);
+    };
     f32 out_lo[3];
     f32 out_hi[3];
     for (int lane = 0; lane < 3; ++lane) {
-        const f32 a = std::abs(half.x * axes[0][lane]);
-        const f32 b = std::abs(half.y * axes[1][lane]);
-        const f32 d = std::abs(half.z * axes[2][lane]);
+        const f32 a = std::abs(box.extent[0] * lane_of(box.axis[0], lane));
+        const f32 b = std::abs(box.extent[1] * lane_of(box.axis[1], lane));
+        const f32 d = std::abs(box.extent[2] * lane_of(box.axis[2], lane));
         const f32 least = ((c[lane] - a) - b) - d;
         const f32 most = ((c[lane] + a) + b) + d;
         const f32 middle = 0.5f * (least + most);
