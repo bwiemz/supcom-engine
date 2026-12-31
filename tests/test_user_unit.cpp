@@ -1162,7 +1162,11 @@ TEST_CASE("A drag box skips an upgrade's frame without Shift and deselects with 
     CHECK(box({w.id, other}, false) == Ids{w.id});
 }
 
-TEST_CASE("SelectUnits takes a unit aboard as its transport", "[userunit][selection]") {
+TEST_CASE("SelectUnits takes a carried or attached unit as its holder only if that is a transport",
+          "[userunit][selection]") {
+    const std::string category = GENERATE(as<std::string>{}, "TRANSPORTATION", "CARRIER");
+    const bool aboard = GENERATE(true, false);
+    CAPTURE(category, aboard);
     UiWorld w;
     osc::lua::register_user_bindings(w.ui);
     osc::renderer::InputHandler input;
@@ -1174,13 +1178,20 @@ TEST_CASE("SelectUnits takes a unit aboard as its transport", "[userunit][select
     transport->set_army(0);
     transport->set_motion_type("RULEUMT_Air");
     transport->add_category("SELECTABLE");
+    transport->add_category(category);
     const osc::sim::EntityId transport_id =
         w.sim.entity_registry().register_entity(std::move(transport));
     w.unit().set_motion_type("RULEUMT_Land");
-    w.unit().set_transport_id(transport_id);
+    if (aboard) {
+        w.unit().set_transport_id(transport_id);
+    } else {
+        w.unit().set_parent(transport_id, 0);
+    }
 
     REQUIRE(w.ui.do_string("SelectUnits(units)").ok());
-    CHECK(input.selected() == std::unordered_set<osc::sim::EntityId>{transport_id});
+    CHECK(input.selected() == (category == "TRANSPORTATION"
+                                   ? std::unordered_set<osc::sim::EntityId>{transport_id}
+                                   : std::unordered_set<osc::sim::EntityId>{}));
 }
 
 TEST_CASE("UISelectionByCategory's idle filter skips attached and ordered units but not busy ones",
