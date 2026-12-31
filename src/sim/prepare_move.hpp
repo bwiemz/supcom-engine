@@ -48,7 +48,7 @@ struct MoveTests {
 };
 
 /// What prepare_move found for one destination, kept to answer the same question again (the
-/// navigator asks it each time an order re-asserts its goal, Moho's move task once). The places a
+/// navigator asks it for each goal it takes up, a task's given again among them). The places a
 /// search tries, and which of them pass, depend on the destination, the footprint, the layer, the
 /// bounds and the step, and on the map and the occupancy grid; not on where the unit stands,
 /// which only picks the nearest of them. It stands while the cells it read are unchanged: the
@@ -74,7 +74,7 @@ struct PrepareMoveMemo {
 };
 
 /// Shared, bounded cache of prepare_move searches across units (e.g. an army given a
-/// group move order to the same destination, or repeated re-assertions across ticks).
+/// group move order to the same destination, or a goal given again across ticks).
 /// Purely transient and deterministic: every hit validates the exact region read via
 /// Terrain/OccupancyGrid RectChangeLog stamps, and the caller still picks the nearest
 /// candidate to the querying unit. Must be cleared when terrain or occupancy is replaced

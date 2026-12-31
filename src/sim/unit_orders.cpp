@@ -2419,7 +2419,7 @@ OrderStep Unit::order_attack_ground(UnitCommand& cmd, SimContext& ctx) {
         const f32 x1 = x0 + static_cast<f32>(side);
         const f32 z1 = z0 + static_cast<f32>(side);
         const Vector3 heading = navigator_.goal();
-        if (!navigator_.is_moving() || heading.x < x0 || heading.x > x1 || heading.z < z0 ||
+        if (!navigator_.under_way() || heading.x < x0 || heading.x > x1 || heading.z < z0 ||
             heading.z > z1) {
             set_path_goal(
                 {std::clamp(position().x, x0, x1), at.y, std::clamp(position().z, z0, z1)}, ctx);
