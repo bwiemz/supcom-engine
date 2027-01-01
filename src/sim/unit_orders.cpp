@@ -1576,6 +1576,24 @@ bool too_close_to(const Unit& unit, const Entity& target, f32 dist2, const SimSt
     return inside;
 }
 
+bool too_close_to(const Unit& unit, const Vector3& at, f32 dist2, const map::Terrain* terrain) {
+    bool inside = false;
+    for (const auto& w : unit.weapons()) {
+        if (w->dummy || (w->ignore_if_disabled && !w->enabled) ||
+            !w->can_attack_ground(at, terrain)) {
+            continue;
+        }
+        const Weapon::Solution status = w->solution_status(unit, at, dist2);
+        if (status == Weapon::Solution::Available && w->enabled) {
+            return false;
+        }
+        if (status == Weapon::Solution::InsideMinRange) {
+            inside = true;
+        }
+    }
+    return inside;
+}
+
 /// CFormationInstance::GetAdjustedFormationPosition
 Vector3 adjusted_formation_cell(SimState& sim, const Unit& unit, const UnitCommand& cmd,
                                 const Vector3& aim) {
@@ -1924,7 +1942,7 @@ OrderStep Unit::order_attack(UnitCommand& cmd, SimContext& ctx) {
     if (looked_again) {
         cmd.backoff_wait = 0;
         if (too_close() && dist2 > 0) {
-            back_off(cmd, *target, ctx);
+            back_off(cmd, target->position(), ctx);
             return OrderStep::Hold;
         }
         if (!task_weapon) {
@@ -2061,7 +2079,7 @@ OrderStep Unit::order_attack_lost(UnitCommand& cmd, const Unit* behind, const Re
         const f32 dz = behind->position().z - position().z;
         const f32 dist2 = dx * dx + dz * dz;
         if (too_close_to(*this, *behind, dist2, ctx.sim, rng) && dist2 > 0) {
-            back_off(cmd, *behind, ctx);
+            back_off(cmd, behind->position(), ctx);
             return OrderStep::Hold;
         }
     }
@@ -2172,13 +2190,17 @@ std::optional<Vector3> Unit::attack_aim(const UnitCommand& cmd, const SimContext
     return unit ? unit->target_point(cmd.target_point) : target->position();
 }
 
-void Unit::back_off(UnitCommand& cmd, const Entity& target, SimContext& ctx) {
-    const f32 dx = target.position().x - position().x;
-    const f32 dz = target.position().z - position().z;
-    const f32 dist = std::sqrt(dx * dx + dz * dz);
-    const Vector3 at = target.position();
-    set_task_goal(
-        {at.x - dx / dist * guard_scan_radius_, at.y, at.z - dz / dist * guard_scan_radius_}, ctx);
+void Unit::back_off(UnitCommand& cmd, const Vector3& from, SimContext& ctx) {
+    const Vector3 off{position().x - from.x, position().y - from.y, position().z - from.z};
+    const f32 length = std::sqrt(off.x * off.x + off.y * off.y + off.z * off.z);
+    Vector3 place{from.x + off.x / length * guard_scan_radius_,
+                  from.y + off.y / length * guard_scan_radius_,
+                  from.z + off.z / length * guard_scan_radius_};
+    if (ctx.sim && ctx.terrain) {
+        prepare_move(*this, *ctx.terrain, ctx.sim->occupancy(), ctx.sim->move_bounds(army()), place,
+                     0, nullptr, {true, ctx.sim});
+    }
+    set_task_goal(place, ctx);
     nav_update();
     cmd.backoff_wait = 9;
 }
@@ -2278,6 +2300,20 @@ OrderStep Unit::order_attack_ground(UnitCommand& cmd, SimContext& ctx) {
     const f32 dx = at.x - position().x;
     const f32 dz = at.z - position().z;
     const f32 dist2 = dx * dx + dz * dz;
+    // TaskTick's Starting state.
+    if (cmd.backoff_wait > 1) {
+        --cmd.backoff_wait;
+        nav_update();
+        return OrderStep::Hold;
+    }
+    if (cmd.backoff_wait == 1) {
+        cmd.backoff_wait = 0;
+        if (dist2 > 0 && too_close_to(*this, at, dist2, ctx.terrain)) {
+            back_off(cmd, at, ctx);
+            return OrderStep::Hold;
+        }
+        set_task_goal(at, ctx);
+    }
     // CUnitAttackTargetTask::Update's formation branch, in the task's Waiting state
     const bool looked = cmd.has_slot && !cmd.approached && ctx.sim;
     if (looked) {
@@ -2387,54 +2423,38 @@ OrderStep Unit::order_attack_ground(UnitCommand& cmd, SimContext& ctx) {
         }
     }
     cmd.facing_clock = 0;
-    // Out of range, or in range if it can fly, it goes toward the point;
-    // inside its weapon's minimum range it backs off GuardScanRadius from
-    // the point (the task's Starting state). With no weapon that can hit
-    // the point it goes there and stays.
-    Vector3 goal = at;
-    const bool backs_off = weapon && dist2 < weapon->min_range * weapon->min_range && dist2 > 0;
-    if (backs_off) {
-        const f32 dist = std::sqrt(dist2);
-        goal = {at.x - dx / dist * guard_scan_radius_, at.y, at.z - dz / dist * guard_scan_radius_};
-    }
-    if (cmd.has_slot && !backs_off && ctx.sim) {
-        const f32 gx = at.x - position().x;
-        const f32 gz = at.z - position().z;
-        if (!looked && !navigator_.busy() && (weapon || gx * gx + gz * gz > 1.0f)) {
+    // TaskTick's Waiting state.
+    if (!can_fly() && !cmd.has_slot && !cmd.approached) {
+        cmd.approached = true;
+        if (weapon) {
+            set_weapon_goal(*weapon, at.x, at.z, at.y, ctx);
+        } else {
             set_task_goal(at, ctx);
         }
+    }
+    // TaskTick's Processing state.
+    if (dist2 > 0 && too_close_to(*this, at, dist2, ctx.terrain)) {
+        cmd.backoff_wait = 1;
         nav_update();
         return OrderStep::Hold;
     }
-    // A unit on the ground with a weapon for the point is given the square of
-    // side its weapon's MaxRadius about the point (Moho's SetWeaponGoal, set
-    // as the task starts): it makes for the square's nearest part and stops
-    // once in range, so a group keeps its breadth. In retail FA six Strikers
-    // attacking one point stopped 11 apart, having driven straight on. An
-    // aircraft is given the point.
-    if (weapon && !backs_off && !can_fly()) {
-        const i32 side = static_cast<i32>(weapon->max_range);
-        const f32 x0 = static_cast<f32>(std::lrint(goal.x - static_cast<f32>(side) * 0.5f));
-        const f32 z0 = static_cast<f32>(std::lrint(goal.z - static_cast<f32>(side) * 0.5f));
-        const f32 x1 = x0 + static_cast<f32>(side);
-        const f32 z1 = z0 + static_cast<f32>(side);
-        const Vector3 heading = navigator_.goal();
-        if (!navigator_.under_way() || heading.x < x0 || heading.x > x1 || heading.z < z0 ||
-            heading.z > z1) {
-            set_path_goal(
-                {std::clamp(position().x, x0, x1), at.y, std::clamp(position().z, z0, z1)}, ctx);
+    if (!can_fly()) {
+        const f32 gx = at.x - position().x;
+        const f32 gz = at.z - position().z;
+        if (!weapon && gx * gx + gz * gz <= 1.0f) {
+            navigator_.abort_move();
+            return OrderStep::Hold;
         }
-        nav_update();
+        if (navigator_.busy()) {
+            approach_update(ctx);
+        } else if (!looked) {
+            set_task_goal(at, ctx);
+            nav_update();
+        }
         return OrderStep::Hold;
     }
-    const f32 gx = goal.x - position().x;
-    const f32 gz = goal.z - position().z;
-    if (!weapon && gx * gx + gz * gz <= 1.0f) {
-        navigator_.abort_move();
-        return OrderStep::Hold;
-    }
-    if (!navigator_.is_moving() || navigator_.goal().x != goal.x || navigator_.goal().z != goal.z) {
-        set_path_goal(goal, ctx);
+    if (!navigator_.is_moving() || navigator_.goal().x != at.x || navigator_.goal().z != at.z) {
+        set_path_goal(at, ctx);
     }
     nav_update();
     return OrderStep::Hold;

@@ -270,6 +270,54 @@ TEST_CASE("Inside its weapon's minimum range, a unit backs off from its target a
     CHECK(ticks >= 11);
 }
 
+TEST_CASE("Backing off from a target too close, a unit goes GuardScanRadius from it measured in "
+          "three axes, to a place PrepareMove finds",
+          "[attack-reach]") {
+    const std::string scene = GENERATE("plain", "a unit there", "a target above");
+    INFO(scene);
+    LuaGuard g;
+    SimState sim(g.L, nullptr);
+    land(sim);
+    Unit* u = attacker(sim, 20.5f, 64.5f, {{30.0f, kSurface}});
+    osc::blueprints::UnitFootprints footprints;
+    footprints.main.size_x = 1;
+    footprints.main.size_z = 1;
+    footprints.main.caps = osc::blueprints::occupancy::kLand;
+    u->set_footprints(footprints);
+    u->set_guard_scan_radius(10.0f);
+    u->weapons()[0]->min_range = 6.0f;
+    Unit* target = foe(sim, 20.5f, 66.5f);
+    if (scene == "a target above") {
+        target->set_position({20.5f, 17.8f, 66.5f});
+        target->place_now();
+    }
+    if (scene == "a unit there") {
+        Unit* there = foe(sim, 20.5f, 56.5f);
+        osc::sim::CollisionShape box;
+        box.type = osc::sim::CollisionShapeType::BOX;
+        box.cy = 0.5f;
+        box.sx = 0.5f;
+        box.sy = 0.5f;
+        box.sz = 0.5f;
+        there->set_collision_shape(box);
+        there->place_now();
+    }
+    attack(*u, *target);
+    tick_until([&] { tick(sim, *u); }, "it backs off", 5,
+               [&] { return u->command_queue().front().backoff_wait == 9; });
+    const osc::sim::Vector3 goal = u->navigator().goal();
+    const f32 from_target = std::hypot(goal.x - 20.5f, goal.z - 66.5f);
+    const bool on_line = std::abs(goal.x - 20.5f) < 0.01f && std::abs(goal.z - 56.5f) < 0.01f;
+    INFO("goal " << goal.x << ", " << goal.z);
+    if (scene == "plain") {
+        CHECK(on_line);
+    } else if (scene == "a unit there") {
+        CHECK_FALSE(on_line);
+    } else {
+        CHECK(from_target < 9.0f);
+    }
+}
+
 TEST_CASE("Closing in, a unit keeps its goal till a MOBILE target is more than 10 off where it was "
           "when the goal was set",
           "[attack-reach]") {

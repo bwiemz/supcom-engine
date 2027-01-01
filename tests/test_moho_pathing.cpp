@@ -460,6 +460,78 @@ TEST_CASE("With Moho pathing a destination the unit won't fit moves to the neare
     CHECK(ticks < 300);
 }
 
+namespace {
+
+void arm_for_ground(Unit& u, f32 max_range, f32 min_range = 0.0f) {
+    auto gun = std::make_unique<osc::sim::Weapon>();
+    gun->target_priorities = {osc::sim::parse_category_list("ALLUNITS")};
+    gun->max_range = max_range;
+    gun->min_range = min_range;
+    gun->fire_clock = 1000000;
+    u.add_weapon(std::move(gun));
+}
+
+void attack_ground(Unit& u, f32 x, f32 y, f32 z) {
+    osc::sim::UnitCommand cmd;
+    cmd.type = osc::sim::CommandType::Attack;
+    cmd.target_pos = {x, y, z};
+    u.push_command(cmd, true);
+}
+
+} // namespace
+
+TEST_CASE("With Moho pathing an attack on the ground out of reach gives the navigator its weapon's "
+          "square about the point",
+          "[moho_pathing][ground-attack]") {
+    World w(true);
+    Unit& tank = *w.make("tank", 20.5f, 60.5f);
+    arm_for_ground(tank, 10.0f);
+    attack_ground(tank, 90.0f, 10.0f, 60.0f);
+    w.sim.tick();
+    REQUIRE(tank.navigator().square());
+    CHECK(*tank.navigator().square() == osc::sim::OccupancyRect{85, 55, 95, 65});
+}
+
+TEST_CASE("With Moho pathing a unit too close to a point it attacks backs off GuardScanRadius "
+          "through PrepareMove, measured in three axes, and looks again 9 ticks on",
+          "[moho_pathing][ground-attack]") {
+    const std::string scene = GENERATE("plain", "a unit there", "a point above");
+    INFO(scene);
+    World w(true);
+    Unit& tank = *w.make("tank", 60.5f, 60.5f);
+    arm_for_ground(tank, 30.0f, 10.0f);
+    tank.set_guard_scan_radius(12.0f);
+    if (scene == "a unit there") {
+        w.make("tank", 50.5f, 60.5f);
+    }
+    const f32 y = scene == "a point above" ? 15.0f : 10.0f;
+    attack_ground(tank, 62.5f, y, 60.5f);
+    tick_until([&] { w.sim.tick(); }, "it backs off", 5,
+               [&] { return tank.command_queue().front().backoff_wait == 9; });
+    const osc::sim::Vector3 goal = tank.navigator().goal();
+    const f32 from_point = std::hypot(goal.x - 62.5f, goal.z - 60.5f);
+    const auto cell = osc::sim::footprint_rect(tank.footprint(), goal.x, goal.z);
+    const bool on_line = cell.x0 == 50 && cell.z0 == 60;
+    if (scene == "plain") {
+        CHECK(from_point == Catch::Approx(12.0f));
+        CHECK(on_line);
+    } else if (scene == "a unit there") {
+        CHECK_FALSE(on_line);
+    } else {
+        CHECK(from_point < 11.0f);
+    }
+    const osc::sim::Vector3 was = tank.position();
+    for (int t = 0; t < 8; ++t) {
+        w.sim.tick();
+        CAPTURE(t);
+        CHECK(tank.navigator().goal().x == goal.x);
+        CHECK(tank.navigator().goal().z == goal.z);
+    }
+    CHECK(std::hypot(tank.position().x - was.x, tank.position().z - was.z) > 0.5f);
+    w.sim.tick();
+    CHECK(tank.command_queue().front().backoff_wait == 9);
+}
+
 TEST_CASE("With Moho pathing a move keeps its goal cell when a structure takes it on the way: "
           "waiting for the way on, the unit stops beside it, not at another cell",
           "[moho_pathing]") {
