@@ -1251,6 +1251,7 @@ bool Unit::step_course(f64 dt, SimContext& ctx) {
     case AirCourse::Kind::Hold: hold_altitude(dt, ctx.terrain, course.altitude); break;
     case AirCourse::Kind::HoverLow: hover_low(dt, ctx); break;
     case AirCourse::Kind::Settle: settle_step(course.at, course.heading, dt, ctx.terrain); break;
+    case AirCourse::Kind::Dock: dock_step(course, dt, ctx); break;
     case AirCourse::Kind::None: break;
     }
     return true;
@@ -1392,6 +1393,7 @@ bool Unit::end_gone_loading(SimContext& ctx) {
 
 bool Unit::end_gone_tasks(SimContext& ctx) {
     static constexpr u64 kGoneTaskStateMask =
+        (u64{1} << static_cast<u8>(UnitState::AssistingCommander)) |
         (u64{1} << static_cast<u8>(UnitState::Ferrying)) |
         (u64{1} << static_cast<u8>(UnitState::WaitForFerry)) |
         (u64{1} << static_cast<u8>(UnitState::AssistMoving)) |
@@ -1576,6 +1578,18 @@ bool Unit::end_gone_tasks(SimContext& ctx) {
             return false;
         }
     }
+    if (has_unit_state(UnitState::AssistingCommander) && !pod_assist_order()) {
+        static const CategoryName kStaging{"PODSTAGINGPLATFORM"};
+        const Entity* creator = ctx.registry.find(creator_id());
+        end_pod_assist(creator && creator->is_unit() &&
+                               static_cast<const Unit*>(creator)->has_category(kStaging)
+                           ? creator_id()
+                           : EntityId(),
+                       ctx);
+        if (order_step_ended()) {
+            return false;
+        }
+    }
     return true;
 }
 
@@ -1647,6 +1661,7 @@ void Unit::tick_commands(f64 dt, SimContext& ctx) {
     // Single-branch idle fast path: structures and idle combat units with empty queues and no
     // active order/transport/builder/manual-fire state exit in O(1).
     static constexpr u64 kIdleGoneStateMask =
+        (u64{1} << static_cast<u8>(UnitState::AssistingCommander)) |
         (u64{1} << static_cast<u8>(UnitState::Ferrying)) |
         (u64{1} << static_cast<u8>(UnitState::WaitForFerry)) |
         (u64{1} << static_cast<u8>(UnitState::AssistMoving)) |
@@ -1693,7 +1708,7 @@ void Unit::tick_commands(f64 dt, SimContext& ctx) {
         });
     }
 
-    if (transport_id_) {
+    if (transport_id_ && !has_unit_state(UnitState::AssistingCommander)) {
         Entity* platform = registry.find(transport_id_);
         if (platform && !platform->destroyed() && platform->is_unit() &&
             static_cast<Unit*>(platform)->is_staging_platform() &&
@@ -1707,8 +1722,11 @@ void Unit::tick_commands(f64 dt, SimContext& ctx) {
     // A landed aircraft given an order goes back to the air before it
     // carries the order out (Moho's motion target set, layer Air); so does an
     // experimental one made on the ground, with no order.
+    const bool docks =
+        !command_queue_.empty() && command_queue_.front().type == CommandType::AssistCommander &&
+        command_queue_.front().begun && command_queue_.front().pod_phase != PodPhase::Preparing;
     if (can_fly() && !is_being_built() && (!command_queue_.empty() || lifts_off_) &&
-        !parent_entity_id() &&
+        !parent_entity_id() && !transport_id_ && !docks &&
         (layer_.kind() == UnitLayer::Land || layer_.kind() == UnitLayer::Water)) {
         take_off(ctx);
         if (order_step_ended()) {
@@ -1797,6 +1815,9 @@ void Unit::update(f64 dt, SimContext& ctx, bool known_stationary) {
             manage_resources(ctx.sim ? ctx.sim->get_army(army()) : nullptr);
         } else {
             holds_storage_ = false;
+        }
+        if (command_queue_.empty() && ctx.sim && is_pod()) {
+            ctx.sim->issue_pod_assist(*this);
         }
         validate_rally_orders(ctx);
     }
@@ -2443,6 +2464,10 @@ bool Unit::motion_tick(f64 dt, SimContext& ctx) {
             stand_on_ground(ctx.terrain, pending_position(), pending_orientation(), false);
         }
     } else {
+        if (air_flight_) {
+            air_flight_->horz_far = false;
+            air_flight_->horz_combat = false;
+        }
         flown = step_course(dt, ctx);
         if (!in_registry()) {
             return false;
@@ -4927,22 +4952,27 @@ const char* motion_horz_name(Unit::MotionHorz motion) {
 /// and passes it to every weapon (FiringRandomnessWhileMoving, packing to
 /// move).
 void Unit::update_motion_horz(lua_State* L, bool crossing, const Vector3& from) {
-    MotionHorz next = motion_horz_;
+    MotionHorz next = MotionHorz::Stopped;
     if (can_fly() && (immobile_ || is_stunned())) {
-        next = MotionHorz::Stopped;
-    } else if (is_air_unit()) {
-        const bool moving = current_airspeed_ > 0.01f;
-        const bool at_top = current_airspeed_ >= 0.99f * max_airspeed_;
-        switch (motion_horz_) {
-        case MotionHorz::Stopped:
-            if (moving) next = MotionHorz::Cruise;
-            break;
-        case MotionHorz::Cruise:
-        case MotionHorz::TopSpeed:
-            if (!moving) next = MotionHorz::Stopping;
-            else next = at_top ? MotionHorz::TopSpeed : MotionHorz::Cruise;
-            break;
-        case MotionHorz::Stopping: next = moving ? MotionHorz::Cruise : MotionHorz::Stopped; break;
+        raise_motion_horz(next, L);
+        return;
+    }
+    if (is_air_unit()) {
+        // CalcMoveAir: the planar speed of the unit's last step against its top speed.
+        const f32 ground =
+            std::sqrt(tick_velocity_.x * tick_velocity_.x + tick_velocity_.z * tick_velocity_.z);
+        const EntityRegistry* reg = registry();
+        f32 top = max_airspeed_ * speed_mult_ / (reg ? transport_load_factor(*reg) : 1.0f);
+        if (!command_queue_.empty() && command_queue_.front().speed_cap > 0.0f) {
+            top = std::min(top, command_queue_.front().speed_cap);
+        }
+        const AirFlightCold* af = air_flight_.get();
+        if (af && af->horz_far) {
+            next = ground > top * 0.080000006f ? MotionHorz::TopSpeed : MotionHorz::Cruise;
+        } else if (!(af && af->horz_combat)) {
+            next = top * 0x1.47ae16p-8f > ground ? MotionHorz::Stopped : MotionHorz::Stopping;
+        } else {
+            next = MotionHorz::Cruise;
         }
     } else if (common_move_ != CommonMove::None) {
         next = common_motion_horz(from);

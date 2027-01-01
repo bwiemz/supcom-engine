@@ -73,6 +73,7 @@ enum class CommandType : u8 {
     TransportReverseLoad = 86,
     // Moho's UNITCOMMAND_KillSelf (IssueKillSelf, the console's KillSelectedUnits).
     KillSelf = 87,
+    AssistCommander = 88,
 };
 
 /// Moho's CommandIsInstant: an order that takes no move of its own.
@@ -135,6 +136,7 @@ inline int moho_command_number(CommandType type, bool formed) {
     case CommandType::DestroySelf: return 31;
     case CommandType::AssistMove: return 37;
     case CommandType::SpecialAction: return 38;
+    case CommandType::AssistCommander: return 29;
     }
     return 0;
 }
@@ -151,6 +153,9 @@ enum class AssistPhase : u8 {
     Walking,       ///< a land unit's: it drives to the goal, or boards its transport
     LoadPreparing, ///< a transport's: its load made, which takes its units next tick
 };
+
+/// CUnitPodAssist's task states.
+enum class PodPhase : u8 { Preparing, Waiting, Starting, Processing, Complete };
 
 /// Where a refuel order is (Moho's CUnitRefuel task states, M206r).
 enum class DockPhase : u8 {
@@ -380,6 +385,8 @@ struct UnitCommand {
     bool guard_bound = false;
     /// Moho's CUnitRepairTask isSilo.
     bool silo_assist = false;
+    /// Runtime state.
+    PodPhase pod_phase = PodPhase::Waiting;
     /// What a patrol leg has gone to reclaim, not to be picked again on it
     /// (Moho's patrol task's entity set). Runtime state.
     std::vector<EntityId> patrol_claimed;
@@ -413,7 +420,7 @@ inline EntityId load_transport(const UnitCommand& c) {
 /// Moho's UNITCOMMAND number of order `c` (see the CommandType overload): an
 /// unload of chosen cargo is TransportUnloadSpecificUnits. The engine has no
 /// order Moho numbers 9 (BuildAssist: a build helped is a Repair here), 26,
-/// 29 (AssistCommander: a Guard), 31, 33, 37 or 38.
+/// 31, 33, 37 or 38.
 inline int moho_command_number(const UnitCommand& c) {
     if (c.type == CommandType::TransportUnload && !c.unload_ids.empty()) return 25;
     return moho_command_number(c.type, c.formed || c.form_attack);

@@ -48,6 +48,7 @@ static const char* command_name(sim::CommandType type) {
     case sim::CommandType::SpecialAction: return "Special Action";
     case sim::CommandType::AssistMove: return "Moving";
     case sim::CommandType::Pause: return "Pausing";
+    case sim::CommandType::AssistCommander: return "Assisting";
     }
     return "Idle";
 }
