@@ -27,7 +27,7 @@ namespace {
 
 constexpr char kMagic[8] = {'O', 'S', 'C', 'S', 'I', 'M', '0', '1'};
 constexpr u32 kVersion =
-    197; // 2: entities' wanted loops (M216b);
+    198; // 2: entities' wanted loops (M216b);
          // 162: Waitable multi-waiter list, Platoon per-squad target priorities;
          // 3: emitter overrides (M214d);
          // 4: jammers' fake blips (M215e); 5: intel handles (M215g);
@@ -235,6 +235,7 @@ constexpr u32 kVersion =
          // 195: an army's storage total and each unit's storage in it (Moho's CEconStorage)
          // 196: launch orders' fire-at task
          // 197: a unit's target blip lane, and the target each weapon last kept it for
+         // 198: a formation slot's weight
 
 
 // Past any game's ids (entities_ is indexed by id: a late game's runs to a
@@ -279,6 +280,11 @@ void save_formation(StateWriter& w, const Formation& f) {
     w.ids(f.units);
     w.i32v(f.max_size);
     save_spots(w, f.offsets);
+    w.size(f.weights.size());
+    for (const auto& [id, weight] : f.weights) {
+        w.id(id);
+        w.f32v(weight);
+    }
     save_spots(w, f.places);
     w.size(f.taken.size());
     for (const Formation::Taken& t : f.taken) {
@@ -311,6 +317,11 @@ Formation load_formation(StateReader& r) {
     f.units = r.ids();
     f.max_size = r.i32v();
     f.offsets = load_spots(r);
+    const size_t weights = r.size(12);
+    for (size_t i = 0; i < weights; ++i) {
+        const EntityId id = r.id();
+        f.weights[id] = r.f32v();
+    }
     f.places = load_spots(r);
     f.taken.resize(r.size(12));
     for (Formation::Taken& t : f.taken) {
