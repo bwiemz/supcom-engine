@@ -89,9 +89,9 @@ const sim::Entity* hover_entity(const sim::SimState& sim, const sim::Entity* e) 
     return same_id(creator->blueprint_id(), upgrades_from(sim, unit.blueprint_id())) ? creator : e;
 }
 
-// Moho's func_GetRightMouseButtonAction: a unit riding another is busy.
+// func_GetRightMouseButtonAction.
 bool capture_target(const sim::Unit& u) {
-    return u.capturable() && !u.is_being_built() && !u.parent_entity_id();
+    return u.capturable() && !u.is_being_built() && !u.attached();
 }
 
 sim::MeshBounds mesh_box(const sim::Unit& unit) {
@@ -123,7 +123,7 @@ std::optional<sim::CommandType> friendly_mode(sim::SimState& sim,
     const auto has = [&](const char* cap) {
         return any([&](const sim::Unit* u) { return u->has_command_cap(cap); });
     };
-    if (target.has_category("RECLAIMFRIENDLY") && !target.parent_entity_id() &&
+    if (target.has_category("RECLAIMFRIENDLY") && !target.attached() &&
         sim::reclaim_target_valid(target) && has("RULEUCC_Reclaim")) {
         return sim::CommandType::Reclaim;
     }
@@ -1224,7 +1224,7 @@ InputHandler::right_click_orders(sim::SimState& sim, f32 wx, f32 wz, bool* inval
             mode = sim::CommandType::Attack;
         } else if (tu && capture_target(*tu) && selection_has("RULEUCC_Capture")) {
             mode = sim::CommandType::Capture;
-        } else if (tu && !tu->parent_entity_id() && sim::reclaim_target_valid(*tu) &&
+        } else if (tu && !tu->attached() && sim::reclaim_target_valid(*tu) &&
                    selection_has("RULEUCC_Reclaim")) {
             mode = sim::CommandType::Reclaim;
         } else if (selection_has("RULEUCC_Attack")) {
@@ -2077,6 +2077,9 @@ sim::EntityId InputHandler::unit_under(sim::SimState& sim, f32 wx, f32 wz, bool 
             !unit.has_category("FERRYBEACON")) {
             continue;
         }
+        if (!cursor_picks(sim, unit, unit.position())) {
+            continue;
+        }
         consider(unit, view_.position(*e), view_.orientation(*e), hovered.entity_id());
     }
     if (own_only || player_army_ < 0) {
@@ -2086,7 +2089,8 @@ sim::EntityId InputHandler::unit_under(sim::SimState& sim, f32 wx, f32 wz, bool 
         const sim::Entity* jammer = sim.entity_registry().find(fake.jammer);
         if (fake.sensed && !fake.known_fake && jammer && jammer->is_unit() &&
             fake.position.x >= x0 - reach && fake.position.x <= x1 + reach &&
-            fake.position.z >= z0 - reach && fake.position.z <= z1 + reach) {
+            fake.position.z >= z0 - reach && fake.position.z <= z1 + reach &&
+            cursor_picks(sim, static_cast<const sim::Unit&>(*jammer), fake.position)) {
             consider(static_cast<const sim::Unit&>(*jammer), fake.position, jammer->orientation(),
                      fake.blip);
         }
@@ -2242,6 +2246,28 @@ Sight InputHandler::sight(const sim::Entity& e) const {
 
 bool InputHandler::shown(const sim::Entity& e) const {
     return shows_icon(sight(e));
+}
+
+bool InputHandler::cursor_picks(const sim::SimState& sim, const sim::Unit& unit,
+                                const sim::Vector3& at) const {
+    static const sim::CategoryName kCarrier{"CARRIER"};
+    const sim::Entity* holder = sim.entity_registry().find(carrier_of(unit));
+    if (holder && holder->is_unit() &&
+        static_cast<const sim::Unit*>(holder)->has_category(kCarrier)) {
+        return false;
+    }
+    if (unit.army() == player_army_) {
+        return true;
+    }
+    if (sim.has_playable_rect()) {
+        const auto x = static_cast<i32>(at.x);
+        const auto z = static_cast<i32>(at.z);
+        if (x < static_cast<i32>(sim.playable_x0()) || x >= static_cast<i32>(sim.playable_x1()) ||
+            z < static_cast<i32>(sim.playable_z0()) || z >= static_cast<i32>(sim.playable_z1())) {
+            return false;
+        }
+    }
+    return !unit.attached();
 }
 
 std::array<f32, 2> InputHandler::footprint_of(const std::string& bp) const {

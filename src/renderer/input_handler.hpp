@@ -511,6 +511,9 @@ private:
     const ReconView* recon_ = nullptr;
     /// Whether the player's intel shows `e` (anything, without a view).
     bool shown(const sim::Entity& e) const;
+    /// CursorPicks.
+    bool cursor_picks(const sim::SimState& sim, const sim::Unit& unit,
+                      const sim::Vector3& at) const;
     std::unordered_set<sim::EntityId> selected_;
     std::set<sim::EntityId> extra_select_;
     std::unordered_map<sim::EntityId, u32> refresh_requests_;
