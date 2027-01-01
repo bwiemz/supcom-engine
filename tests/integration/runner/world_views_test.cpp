@@ -186,7 +186,8 @@ void test_world_views(TestContext& ui, TestContext& sim, ui::UIControlRegistry& 
         const f32 focus2_z = number(ui, "GetCamera('WorldCamera2'):GetFocusPosition()[3]");
         run(R"(
             local view = import('/lua/ui/game/worldview.lua').viewRight
-            __osc_right_ground = UnProject(view, Vector2(view.Width() / 2, view.Height() / 2))
+            __osc_right_ground = UnProject(view, Vector2(view.Left() + view.Width() / 2,
+                                                         view.Top() + view.Height() / 2))
         )");
         const f32 ground_x = number(ui, "__osc_right_ground[1]");
         const f32 ground_z = number(ui, "__osc_right_ground[3]");

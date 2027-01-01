@@ -2619,6 +2619,8 @@ void Renderer::render_snapshot(const sim::FrameView& view, const BuildGhost* gho
     Frustum frustum(vp);
 
     cartographic_view_.reset(); // until a minimap view draws it
+    minimap_zoom_ratio_ = 1.0f;
+    minimap_views_.clear();
     minimap_record_slot_.reset();
     // Temporarily expose Phase A's collection flag to update_frame_scene.
     ui_collected_this_frame_ = ui_collected;
@@ -2872,7 +2874,7 @@ Camera& Renderer::add_camera(const std::string& name) {
     }
     if (&camera != &camera_) {
         // A view's camera starts afresh, as CameraImpl's constructor resets it
-        camera.set_viewport(static_cast<f32>(window_width_), static_cast<f32>(window_height_));
+        camera.set_viewport(1.0f, 1.0f);
         camera.copy_options(camera_);
         if (terrain_ && ground_) {
             camera.set_ground(&*ground_, terrain_->has_water(), terrain_->water_elevation());
@@ -3973,11 +3975,17 @@ void Renderer::update_frame_scene(u32 fi, const std::array<f32, 16>& vp, const F
                 // frame, the others the terrain texture.
                 ui::ControlRect at = r;
                 VkDescriptorSet cartographic = VK_NULL_HANDLE;
+                std::optional<MinimapWorld> world;
                 if (wv.is_cartographic() && !cartographic_view_ && terrain_) {
-                    const auto m = cartographic_minimap(
+                    auto m = cartographic_minimap(
                         r.x, r.y, r.w, r.h, static_cast<f32>(terrain_->map_width()),
                         static_cast<f32>(terrain_->map_height()), ui_scale_);
                     if (m) {
+                        world = minimap_world(wv, m->rect);
+                        m->frame.x0 = world->x0;
+                        m->frame.z0 = world->z0;
+                        m->frame.x1 = world->x1;
+                        m->frame.z1 = world->z1;
                         MinimapCacheKey key = make_minimap_cache_key(view, m->frame, wv.lod_scale(),
                                                                      ghost, selected_ids);
                         const bool can_reuse =
@@ -4017,9 +4025,18 @@ void Renderer::update_frame_scene(u32 fi, const std::array<f32, 16>& vp, const F
                         }
                     }
                 }
+                if (!world && terrain_) {
+                    world = minimap_world(wv, {at.x, at.y, at.w, at.h});
+                }
+                std::optional<MapArea> map;
+                if (world) {
+                    map = map_area(at.x, at.y, at.w, at.h, *world,
+                                   static_cast<f32>(terrain_->map_width()),
+                                   static_cast<f32>(terrain_->map_height()));
+                }
                 minimap_renderer_.paint(view, camera_, texture_cache_, at.x, at.y, at.w, at.h,
                                         window_width_, window_height_, selected_ids, L, out,
-                                        resources, cartographic);
+                                        resources, cartographic, map);
                 painted_minimap_.insert(painted_minimap_.end(),
                                         out.begin() + static_cast<std::ptrdiff_t>(first), out.end());
             };
@@ -5180,18 +5197,19 @@ void Renderer::poll_events(f64 dt) {
         camera_.set_viewport(static_cast<f32>(window_width_), static_cast<f32>(window_height_));
         // Its clocks: the system's, and the game's
         camera_.set_clocks(glfwGetTime(), camera_game_time_);
-        CameraInput in = camera_.read_input(window_.get());
-        in.nis = nis_mode_;
-        take_scrub(in);
+        CameraInput in = camera_input();
+        if (over_minimap(in)) {
+            camera_.set_mouse_enabled(false);
+        }
         camera_.apply(in, dt);
-        settle_scrub(views);
+        drive_minimap_cameras(in, dt);
+        settle_scrub(with_minimaps(views));
         return;
     }
     // Each view's camera takes the mouse over it; only the one that GetsGlobalCameraCommands
     // takes the keys' and the screen edges' pans and spins (CUIWorldView::Frame)
-    CameraInput in = camera_.read_input(window_.get());
-    in.nis = nis_mode_;
-    take_scrub(in);
+    CameraInput in = camera_input();
+    const bool minimap = over_minimap(in);
     for (const SceneView& v : views) {
         Camera& c = *v.camera;
         if (&c != &camera_) {
@@ -5201,7 +5219,7 @@ void Renderer::poll_events(f64 dt) {
         }
         c.set_viewport(v.w, v.h);
         c.set_clocks(glfwGetTime(), camera_game_time_);
-        c.set_mouse_enabled(!mouse_over_ui_ && v.contains(in.mouse_x, in.mouse_y));
+        c.set_mouse_enabled(!mouse_over_ui_ && !minimap && v.contains(in.mouse_x, in.mouse_y));
         if (!c.input_enabled()) {
             c.frame(dt);
             continue;
@@ -5216,7 +5234,51 @@ void Renderer::poll_events(f64 dt) {
         }
         c.apply(own, dt);
     }
-    settle_scrub(views);
+    drive_minimap_cameras(in, dt);
+    settle_scrub(with_minimaps(views));
+}
+
+CameraInput Renderer::camera_input() {
+    CameraInput in = camera_.read_input(window_.get());
+    in.nis = nis_mode_;
+    if (scripted_pointer_) {
+        const auto at = core::ui_to_pixels(scripted_pointer_->x, scripted_pointer_->y, ui_scale_);
+        in.mouse_x = static_cast<f32>(at[0]);
+        in.mouse_y = static_cast<f32>(at[1]);
+        in.middle = (scripted_pointer_->buttons & (1u << GLFW_MOUSE_BUTTON_MIDDLE)) != 0;
+    }
+    take_scrub(in);
+    return in;
+}
+
+bool Renderer::over_minimap(const CameraInput& in) const {
+    return !mouse_over_ui_ &&
+           std::any_of(minimap_views_.begin(), minimap_views_.end(),
+                       [&](const SceneView& v) { return v.contains(in.mouse_x, in.mouse_y); });
+}
+
+void Renderer::drive_minimap_cameras(const CameraInput& in, f64 dt) {
+    for (const SceneView& v : minimap_views_) {
+        Camera& c = *v.camera;
+        c.copy_options(camera_);
+        const auto& rect = camera_.playable_rect();
+        c.set_playable_rect(rect[0], rect[1], rect[2], rect[3]);
+        c.set_viewport(v.w, v.h);
+        c.set_clocks(glfwGetTime(), camera_game_time_);
+        c.set_mouse_enabled(!mouse_over_ui_ && v.contains(in.mouse_x, in.mouse_y));
+        CameraInput own = in;
+        own.mouse_x -= v.x;
+        own.mouse_y -= v.y;
+        own.up = own.down = own.left = own.right = false;
+        own.insert = own.del = own.space = false;
+        own.at_left = own.at_right = own.at_top = own.at_bottom = false;
+        c.apply(own, dt);
+    }
+}
+
+std::vector<SceneView> Renderer::with_minimaps(std::vector<SceneView> views) const {
+    views.insert(views.end(), minimap_views_.begin(), minimap_views_.end());
+    return views;
 }
 
 void Renderer::take_scrub(CameraInput& in) {
@@ -5660,16 +5722,28 @@ void Renderer::update_minimap_overlays(const sim::FrameView& view, const BuildGh
                                        lua_State* L,
                                        const std::unordered_set<sim::EntityId>* selected_ids,
                                        f32 span, u32 fi) {
-    // Cartographic::Render runs the range renderer with the minimap's
-    // camera: the units in its view (the whole map) at its zoom, its largest
-    // (minimap.lua's CameraReset, then SetMaxZoomMult(1.0) clamps it there)
     const Frustum frustum(cartographic_.view_proj(*cartographic_view_));
     const RangeScene scene =
         collect_range_scene(*range_overlays_, view, frustum, player_army_, selected_ids, hovered_,
                             ghost ? &ghost->blueprint_id : nullptr, ghost ? ghost->cursor_x : 0.0f,
                             ghost ? ghost->cursor_z : 0.0f, range_blueprints_, L);
     minimap_ranges_.update(range_batches(*range_overlays_, scene), range_overlays_->settings(),
-                           span, 1.0f, fi);
+                           span, minimap_zoom_ratio_, fi);
+}
+
+MinimapWorld Renderer::minimap_world(const ui::WorldView& wv, const MapArea& shown) {
+    const auto map_w = static_cast<f32>(terrain_->map_width());
+    const auto map_h = static_cast<f32>(terrain_->map_height());
+    Camera* own = wv.own_camera();
+    if (!own) {
+        return whole_map_world(shown.w, shown.h, map_w, map_h);
+    }
+    // CUIWorldView::DoRender.
+    own->set_viewport(shown.w * ui_scale_, shown.h * ui_scale_);
+    minimap_views_.push_back({own, shown.x * ui_scale_, shown.y * ui_scale_, shown.w * ui_scale_,
+                              shown.h * ui_scale_, false, true, &wv});
+    minimap_zoom_ratio_ = own->zoom() / own->max_zoom();
+    return camera_world(*own);
 }
 
 void Renderer::update_fog(const sim::FrameView& view, u32 fi) {

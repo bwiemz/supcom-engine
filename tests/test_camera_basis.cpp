@@ -37,7 +37,7 @@ Camera camera_over(const map::Heightmap& ground) {
 }
 
 f32 max_zoom() {
-    return 256.0f * 1.4f * kAspect;
+    return (256.0f + 5.0f) * 1.4f * kAspect;
 }
 
 /// Moho's log-zoom blend: 0 at the nearest zoom, 1 at the farthest.
@@ -56,16 +56,28 @@ std::array<f32, 2> ndc(const Camera& cam, f32 x, f32 y, f32 z) {
 
 } // namespace
 
-TEST_CASE("The farthest zoom is the rect's extent times 1.4, at the view's aspect (M217f)",
+TEST_CASE("The farthest zoom is the rect's extent and the border times 1.4, at the view's aspect",
           "[camera]") {
     const map::Heightmap ground = flat();
     Camera cam = camera_over(ground);
     CHECK_THAT(cam.max_zoom(), WithinRel(max_zoom(), 1e-5f));
     // A playable rect narrows it; SetMaxZoomMult scales it
     cam.set_playable_rect(64.0f, 64.0f, 192.0f, 160.0f);
-    CHECK_THAT(cam.max_zoom(), WithinRel(std::max(128.0f * 1.4f, 96.0f * 1.4f * kAspect), 1e-5f));
+    CHECK_THAT(cam.max_zoom(), WithinRel(std::max(133.0f * 1.4f, 101.0f * 1.4f * kAspect), 1e-5f));
     cam.set_max_zoom_mult(2.0f);
-    CHECK_THAT(cam.max_zoom(), WithinRel(std::max(128.0f * 2.0f, 96.0f * 2.0f * kAspect), 1e-5f));
+    CHECK_THAT(cam.max_zoom(), WithinRel(std::max(133.0f * 2.0f, 101.0f * 2.0f * kAspect), 1e-5f));
+}
+
+TEST_CASE("The farthest zoom over a 1024 map, as the original's on SCMP_009", "[camera]") {
+    Camera cam;
+    cam.init(1024.0f, 1024.0f);
+    cam.set_viewport(1600.0f, 900.0f);
+    CHECK_THAT(cam.max_zoom(), WithinAbs(2561.067, 0.001));
+    cam.set_viewport(1.0f, 1.0f);
+    CHECK_THAT(cam.max_zoom(), WithinAbs(1440.6, 0.001));
+    cam.set_viewport(201.0f, 162.0f);
+    cam.set_max_zoom_mult(1.0f);
+    CHECK_THAT(cam.max_zoom(), WithinAbs(1276.722, 0.001));
 }
 
 TEST_CASE("CameraReset: the whole map from above (M217f)", "[camera]") {

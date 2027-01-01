@@ -49,6 +49,7 @@
 #include "sim/world_snapshot.hpp"
 #include "ui/console.hpp"
 #include "ui/key_codes.hpp"
+#include "ui/lazyvar.hpp"
 #include "ui/ui_control.hpp"
 #include "ui/world_view.hpp"
 #include "ui/wld_ui_provider.hpp"
@@ -85,7 +86,8 @@ namespace {
 // Headless (no renderer) the camera methods answer with the renderer
 // camera's defaults, so UI scripts run the same in tests.
 // A 1024 map's farthest zoom at 4:3 (the renderer camera's defaults)
-constexpr f32 kHeadlessMaxZoom = 1024.0f * 1.4f * (1024.0f / 768.0f);
+constexpr f32 kHeadlessMaxZoom =
+    (1024.0f + renderer::Camera::kBorderSize) * 1.4f * (1024.0f / 768.0f);
 
 /// Add methods to a moho class table (moho[cls]) that register_moho_bindings
 /// made. Missing, it is a setup error: the UI's classes would lack them.
@@ -220,6 +222,16 @@ static int l_InternalCreateWldUIProvider(lua_State* L) {
 constexpr const char* kViewCamerasKey = "__osc_view_cameras";
 
 static void size_world_view(lua_State* L, ui::WorldView* wv) {
+    if (wv->is_minimap() && wv->lua_table_ref() >= 0) {
+        lua_rawgeti(L, LUA_REGISTRYINDEX, wv->lua_table_ref());
+        const ui::UILayout layout = ui::read_ui_rect_layout(L, lua_gettop(L));
+        lua_pop(L, 1);
+        const ui::ControlRect rect = ui::control_rect(layout.left, layout.top, layout.right,
+                                                      layout.bottom, layout.width, layout.height);
+        wv->set_viewport(static_cast<u32>(std::lround(rect.w)),
+                         static_cast<u32>(std::lround(rect.h)));
+        return;
+    }
     if (auto* r = get_renderer(L)) {
         const renderer::SceneView v = r->ui_view_of(wv->camera());
         wv->set_viewport(static_cast<u32>(std::lround(v.w)), static_cast<u32>(std::lround(v.h)));
@@ -260,18 +272,13 @@ static void bind_world_view(lua_State* L, ui::WorldView* wv, const std::string& 
     }
     auto* sim = get_sim(L);
     if (sim && sim->terrain()) wv->set_terrain(sim->terrain());
-    if (!wv->is_minimap()) {
-        // A new view's camera looks in perspective (CameraImpl's mIsOrtho
-        // starts 0), its Register then restoring a saved cartographic mode;
-        // one bound late keeps the mode it was given meanwhile
-        if (wv->camera()) {
-            wv->camera()->set_ortho(wv->is_cartographic());
-        }
-        if (name == renderer::CameraSet::kWorldCamera) {
-            lua_pushstring(L, "__osc_world_view");
-            lua_pushlightuserdata(L, wv);
-            lua_rawset(L, LUA_REGISTRYINDEX);
-        }
+    if (wv->own_camera()) {
+        wv->own_camera()->set_ortho(wv->is_cartographic());
+    }
+    if (!wv->is_minimap() && name == renderer::CameraSet::kWorldCamera) {
+        lua_pushstring(L, "__osc_world_view");
+        lua_pushlightuserdata(L, wv);
+        lua_rawset(L, LUA_REGISTRYINDEX);
     }
     spdlog::debug("WorldView bound: camera='{}', viewport={}x{}", wv->camera_name(),
                   wv->viewport_width(), wv->viewport_height());
@@ -1100,6 +1107,9 @@ static int l_UnProject(lua_State* L) {
     }
     if (wv) {
         size_world_view(L, wv);
+        const ui::UILayout layout = ui::read_ui_rect_layout(L, 1);
+        sx -= layout.left;
+        sy -= layout.top;
     }
     sim::Vector3 at{};
     if (!wv || !wv->camera() || !wv->get_mouse_world_pos(sx, sy, at.x, at.y, at.z)) {
@@ -1151,6 +1161,11 @@ static sim::Vector3 cursor_world_pos(lua_State* L) {
     if (auto* r = get_renderer(L)) {
         f64 dx = 0, dy = 0;
         r->ui_mouse_position(dx, dy);
+        if (wv->terrain() &&
+            r->minimap().world_at(static_cast<f32>(dx), static_cast<f32>(dy), at.x, at.z)) {
+            at.y = wv->terrain()->get_surface_height(at.x, at.z);
+            return at;
+        }
         renderer::pick_ground_in(r->ui_views(), static_cast<f32>(dx), static_cast<f32>(dy),
                                  wv->terrain(), at.x, at.y, at.z);
     }

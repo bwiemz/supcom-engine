@@ -573,6 +573,9 @@ public:
     /// The quads FA's minimap views painted last frame, in order (the map
     /// first, then resources, icons and the camera's outline).
     const std::vector<UIQuad>& painted_minimap() const { return painted_minimap_; }
+    const std::optional<CartographicRenderer::View>& minimap_frame() const {
+        return cartographic_view_;
+    }
 
     /// --legacy-hud: keep drawing the engine's C++ HUD placeholders (economy
     /// bars, minimap, selection panel, game-over banner) while FA's own game
@@ -867,6 +870,11 @@ private:
     void update_minimap_overlays(const sim::FrameView& view, const BuildGhost* ghost, lua_State* L,
                                  const std::unordered_set<sim::EntityId>* selected_ids, f32 span,
                                  u32 fi);
+    MinimapWorld minimap_world(const ui::WorldView& wv, const MapArea& shown);
+    CameraInput camera_input();
+    bool over_minimap(const CameraInput& in) const;
+    void drive_minimap_cameras(const CameraInput& in, f64 dt);
+    std::vector<SceneView> with_minimaps(std::vector<SceneView> views) const;
     /// The minimap's rings and fog into its cartographic frame (record()'s
     /// overlays), frame slot `fi`'s.
     void draw_minimap_overlays(VkCommandBuffer cmd, const f32* view_proj, const VkRect2D& area,
@@ -1175,6 +1183,8 @@ private:
     /// The cartographic frame a minimap view draws this frame (the first
     /// cartographic one painted), recorded before the scene's passes.
     std::optional<CartographicRenderer::View> cartographic_view_;
+    f32 minimap_zoom_ratio_ = 1.0f;
+    std::vector<SceneView> minimap_views_;
     /// Dirty key governing cartographic minimap & minimap_units_ re-rendering.
     struct MinimapCacheKey {
         u64 snapshot_serial = 0;

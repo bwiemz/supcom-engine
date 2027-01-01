@@ -29,6 +29,7 @@
 
 #include <GLFW/glfw3.h>
 
+#include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -493,6 +494,115 @@ TEST_CASE("forget_ui_controls drops the old UI's world views", "[ui][lua][render
 
     renderer.forget_ui_controls();
     CHECK(renderer.scene_views().empty());
+}
+
+TEST_CASE("A minimap's SetCartographic turns its own camera orthographic, not the WorldCamera",
+          "[ui][lua][renderer][minimap]") {
+    osc::lua::LuaState lua;
+    osc::sim::SimState sim(lua.raw(), nullptr);
+    osc::ui::UIControlRegistry registry;
+    osc::lua::register_moho_bindings(lua, sim);
+    osc::lua::register_ui_bindings(lua, registry);
+    osc::lua::register_user_bindings(lua);
+    osc::renderer::Renderer renderer;
+    lua_State* L = lua.raw();
+    lua_pushstring(L, "__osc_renderer");
+    lua_pushlightuserdata(L, &renderer);
+    lua_rawset(L, LUA_REGISTRYINDEX);
+
+    auto result = lua.do_string(R"(
+        mini = {}
+        setmetatable(mini, { __index = moho.UIWorldView })
+        moho.UIWorldView.__init(mini, GetFrame(0), 'MiniMap', 2, true, 'WorldCamera')
+        mini:SetCartographic(true)
+    )");
+    INFO((result.ok() ? std::string() : result.error().message));
+    REQUIRE(result.ok());
+    const osc::renderer::Camera* own = renderer.cameras().find("MiniMap");
+    REQUIRE(own);
+    CHECK(own->ortho());
+    CHECK_FALSE(renderer.camera().ortho());
+    REQUIRE(lua.do_string("mini:SetCartographic(false)").ok());
+    CHECK_FALSE(own->ortho());
+}
+
+namespace {
+
+struct MinimapFixture {
+    osc::lua::LuaState lua;
+    osc::sim::SimState sim{lua.raw(), nullptr};
+    osc::ui::UIControlRegistry registry;
+    osc::renderer::Renderer renderer;
+
+    MinimapFixture() {
+        osc::lua::register_moho_bindings(lua, sim);
+        osc::lua::register_ui_bindings(lua, registry);
+        osc::lua::register_user_bindings(lua);
+        lua_State* L = lua.raw();
+        lua_pushstring(L, "__osc_renderer");
+        lua_pushlightuserdata(L, &renderer);
+        lua_rawset(L, LUA_REGISTRYINDEX);
+        auto result = lua.do_string(R"(
+            mini = {}
+            setmetatable(mini, { __index = moho.UIWorldView })
+            moho.UIWorldView.__init(mini, GetFrame(0), 'MiniMap', 2, true, 'WorldCamera')
+            rawset(mini, 'Left', 23) rawset(mini, 'Top', 191)
+            rawset(mini, 'Right', 224) rawset(mini, 'Bottom', 353)
+            rawset(mini, 'Width', 201) rawset(mini, 'Height', 162)
+            rawset(mini, 'Depth', 2)
+            mini:SetCartographic(true)
+            mini:CameraReset()
+        )");
+        INFO((result.ok() ? std::string() : result.error().message));
+        REQUIRE(result.ok());
+    }
+    osc::renderer::Camera& camera() { return *renderer.cameras().find("MiniMap"); }
+    double number(const char* expr) {
+        REQUIRE(lua.do_string(std::string("__n = ") + expr).ok());
+        lua_State* L = lua.raw();
+        lua_getglobal(L, "__n");
+        const double v = lua_tonumber(L, -1);
+        lua_pop(L, 1);
+        return v;
+    }
+};
+
+} // namespace
+
+TEST_CASE("A minimap's camera reset before the view is drawn shows the first wheel notch",
+          "[ui][lua][renderer][minimap]") {
+    MinimapFixture f;
+    osc::renderer::Camera& camera = f.camera();
+    CHECK(camera.viewport_width() == 1.0f);
+    CHECK(camera.viewport_height() == 1.0f);
+    camera.set_max_zoom_mult(1.0f);
+    camera.set_viewport(402, 324);
+    CHECK(camera.requested_zoom() * std::exp2(-camera.zoom_amount()) < camera.max_zoom());
+}
+
+TEST_CASE("A minimap's Project and UnProject go through its own camera",
+          "[ui][lua][renderer][minimap]") {
+    using Catch::Matchers::WithinAbs;
+    MinimapFixture f;
+    osc::renderer::Camera& camera = f.camera();
+    camera.set_viewport(402, 324);
+    camera.set_max_zoom_mult(1.0f);
+    camera.set_pivot(100, 100);
+    camera.zoom(1);
+    camera.zoom(1);
+    camera.frame(1.0);
+    const auto world = osc::renderer::camera_world(camera);
+    REQUIRE(world.x1 - world.x0 < 0.9f * camera.max_zoom());
+
+    const double x = f.number("mini:Project({300, 20, 400})[1]");
+    const double y = f.number("mini:Project({300, 20, 400})[2]");
+    CHECK_THAT(x, WithinAbs((300.0 - world.x0) / (world.x1 - world.x0) * 201.0, 0.05));
+    CHECK_THAT(y, WithinAbs((400.0 - world.z0) / (world.z1 - world.z0) * 162.0, 0.05));
+
+    CHECK_THAT(f.number("UnProject(mini, {83, 241})[1]"),
+               WithinAbs(world.x0 + 60.0 / 201.0 * (world.x1 - world.x0), 0.05));
+    CHECK_THAT(f.number("UnProject(mini, {83, 241})[3]"),
+               WithinAbs(world.z0 + 50.0 / 162.0 * (world.z1 - world.z0), 0.05));
 }
 
 TEST_CASE("Hiding a control hides its children, each told by OnHide, as Moho's", "[ui][lua]") {

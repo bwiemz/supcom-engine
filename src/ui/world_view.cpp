@@ -42,10 +42,13 @@ void WorldView::register_camera(const std::string& name,
 }
 
 bool WorldView::project(f32 wx, f32 wy, f32 wz, f32& sx, f32& sy) const {
-    if (!camera_ || viewport_w_ == 0 || viewport_h_ == 0) return false;
+    const renderer::Camera* camera = is_minimap_ ? own_camera_ : camera_;
+    if (!camera || viewport_w_ == 0 || viewport_h_ == 0) {
+        return false;
+    }
 
     f32 aspect = static_cast<f32>(viewport_w_) / static_cast<f32>(viewport_h_);
-    auto vp = camera_->view_proj(aspect);
+    auto vp = camera->view_proj(aspect);
 
     // Transform world position by view-projection matrix (column-major)
     f32 cx = vp[0] * wx + vp[4] * wy + vp[8] * wz + vp[12];
@@ -69,13 +72,16 @@ bool WorldView::project(f32 wx, f32 wy, f32 wz, f32& sx, f32& sy) const {
 
 bool WorldView::get_mouse_world_pos(f32 sx, f32 sy,
                                      f32& wx, f32& wy, f32& wz) const {
-    if (!camera_ || viewport_w_ == 0 || viewport_h_ == 0) return false;
+    const renderer::Camera* camera = is_minimap_ ? own_camera_ : camera_;
+    if (!camera || viewport_w_ == 0 || viewport_h_ == 0) {
+        return false;
+    }
 
     f32 w = static_cast<f32>(viewport_w_);
     f32 h = static_cast<f32>(viewport_h_);
 
     // Where the cursor's ray meets the ground (or the water over it).
-    return camera_->pick_ground(sx, sy, w, h, terrain_, wx, wy, wz);
+    return camera->pick_ground(sx, sy, w, h, terrain_, wx, wy, wz);
 }
 
 void WorldView::zoom_scale(const ControlRect& rect, f32 x, f32 y, f32 rotation, f32 delta) {
