@@ -835,6 +835,7 @@ private:
     /// This frame's fog of war: the focus army's vision circles, for the
     /// world's and the minimap's vision renderers.
     void update_fog(const sim::FrameView& view, u32 fi);
+    void update_view_fog(u64 serial, u32 fi);
     /// The map's normal maps into the terrain's set (binding 21), and the
     /// normal target the normal pass draws (binding 26).
     void bind_terrain_normal_maps(const TerrainNormalMaps& normal_maps);
@@ -1225,8 +1226,6 @@ private:
     VisionRenderer vision_renderer_; ///< the world's fog of war (scene pass)
     bool fog_on_ = false;            ///< this frame's: a focus army, fog of war
     std::vector<RangeRing> fog_circles_;
-    u64 fog_circles_serial_ = 0;
-    i32 fog_circles_army_ = -2;
     UIRenderer ui_renderer_;
     MovieTextures movie_textures_; ///< Movie controls' frames (M216a)
     OverlayRenderer overlay_renderer_;

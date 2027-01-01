@@ -868,3 +868,161 @@ TEST_CASE("On a large map a vision circle's fog edge is round and the same where
     vkDestroyImageView(vk.device, color.view, nullptr);
     vmaDestroyImage(vk.allocator, color.image, color.allocation);
 }
+
+TEST_CASE("Over the scene on a large map a vision circle's fog edge is the circle, to the pixel",
+          "[renderer][fog]") {
+    if (!osc::test::vulkan_device()) {
+        SKIP("no Vulkan device");
+    }
+
+    using namespace osc::renderer;
+    FogTestVulkan vk;
+    REQUIRE(vk.init());
+
+    constexpr u32 kSide = 128;
+    constexpr f32 kBase = 200.0f / 255.0f;
+    constexpr int kLit = 200;
+    constexpr int kFogged = 134;
+
+    const auto make_image = [&](VkFormat format, VkImageUsageFlags usage,
+                                VkImageAspectFlags aspect) {
+        AllocatedImage img{};
+        VkImageCreateInfo ci{};
+        ci.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        ci.imageType = VK_IMAGE_TYPE_2D;
+        ci.format = format;
+        ci.extent = {kSide, kSide, 1};
+        ci.mipLevels = 1;
+        ci.arrayLayers = 1;
+        ci.samples = VK_SAMPLE_COUNT_1_BIT;
+        ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+        ci.usage = usage;
+        VmaAllocationCreateInfo aci{};
+        aci.usage = VMA_MEMORY_USAGE_GPU_ONLY;
+        REQUIRE(vmaCreateImage(vk.allocator, &ci, &aci, &img.image, &img.allocation, nullptr) ==
+                VK_SUCCESS);
+        VkImageViewCreateInfo vci{};
+        vci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        vci.image = img.image;
+        vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vci.format = format;
+        vci.subresourceRange = {aspect, 0, 1, 0, 1};
+        REQUIRE(vkCreateImageView(vk.device, &vci, nullptr, &img.view) == VK_SUCCESS);
+        return img;
+    };
+    AllocatedImage color =
+        make_image(VK_FORMAT_R8G8B8A8_UNORM,
+                   VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                       VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                   VK_IMAGE_ASPECT_COLOR_BIT);
+    AllocatedImage depth = make_image(VK_FORMAT_D32_SFLOAT,
+                                      VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                                      VK_IMAGE_ASPECT_DEPTH_BIT);
+    AllocatedBuffer readback{};
+    void* mapped = nullptr;
+    {
+        VkBufferCreateInfo bci{};
+        bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bci.size = static_cast<VkDeviceSize>(kSide) * kSide * 4;
+        bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        VmaAllocationCreateInfo aci{};
+        aci.usage = VMA_MEMORY_USAGE_GPU_TO_CPU;
+        aci.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT;
+        VmaAllocationInfo info{};
+        REQUIRE(vmaCreateBuffer(vk.allocator, &bci, &aci, &readback.buffer, &readback.allocation,
+                                &info) == VK_SUCCESS);
+        mapped = info.pMappedData;
+    }
+
+    VisionRenderer vision;
+    vision.init(vk.device, vk.allocator, VK_NULL_HANDLE, /*enable_legacy_stencil=*/false);
+    vision.set_extent(4096.0f, 4096.0f);
+    vision.set_depth_target(VK_FORMAT_R8G8B8A8_UNORM, depth.view);
+    REQUIRE(vision.has_depth_pipeline());
+
+    const auto vp = cartographic_view_proj(54.0f, 54.0f, 74.0f, 74.0f, -10.0f, 100.0f);
+    const std::vector<RangeRing> circles = {{64.0f, 64.0f, 0.0f, 5.0f},
+                                            {4000.0f, 4000.0f, 0.0f, 20.0f}};
+    vision.set_view(64.0f, 64.0f, 20.0f / static_cast<f32>(kSide));
+    vision.update(circles, 0);
+    const auto barrier = [](VkCommandBuffer cmd, VkImage image, VkImageAspectFlags aspect,
+                            VkImageLayout from, VkImageLayout to, VkAccessFlags src,
+                            VkAccessFlags dst) {
+        VkImageMemoryBarrier b{};
+        b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        b.srcAccessMask = src;
+        b.dstAccessMask = dst;
+        b.oldLayout = from;
+        b.newLayout = to;
+        b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.image = image;
+        b.subresourceRange = {aspect, 0, 1, 0, 1};
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                             VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+    };
+    vk.submit([&](VkCommandBuffer cmd) {
+        vision.record_mask(cmd, 0);
+        const VkImageSubresourceRange color_range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        const VkImageSubresourceRange depth_range{VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+        barrier(cmd, color.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
+        VkClearColorValue base{};
+        base.float32[0] = base.float32[1] = base.float32[2] = kBase;
+        base.float32[3] = 1.0f;
+        vkCmdClearColorImage(cmd, color.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &base, 1,
+                             &color_range);
+        barrier(cmd, color.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
+                VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+        barrier(cmd, depth.image, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
+        const VkClearDepthStencilValue half{0.5f, 0};
+        vkCmdClearDepthStencilImage(cmd, depth.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &half,
+                                    1, &depth_range);
+        barrier(cmd, depth.image, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
+                VK_ACCESS_SHADER_READ_BIT);
+        vision.render_with_depth(cmd, color.view, kSide, kSide, {{0, 0}, {kSide, kSide}}, vp.data(),
+                                 0);
+        barrier(cmd, color.image, VK_IMAGE_ASPECT_COLOR_BIT,
+                VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+        VkBufferImageCopy copy{};
+        copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        copy.imageExtent = {kSide, kSide, 1};
+        vkCmdCopyImageToBuffer(cmd, color.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                               readback.buffer, 1, &copy);
+    });
+    vmaInvalidateAllocation(vk.allocator, readback.allocation, 0, VK_WHOLE_SIZE);
+    const auto* img = static_cast<const u8*>(mapped);
+
+    int lit = 0;
+    int lit_ok = 0;
+    int fogged = 0;
+    int fogged_ok = 0;
+    for (u32 y = 0; y < kSide; ++y) {
+        for (u32 x = 0; x < kSide; ++x) {
+            const f32 wx = 54.0f + (static_cast<f32>(x) + 0.5f) * 20.0f / static_cast<f32>(kSide);
+            const f32 wz = 54.0f + (static_cast<f32>(y) + 0.5f) * 20.0f / static_cast<f32>(kSide);
+            const f32 d = std::hypot(wx - 64.0f, wz - 64.0f);
+            const int v = img[(static_cast<size_t>(y) * kSide + x) * 4];
+            if (d <= 4.8f) {
+                ++lit;
+                lit_ok += v == kLit ? 1 : 0;
+            } else if (d >= 5.2f) {
+                ++fogged;
+                fogged_ok += std::abs(v - kFogged) <= 1 ? 1 : 0;
+            }
+        }
+    }
+    CHECK(lit_ok == lit);
+    CHECK(fogged_ok == fogged);
+
+    vision.destroy(vk.device, vk.allocator);
+    vmaDestroyBuffer(vk.allocator, readback.buffer, readback.allocation);
+    vkDestroyImageView(vk.device, depth.view, nullptr);
+    vmaDestroyImage(vk.allocator, depth.image, depth.allocation);
+    vkDestroyImageView(vk.device, color.view, nullptr);
+    vmaDestroyImage(vk.allocator, color.image, color.allocation);
+}
