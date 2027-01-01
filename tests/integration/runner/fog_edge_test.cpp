@@ -11,6 +11,7 @@
 #include "renderer/renderer.hpp"
 #include "sim/sim_state.hpp"
 #include "sim/unit.hpp"
+#include "sim/world_snapshot.hpp"
 
 #include <fmt/format.h>
 #include <spdlog/spdlog.h>
@@ -32,13 +33,15 @@ void test_fog_edge(TestContext& ctx) {
         t.check(false, "a map");
         return;
     }
+    const auto dry = [&](f32 px, f32 pz) {
+        return !terrain->has_water() ||
+               terrain->get_terrain_height(px, pz) > terrain->water_elevation() + 0.5f;
+    };
     const auto dry_round = [&](f32 px, f32 pz, int radius) {
         for (int dz = -radius; dz <= radius; dz += 4) {
             for (int dx = -radius; dx <= radius; dx += 4) {
-                const f32 gx = px + static_cast<f32>(dx);
-                const f32 gz = pz + static_cast<f32>(dz);
-                if (dx * dx + dz * dz <= radius * radius && terrain->has_water() &&
-                    terrain->get_terrain_height(gx, gz) <= terrain->water_elevation() + 0.5f) {
+                if (dx * dx + dz * dz <= radius * radius &&
+                    !dry(px + static_cast<f32>(dx), pz + static_cast<f32>(dz))) {
                     return false;
                 }
             }
@@ -59,7 +62,13 @@ void test_fog_edge(TestContext& ctx) {
         for (i32 gx = 64; gx < w - 64; gx += 32) {
             const f32 fx = static_cast<f32>(gx);
             const f32 fz = static_cast<f32>(gz);
-            if (!dry_round(fx, fz, 24)) {
+            bool road = dry_round(fx, fz, 24);
+            for (int dx = -80; road && dx <= 0; dx += 4) {
+                for (int dz = -8; road && dz <= 8; dz += 4) {
+                    road = dry(fx + static_cast<f32>(dx), fz + static_cast<f32>(dz));
+                }
+            }
+            if (!road) {
                 continue;
             }
             f32 near2 = 1e12f;
@@ -79,9 +88,6 @@ void test_fog_edge(TestContext& ctx) {
     const f32 x = spot->x;
     const f32 z = spot->z;
     const sim::EntityId mex = spawn_unit(ctx, "__osc_fe_mex", "ueb1103", "ARMY_1", {x, z});
-    run_lua(ctx, "for _, u in ArmyBrains[1]:GetListOfUnits(categories.ALLUNITS, false) do\n"
-                 "  if u ~= __osc_fe_mex then u:Destroy() end\n"
-                 "end\n");
     ctx.sim.tick();
     ctx.sim.tick();
     const auto* e = ctx.sim.entity_registry().find(mex);
@@ -185,6 +191,96 @@ void test_fog_edge(TestContext& ctx) {
     t.check(most < 1e-4f,
             fmt::format("and it holds from tick to tick while that unit moves (most change {:.5f})",
                         most));
+
+    const sim::EntityId mover =
+        spawn_unit(ctx, "__osc_fe_mover", "uel0101", "ARMY_1", {x - 70.0f, z});
+    run_lua(ctx, fmt::format("IssueMove({{__osc_fe_mover}}, Vector({}, {}, {}))\n", x + 60.0f,
+                             terrain->get_terrain_height(x + 60.0f, z), z));
+    const auto mover_x = [&]() {
+        const sim::Entity* me = ctx.sim.entity_registry().find(mover);
+        return me ? me->position().x : x + 60.0f;
+    };
+    for (int i = 0; i < 300 && mover_x() < x - 45.0f; ++i) {
+        ctx.sim.tick();
+    }
+    sim::WorldHistory hist;
+    hist.set_sight_army(0, &ctx.sim);
+    hist.capture(ctx.sim);
+    ctx.sim.tick();
+    hist.capture(ctx.sim);
+    const sim::EntityRecord* before = hist.prev().find_unit(mover);
+    const sim::EntityRecord* after = hist.cur().find_unit(mover);
+    if (!before || !after) {
+        t.check(false, "the scout is in both ticks");
+        return;
+    }
+    const f32 dx = after->position.x - before->position.x;
+    const f32 dz = after->position.z - before->position.z;
+    const f32 step = std::sqrt(dx * dx + dz * dz);
+    const f32 reach = std::floor(after->vision_radius);
+    const f32 ux = dx / std::max(step, 1e-6f);
+    const f32 uz = dz / std::max(step, 1e-6f);
+    (void)shots.shoot(*terrain, before->position.x + ux * reach, before->position.z + uz * reach,
+                      25.0f);
+    const auto draw = [&](f32 alpha) {
+        renderer::Renderer::SceneImage img;
+        r.request_scene_capture(
+            [&](renderer::Renderer::SceneImage captured) { img = std::move(captured); });
+        r.render(sim::FrameView(&hist.prev(), &hist.cur(), alpha), hist.events(), nullptr, ctx.L);
+        r.poll_events(0.016);
+        return img;
+    };
+    const std::array<f32, 3> alphas = {0.0f, 0.5f, 1.0f};
+    r.set_fog_enabled(false);
+    std::array<renderer::Renderer::SceneImage, 3> clear;
+    for (size_t i = 0; i < alphas.size(); ++i) {
+        clear[i] = draw(alphas[i]);
+    }
+    r.set_fog_enabled(true);
+    std::array<renderer::Renderer::SceneImage, 3> fogged;
+    for (size_t i = 0; i < alphas.size(); ++i) {
+        fogged[i] = draw(alphas[i]);
+    }
+    const auto brightness = [&](const renderer::Renderer::SceneImage& img, f32 wx, f32 wz) {
+        const auto sp = screen_of(r, {wx, terrain->get_terrain_height(wx, wz), wz});
+        if (!sp || (*sp)[0] < 0.0f || (*sp)[1] < 0.0f || (*sp)[0] >= static_cast<f32>(img.width) ||
+            (*sp)[1] >= static_cast<f32>(img.height)) {
+            return -1.0f;
+        }
+        const size_t i =
+            (static_cast<size_t>((*sp)[1]) * img.width + static_cast<size_t>((*sp)[0])) * 4;
+        return img.rgba[i] + img.rgba[i + 1] + img.rgba[i + 2];
+    };
+    std::array<f32, 3> edge{};
+    for (size_t i = 0; i < alphas.size(); ++i) {
+        edge[i] = -1.0f;
+        for (int j = -200; j <= 200; ++j) {
+            const f32 s = reach + 0.01f * static_cast<f32>(j);
+            const f32 wx = before->position.x + ux * s;
+            const f32 wz = before->position.z + uz * s;
+            const f32 c = brightness(clear[i], wx, wz);
+            const f32 f = brightness(fogged[i], wx, wz);
+            if (c > 0.05f && f / c < 0.835f) {
+                edge[i] = s;
+                break;
+            }
+        }
+    }
+    const f32 hx = before->position.x + ux * reach;
+    const f32 hz = before->position.z + uz * reach;
+    const auto here = screen_of(r, {hx, terrain->get_terrain_height(hx, hz), hz});
+    const auto next =
+        screen_of(r, {hx + ux, terrain->get_terrain_height(hx + ux, hz + uz), hz + uz});
+    const f32 pixel =
+        here && next ? 1.0f / std::hypot((*next)[0] - (*here)[0], (*next)[1] - (*here)[1]) : 1.0f;
+    const f32 slack = 2.0f * pixel;
+    t.check(step > 4.0f * slack && edge[0] >= 0.0f && edge[1] >= 0.0f && edge[2] >= 0.0f &&
+                std::abs(edge[1] - edge[0] - 0.5f * step) <= slack &&
+                std::abs(edge[2] - edge[0] - step) <= slack,
+            fmt::format("a moving scout's fog edge goes with it between the ticks: {:.3f} a tick, "
+                        "the edge {:.3f}, {:.3f}, {:.3f} at 0, half and the whole of it (within "
+                        "{:.3f})",
+                        step, edge[0], edge[1], edge[2], slack));
 
     r.set_fog_enabled(false);
     t.check(renderer::Renderer::validation_error_count() == errors_before,

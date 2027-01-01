@@ -58,6 +58,11 @@ public:
 
     /// The map's size, which the mask covers.
     void set_extent(f32 width, f32 height) { extent_ = std::max({width, height, 1.0f}); }
+    void set_view(f32 x, f32 z, f32 pixel) {
+        view_x_ = x;
+        view_z_ = z;
+        view_pixel_ = pixel;
+    }
 
     /// Reference horizontal plane height for tilted flat-plane projection in
     /// render() (ignored by top-down orthographic cameras like Cartographic).
@@ -70,9 +75,7 @@ public:
     /// whenever the swapchain/scene depth target is recreated on resize.
     void set_depth_target(VkFormat color_format, VkImageView depth_only_view);
 
-    /// This frame's circles (none: all of it fogged). When `serial != 0` matches
-    /// the already-recorded mask for `(fi, army)`, skips GPU circle re-upload and
-    /// preserves `mask_recorded_[fi]` so `record_mask()` is a no-op.
+    /// This frame's circles (none: all of it fogged).
     void update(const std::vector<RangeRing>& circles, u32 fi, u64 serial = 0, i32 army = -2);
     /// No fog this frame (an observer's, or with the fog off).
     void set_off() {
@@ -84,9 +87,8 @@ public:
         active_mask_slot_ = 0;
         active_serial_ = 0;
         active_army_ = -2;
+        active_window_ = {};
         active_valid_ = false;
-        circles_serial_ = 0;
-        circles_army_ = -2;
         shared_source_ = nullptr;
         shared_mask_.fill({});
         drawn_ = false;
@@ -155,13 +157,18 @@ public:
     /// Offscreen 2D fog-of-war mask resolution.
     static constexpr u32 kMaskSize = 1024;
     static constexpr VkFormat kMaskFormat = VK_FORMAT_R16_SFLOAT;
+    static constexpr VkFormat kMaskDepthFormat = VK_FORMAT_D16_UNORM;
     /// How far past a circle's edge, in mask texels, its distance is kept.
     static constexpr f32 kBandTexels = 4.0f;
+    static constexpr f32 kSmallestVision = 10.0f;
     /// frame.fx's Vision: VisionPS(0.33)
     static constexpr f32 kFogAlpha = 0.33f;
 
 private:
     bool ensure_circle_capacity(u32 fi, u32 needed);
+    std::array<f32, 4> fine_window() const;
+    void record_pass(VkCommandBuffer cmd, u32 fi, VkFramebuffer fb,
+                     const std::array<f32, 4>& bounds, f32 band, bool draw) const;
     void init_mask_resources(VkRenderPass render_pass);
     void init_depth_resources(VkFormat color_format);
     void update_depth_descriptors();
@@ -192,6 +199,11 @@ private:
     std::array<std::array<f32, 4>, FRAMES_IN_FLIGHT>
         mask_bounds_{}; ///< origin_x, origin_z, inv_w, inv_h
     std::array<f32, FRAMES_IN_FLIGHT> mask_band_{};
+    std::array<AllocatedImage, FRAMES_IN_FLIGHT> fine_image_{};
+    std::array<VkFramebuffer, FRAMES_IN_FLIGHT> fine_fb_{};
+    std::array<std::array<f32, 4>, FRAMES_IN_FLIGHT> fine_bounds_{};
+    std::array<f32, FRAMES_IN_FLIGHT> fine_band_{};
+    std::array<bool, FRAMES_IN_FLIGHT> fine_on_{};
     std::array<bool, FRAMES_IN_FLIGHT> mask_recorded_{};
     std::array<bool, FRAMES_IN_FLIGHT> mask_all_fogged_{};
     /// Ping-pong mask slot state: unchanged `(serial, army)` reuses `active_mask_slot_`
@@ -201,11 +213,10 @@ private:
     u32 active_mask_slot_ = 0;
     u64 active_serial_ = 0;
     i32 active_army_ = -2;
+    std::array<f32, 4> active_window_{};
     bool active_valid_ = false;
     std::array<SharedMask, FRAMES_IN_FLIGHT> shared_mask_{};
     const VisionRenderer* shared_source_ = nullptr;
-    u64 circles_serial_ = 0;
-    i32 circles_army_ = -2;
     u64 mask_records_total_ = 0;
     u64 circle_uploads_total_ = 0;
 
@@ -216,6 +227,8 @@ private:
     VkRenderPass mask_pass_ = VK_NULL_HANDLE;
     VkPipelineLayout mask_draw_layout_ = VK_NULL_HANDLE;
     VkPipeline mask_draw_pipeline_ = VK_NULL_HANDLE;
+    VkPipeline mask_inner_pipeline_ = VK_NULL_HANDLE;
+    AllocatedImage mask_depth_{};
     VkPipelineLayout mask_ortho_layout_ = VK_NULL_HANDLE;
     VkPipeline mask_ortho_pipeline_ = VK_NULL_HANDLE;
 
@@ -235,6 +248,9 @@ private:
     f32 bottom_ = -5.0f, top_ = 256.0f;
     f32 plane_y_ = 0.0f;
     f32 extent_ = 1.0f;
+    f32 view_x_ = 0.0f;
+    f32 view_z_ = 0.0f;
+    f32 view_pixel_ = 0.0f;
     std::vector<RangeRing> circles_;
     bool drawn_ = false;
     bool warned_full_ = false;

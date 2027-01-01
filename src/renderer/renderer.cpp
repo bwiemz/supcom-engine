@@ -1905,8 +1905,6 @@ void Renderer::clear_scene() {
     ui_collected_this_frame_ = false;
     main_world_view_resources_ = true;
     last_prewarmed_effect_serial_ = 0;
-    fog_circles_serial_ = 0;
-    fog_circles_army_ = -2;
     vision_renderer_.set_off();
     minimap_vision_.set_off();
     destroy_terrain_strata_ubo();
@@ -4197,8 +4195,7 @@ void Renderer::update_view_effects(u32 fi, const std::array<f32, 16>& vp, const 
 
     upload_world_shapes(fi);
     if (!primary && fog_on_) {
-        const u64 serial = view.cur() ? view.cur()->serial : 0;
-        vision_renderer_.update(fog_circles_, fi, serial, player_army_);
+        update_view_fog(view.cur() ? view.cur()->serial : 0, fi);
     }
 
     // FA's range overlays (Moho's RangeRenderer), for the focus army
@@ -5681,20 +5678,22 @@ void Renderer::update_fog(const sim::FrameView& view, u32 fi) {
     // The world's, and the cartographic frames' (the minimap's, a main
     // view's): share the single 1024x1024 mask recorded on vision_renderer_.
     if (fog_on_) {
-        const u64 serial = cur->serial;
-        if (serial == 0 || serial != fog_circles_serial_ || player_army_ != fog_circles_army_) {
-            fog_circles_ = vision_circles(view, player_army_);
-            fog_circles_serial_ = serial;
-            fog_circles_army_ = player_army_;
-        }
-        vision_renderer_.update(fog_circles_, fi, serial, player_army_);
+        // VisionDB::TryAdd.
+        fog_circles_ = vision_circles(view, player_army_);
+        update_view_fog(cur->serial, fi);
     } else {
         fog_circles_.clear();
-        fog_circles_serial_ = 0;
-        fog_circles_army_ = -2;
         vision_renderer_.set_off();
         minimap_vision_.set_off();
     }
+}
+
+void Renderer::update_view_fog(u64 serial, u32 fi) {
+    const f32 pixel = 2.0f * view_camera_->eye_distance() *
+                      view_camera_->tan_half_fov_y(view_aspect()) /
+                      static_cast<f32>(std::max(view_area_.extent.height, 1u));
+    vision_renderer_.set_view(view_camera_->focus_x(), view_camera_->focus_z(), pixel);
+    vision_renderer_.update(fog_circles_, fi, serial, player_army_);
 }
 
 void Renderer::draw_minimap_overlays(VkCommandBuffer cmd, const f32* view_proj,
