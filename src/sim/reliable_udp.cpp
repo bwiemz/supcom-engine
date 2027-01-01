@@ -103,14 +103,14 @@ std::vector<std::pair<UdpAddress, std::vector<u8>>> UdpSocketPort::receive() {
 namespace {
 
 /// Every datagram starts with this, then its type and its stream's tag.
-constexpr u8 kMagic = 0xA7;
+constexpr u8 kMagic = 0xA8;
 enum Type : u8 {
     kHello = 1,   ///< a joiner opening a stream; then the cookie, once it has one
     kWelcome = 2, ///< the answer
-    kData = 3,    ///< u32 segment, u32 next expected from the peer, bytes
-    kAck = 4,     ///< u32 next expected from the peer
+    kData = 3,    ///< u32 segment, u32 next expected, u32 early mask, bytes
+    kAck = 4,     ///< u32 next expected, u32 early mask
     kBye = 5,
-    kDataBundle = 6, ///< u32 next expected, u8 count, {u32 seq, u16 len, bytes}...
+    kDataBundle = 6, ///< u32 next expected, u32 early mask, u8 count, {u32 seq, u16 len, bytes}...
     kCookie = 7,     ///< the answer to a hello without its cookie: u64 cookie
     kOpenWay = 8,    ///< nothing: it is for the routers between (open_way)
 };
@@ -185,6 +185,7 @@ struct ReliableUdp::Stream {
         u32 sends = 0;
     };
     std::map<u32, Segment> unacked;
+    u32 peer_expected = 0;
     // Adaptive RTT (RFC 6298)
     bool has_rtt = false;
     i64 srtt_ms = 0;
@@ -230,6 +231,18 @@ struct ReliableUdp::Stream {
     }
 
     bool live() const { return state == State::Open || state == State::Closing; }
+
+    void put_acks(std::vector<u8>& d) const {
+        put_u32(d, expected);
+        u32 mask = 0;
+        for (const auto& [seq, bytes] : early) {
+            const u32 ahead = seq - expected;
+            if (ahead >= 1 && ahead <= 32) {
+                mask |= 1u << (ahead - 1);
+            }
+        }
+        put_u32(d, mask);
+    }
 };
 
 ReliableUdp::ReliableUdp(DatagramPort& port) : port_(port) {
@@ -357,7 +370,9 @@ void ReliableUdp::send_datagram(Stream& s, const std::vector<u8>& d) {
 
 void ReliableUdp::send_control(Stream& s, u8 type) {
     std::vector<u8> d = header(type, s.tag);
-    if (type == kAck) put_u32(d, s.expected);
+    if (type == kAck) {
+        s.put_acks(d);
+    }
     if (type == kHello && s.cookie) put_u64(d, *s.cookie);
     send_datagram(s, d);
 }
@@ -421,14 +436,24 @@ void ReliableUdp::on_datagram(const UdpAddress& from, const std::vector<u8>& d) 
         return;
     }
     s->last_heard = now_;
-    const auto acknowledge = [&](u32 next) {
-        const auto end = s->unacked.lower_bound(next);
-        for (auto it = s->unacked.begin(); it != end; ++it) {
+    const auto acknowledge = [&](u32 next, u32 early) {
+        if (next > s->next_seq) {
+            return;
+        }
+        s->peer_expected = std::max(s->peer_expected, next);
+        for (auto it = s->unacked.begin(); it != s->unacked.end();) {
+            const u32 seq = it->first;
+            const bool has = seq < next || (seq - next >= 1 && seq - next <= 32 &&
+                                            ((early >> (seq - next - 1)) & 1u) != 0);
+            if (!has) {
+                ++it;
+                continue;
+            }
             if (it->second.sends == 1 && now_ >= it->second.sent_at) {
                 s->note_rtt(now_ - it->second.sent_at);
             }
+            it = s->unacked.erase(it);
         }
-        s->unacked.erase(s->unacked.begin(), end);
     };
     const auto adopt = [&] {
         s->ack_owed = true;
@@ -472,21 +497,25 @@ void ReliableUdp::on_datagram(const UdpAddress& from, const std::vector<u8>& d) 
         }
         return;
     case kData: {
-        if (d.size() < 14) return;
+        if (d.size() < 18) {
+            return;
+        }
         if (s->state == State::Connecting) s->state = State::Open; // the welcome was lost
         const u32 seq = get_u32(d, 6);
-        acknowledge(get_u32(d, 10));
+        acknowledge(get_u32(d, 10), get_u32(d, 14));
         adopt();
-        deliver_segment(seq, d.data() + 14, d.size() - 14);
+        deliver_segment(seq, d.data() + 18, d.size() - 18);
         return;
     }
     case kDataBundle: {
-        if (d.size() < 11) return;
+        if (d.size() < 15) {
+            return;
+        }
         if (s->state == State::Connecting) s->state = State::Open;
-        acknowledge(get_u32(d, 6));
+        acknowledge(get_u32(d, 6), get_u32(d, 10));
         adopt();
-        const u8 count = d[10];
-        size_t pos = 11;
+        const u8 count = d[14];
+        size_t pos = 15;
         for (u8 i = 0; i < count; ++i) {
             if (pos + 6 > d.size()) return;
             const u32 seq = get_u32(d, pos);
@@ -499,7 +528,9 @@ void ReliableUdp::on_datagram(const UdpAddress& from, const std::vector<u8>& d) 
         return;
     }
     case kAck:
-        if (d.size() >= 10) acknowledge(get_u32(d, 6));
+        if (d.size() >= 14) {
+            acknowledge(get_u32(d, 6), get_u32(d, 10));
+        }
         return;
     case kBye: mark_closed(s_id, *s); return;
     default: return;
@@ -517,7 +548,7 @@ void ReliableUdp::flush(Stream& s) {
     const auto send_segment = [&](u32 seq, Stream::Segment& seg) {
         std::vector<u8> d = header(kData, s.tag);
         put_u32(d, seq);
-        put_u32(d, s.expected);
+        s.put_acks(d);
         d.insert(d.end(), seg.bytes.begin(), seg.bytes.end());
         send_datagram(s, d);
         went(seg);
@@ -537,7 +568,7 @@ void ReliableUdp::flush(Stream& s) {
     }
     const bool hold = now_ < s.send_by && now_ - s.last_sent < kKeepAliveMs;
     size_t at = 0;
-    while (at < s.outgoing.size() && s.unacked.size() < kWindow && s.may_send(now_) &&
+    while (at < s.outgoing.size() && s.next_seq - s.peer_expected < kWindow && s.may_send(now_) &&
            !(hold && s.outgoing.size() - at < kSegmentBytes)) {
         const size_t n = std::min(kSegmentBytes, s.outgoing.size() - at);
         Stream::Segment seg;
@@ -565,7 +596,7 @@ void ReliableUdp::flush(Stream& s) {
         if (!bundled.empty()) {
             std::reverse(bundled.begin(), bundled.end());
             std::vector<u8> d = header(kDataBundle, s.tag);
-            put_u32(d, s.expected);
+            s.put_acks(d);
             d.push_back(static_cast<u8>(bundled.size() + 1));
             for (const auto& [bseq, bbytes] : bundled) {
                 put_u32(d, bseq);
