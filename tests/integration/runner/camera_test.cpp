@@ -146,7 +146,7 @@ void test_camera(TestContext& ctx) {
     constexpr f32 kDeg = renderer::Camera::kPi / 180.0f;
     const f32 mw = static_cast<f32>(terrain->map_width());
     const f32 mh = static_cast<f32>(terrain->map_height());
-    const f32 max_zoom = std::max(mw * 1.4f, mh * 1.4f * sw / sh);
+    const f32 max_zoom = std::max((mw + 5.0f) * 1.4f, (mh + 5.0f) * 1.4f * sw / sh);
     const auto zoom_pitch = [&](f32 zoom) {
         const f32 f = (std::log(zoom) - std::log(5.0f)) / (std::log(max_zoom) - std::log(5.0f));
         return (40.0f + f * 49.9f) * kDeg;

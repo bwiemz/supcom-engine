@@ -63,8 +63,9 @@ struct CameraEntityPose {
 /// UpdateCoords.
 class Camera {
 public:
-    // Moho's tunables (cam_*, ui_Keyboard*, ren_BgLowerBound)
+    // Moho's tunables (cam_*, ui_Keyboard*, ren_BgLowerBound, ren_BorderSize)
     static constexpr f32 kNearZoom = 5.0f;
+    static constexpr f32 kBorderSize = 5.0f;
     static constexpr f32 kNearPitchDeg = 40.0f;
     static constexpr f32 kFarPitchDeg = 89.9f;
     static constexpr f32 kNearFovDeg = 65.0f;

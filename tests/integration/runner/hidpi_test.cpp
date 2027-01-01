@@ -6,6 +6,7 @@
 #include "core/test_status.hpp"
 #include "integration_tests.hpp"
 #include "lua/lua_state.hpp"
+#include "lua/user_bindings.hpp"
 #include "map/terrain.hpp"
 #include "render_probe.hpp"
 #include "renderer/minimap_renderer.hpp"
@@ -327,6 +328,84 @@ void run_hidpi_minimap_test(TestContext& ui, const std::function<void(int)>& pum
             fmt::format("Test 7: {} of {} pixels the frame's, copied pixel for pixel (the "
                         "window's glows and handles, the icons and the camera's outline aside)",
                         copied.matched, copied.pixels));
+
+    lua_pushstring(L, "__osc_renderer");
+    lua_pushlightuserdata(L, &r);
+    lua_rawset(L, LUA_REGISTRYINDEX);
+    lua::bind_unbound_world_views(L);
+    (void)ui.lua_state.do_string(std::string(kMiniMap) +
+                                 ":CameraReset() GetCamera('MiniMap'):SetMaxZoomMult(1.0)");
+    (void)shots.grab();
+    const auto whole = r.minimap_frame();
+    const f32 mx = points->rect.x + points->rect.w * 0.25f;
+    const f32 my = points->rect.y + points->rect.h * 0.5f;
+    const auto under = [&](const renderer::CartographicRenderer::View& f) {
+        return std::array<f32, 2>{f.x0 + (mx - points->rect.x) / points->rect.w * (f.x1 - f.x0),
+                                  f.z0 + (my - points->rect.y) / points->rect.h * (f.z1 - f.z0)};
+    };
+    const auto& fit = points->frame;
+    const f32 grow = (fit.z1 - fit.z0 + renderer::Camera::kBorderSize) / (fit.z1 - fit.z0);
+    const auto near_to = [](f32 a, f32 b) { return std::abs(a - b) < 1.0f; };
+    t.check(whole && near_to(whole->x1 - whole->x0, (fit.x1 - fit.x0) * grow) &&
+                near_to(whole->z1 - whole->z0, (fit.z1 - fit.z0) * grow) &&
+                near_to((whole->x0 + whole->x1) / 2, (fit.x0 + fit.x1) / 2) &&
+                near_to((whole->z0 + whole->z1) / 2, (fit.z0 + fit.z1) / 2),
+            fmt::format("Test 8: reset, its own camera shows the whole map and the border "
+                        "round it: x {} to {}, z {} to {} (drawn whole: x {} to {}, z {} to {})",
+                        whole ? whole->x0 : 0.0f, whole ? whole->x1 : 0.0f,
+                        whole ? whole->z0 : 0.0f, whole ? whole->z1 : 0.0f, points->frame.x0,
+                        points->frame.x1, points->frame.z0, points->frame.z1));
+
+    r.ui_dispatch().on_cursor_pos(mx, my);
+    for (int i = 0; i < 3; ++i) {
+        r.ui_dispatch().on_scroll(0.0, 1.0, 0);
+    }
+    r.ui_dispatch().dispatch_events(L, *registry);
+    for (int i = 0; i < 60; ++i) {
+        shots.redraw();
+    }
+    const ImageRGBA8 near_image = shots.grab();
+    const std::vector<renderer::UIQuad> near_painted = r.painted_minimap();
+    const auto near = r.minimap_frame();
+    const f64 zoom = ui_number(ui.lua_state, "GetCamera('MiniMap'):GetZoom()");
+    const bool narrower = whole && near && near->x1 - near->x0 < 0.9f * (whole->x1 - whole->x0) &&
+                          std::abs(near->x1 - near->x0 - zoom) < 0.5;
+    const std::array<f32, 2> before = whole ? under(*whole) : std::array<f32, 2>{};
+    const std::array<f32, 2> after = near ? under(*near) : std::array<f32, 2>{};
+    t.check(
+        narrower && std::abs(after[0] - before[0]) < 1.0f && std::abs(after[1] - before[1]) < 1.0f,
+        fmt::format("Test 9: three wheel notches over it zoom its camera ({:.1f}) about the "
+                    "mouse: it shows x {} to {}, z {} to {}, and the ground under the mouse "
+                    "stays ({:.1f}, {:.1f}) -> ({:.1f}, {:.1f})",
+                    zoom, near ? near->x0 : 0.0f, near ? near->x1 : 0.0f, near ? near->z0 : 0.0f,
+                    near ? near->z1 : 0.0f, before[0], before[1], after[0], after[1]));
+
+    const bool framed =
+        !near_painted.empty() && (near_painted[0].texture_ds == carto.ui_descriptor(0) ||
+                                  near_painted[0].texture_ds == carto.ui_descriptor(1));
+    u64 changed = 0;
+    u64 seen = 0;
+    if (!near_image.pixels.empty() && near_image.width == images[1].width &&
+        near_image.height == images[1].height) {
+        for (u32 y = static_cast<u32>(pixels.y); y < static_cast<u32>(pixels.y + pixels.h); ++y) {
+            for (u32 x = static_cast<u32>(pixels.x); x < static_cast<u32>(pixels.x + pixels.w);
+                 ++x) {
+                const size_t p = (static_cast<size_t>(y) * near_image.width + x) * 4;
+                ++seen;
+                if (!std::equal(&near_image.pixels[p], &near_image.pixels[p] + 3,
+                                &images[1].pixels[p])) {
+                    ++changed;
+                }
+            }
+        }
+    }
+    t.check(framed && seen > 0 && changed * 2 > seen,
+            fmt::format("Test 10: zoomed, the view still shows its cartographic frame, and {} of "
+                        "its {} pixels differ from the whole map's",
+                        changed, seen));
+    lua_pushstring(L, "__osc_renderer");
+    lua_pushnil(L);
+    lua_rawset(L, LUA_REGISTRYINDEX);
     shots.set_ui(nullptr);
     spdlog::info("HiDPI minimap test: {}/{} passed", t.pass, t.pass + t.fail);
 }

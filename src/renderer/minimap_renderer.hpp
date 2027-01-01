@@ -36,6 +36,17 @@ struct MapArea {
 /// where a minimap view shows a map_w x map_h map.
 MapArea fit_map_area(f32 x, f32 y, f32 w, f32 h, f32 map_w, f32 map_h);
 
+struct MinimapWorld {
+    f32 x0 = 0, z0 = 0, x1 = 0, z1 = 0;
+};
+
+MinimapWorld whole_map_world(f32 w, f32 h, f32 map_w, f32 map_h);
+
+/// CameraImpl::UpdateCoords.
+MinimapWorld camera_world(const Camera& camera);
+
+MapArea map_area(f32 x, f32 y, f32 w, f32 h, const MinimapWorld& world, f32 map_w, f32 map_h);
+
 /// A minimap view drawing the cartographic frame: `rect`, in the UI's
 /// points, spans the whole pixels the UI renderer clips the view to at
 /// `scale` (its Left, Top, Width and Height each truncated; at least a point
@@ -115,7 +126,8 @@ public:
                const std::unordered_set<sim::EntityId>* selected_ids, lua_State* L,
                std::vector<UIQuad>& out,
                const std::optional<PlayableRect>& resources = std::nullopt,
-               VkDescriptorSet cartographic = VK_NULL_HANDLE);
+               VkDescriptorSet cartographic = VK_NULL_HANDLE,
+               const std::optional<MapArea>& map = std::nullopt);
 
     /// Direct atlased minimap build + GPU instance upload for view rect (x, y, w, h)
     /// without copying thousands of icon UIQuads into UIRenderer::quads_.

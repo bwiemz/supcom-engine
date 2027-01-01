@@ -152,6 +152,78 @@ TEST_CASE("Cartographic minimap: at least a pixel; nothing without a map", "[min
     CHECK_FALSE(cartographic_minimap(0, 0, std::nanf(""), 200, 512, 512));
 }
 
+TEST_CASE("Minimap world: the whole map shows where fit_map_area fits it", "[minimap]") {
+    using Catch::Matchers::WithinAbs;
+    using osc::renderer::map_area;
+    using osc::renderer::whole_map_world;
+    for (const auto& [x, y, w, h, map_w, map_h] :
+         std::vector<std::array<f32, 6>>{{10, 20, 200, 200, 512, 512},
+                                         {0, 0, 200, 200, 1024, 512},
+                                         {100, 0, 300, 150, 512, 512},
+                                         {40, 30, 241, 180, 1024, 1024}}) {
+        const auto fit = fit_map_area(x, y, w, h, map_w, map_h);
+        const auto area = map_area(x, y, w, h, whole_map_world(w, h, map_w, map_h), map_w, map_h);
+        CHECK_THAT(area.x, WithinAbs(fit.x, 1e-3));
+        CHECK_THAT(area.y, WithinAbs(fit.y, 1e-3));
+        CHECK_THAT(area.w, WithinAbs(fit.w, 1e-3));
+        CHECK_THAT(area.h, WithinAbs(fit.h, 1e-3));
+    }
+    CHECK(map_area(0, 0, 200, 200, {}, 512, 512).w == 0);
+    CHECK(whole_map_world(200, 200, 0, 512).x1 == 0);
+}
+
+TEST_CASE("Minimap world: an orthographic camera's zoom across its viewport, about the pivot",
+          "[minimap]") {
+    using Catch::Matchers::WithinAbs;
+    using Catch::Matchers::WithinRel;
+    using osc::renderer::camera_world;
+    using osc::renderer::map_area;
+    using osc::renderer::MapArea;
+    using osc::renderer::minimap_to_world;
+    const osc::map::Heightmap ground(256, 256, 1.0f / 128.0f,
+                                     std::vector<osc::u16>(257 * 257, 1280));
+    osc::renderer::Camera camera;
+    camera.set_ground(&ground, false, 0.0f);
+    camera.init(256, 256);
+    camera.set_viewport(250, 200);
+    camera.set_ortho(true);
+    camera.reset();
+    camera.set_max_zoom_mult(1.0f);
+    camera.frame(1.0 / 60.0);
+    const auto whole = osc::renderer::whole_map_world(250, 200, 256, 256);
+    const auto shown = camera_world(camera);
+    const f32 down = 256 + osc::renderer::Camera::kBorderSize;
+    const f32 across = down * 250 / 200;
+    CHECK_THAT(shown.x0, WithinAbs(128 - across / 2 + 0.5, 0.01));
+    CHECK_THAT(shown.z0, WithinAbs(128 - down / 2 + 0.5, 0.01));
+    CHECK_THAT(shown.x1, WithinAbs(128 + across / 2 + 0.5, 0.01));
+    CHECK_THAT(shown.z1, WithinAbs(128 + down / 2 + 0.5, 0.01));
+
+    const MapArea view{0, 0, 250, 200};
+    const auto under = [&](const osc::renderer::MinimapWorld& world, f32 mx, f32 my) {
+        f32 wx = 0;
+        f32 wz = 0;
+        const MapArea area = map_area(view.x, view.y, view.w, view.h, world, 256, 256);
+        REQUIRE(minimap_to_world(view, area, mx, my, 256, 256, wx, wz));
+        return std::array<f32, 2>{wx, wz};
+    };
+    const auto before = under(shown, 50, 40);
+    camera.set_pivot(50, 40);
+    camera.zoom(1);
+    camera.zoom(1);
+    camera.frame(1.0);
+    const auto near = camera_world(camera);
+    CHECK_THAT(near.x1 - near.x0, WithinRel(camera.requested_zoom(), 1e-4f));
+    CHECK(near.x1 - near.x0 < whole.x1 - whole.x0);
+    CHECK_THAT((near.z1 - near.z0) * 250.0f / 200.0f, WithinRel(near.x1 - near.x0, 1e-4f));
+    const auto after = under(near, 50, 40);
+    CHECK_THAT(after[0], WithinAbs(before[0], 0.15));
+    CHECK_THAT(after[1], WithinAbs(before[1], 0.15));
+    const auto middle = under(near, 125, 100);
+    CHECK_THAT(middle[0], WithinAbs(camera.focus_x() + 0.5, 0.01));
+    CHECK_THAT(middle[1], WithinAbs(camera.focus_z() + 0.5, 0.01));
+}
+
 namespace {
 
 int covered(const std::vector<osc::renderer::UIInstance>& runs, f32 x, f32 y) {
