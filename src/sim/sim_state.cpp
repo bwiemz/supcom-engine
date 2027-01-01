@@ -922,6 +922,16 @@ void SimState::number_command(UnitCommand& command) {
     command.serial = next_command_serial_++;
 }
 
+void SimState::issue_pod_assist(Unit& unit) {
+    UnitCommand cmd;
+    cmd.type = CommandType::AssistCommander;
+    if (unit.is_dying() || !takes_command(unit, cmd)) {
+        return;
+    }
+    number_command(cmd);
+    unit.push_command(cmd, false);
+}
+
 void SimState::delete_unheld_commands() {
     if (sim_commands_.empty() && player_commands_.empty()) {
         pending_command_checks_.clear();
@@ -2526,7 +2536,8 @@ bool has_target(const UnitCommand& command) {
     case CommandType::SiloBuildNuke:
     case CommandType::SiloBuildTactical:
     case CommandType::Pause:
-    case CommandType::KillSelf: return false;
+    case CommandType::KillSelf:
+    case CommandType::AssistCommander: return false;
     default:
         return static_cast<bool>(command.target_id) || command.target_pos.x != 0.0f ||
                command.target_pos.y != 0.0f || command.target_pos.z != 0.0f;

@@ -90,6 +90,9 @@ void Unit::add_to_storage(Unit& unit, EntityRegistry& registry, lua_State* L) {
     clear_storage_reservation(id); // landed (M206s)
     unit.set_transport_id(entity_id());
     unit.set_unit_state("Attached", true);
+    if (!unit.notify_attached(L)) {
+        return;
+    }
     unit.navigator_.abort_move();
     unit.ground_speed_ = 0;
     unit.hang_from(*this);
@@ -106,6 +109,12 @@ void Unit::remove_from_storage(Unit& unit, EntityRegistry& registry, lua_State* 
     if (!live_unit(registry, id)) return;
     unit.set_transport_id(EntityId());
     unit.set_unit_state("Attached", false);
+    if (unit.is_mobile() && unit.layer() != "Air") {
+        unit.set_layer_with_callback("Air", L);
+        if (!live_unit(registry, id)) {
+            return;
+        }
+    }
 
     // Out at the next launch bone, facing as it does (else at the carrier).
     Vector3 at = pending_position();

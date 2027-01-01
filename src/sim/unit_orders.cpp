@@ -529,7 +529,8 @@ void Unit::set_path_goal(const Vector3& goal, const SimContext& ctx, bool chase,
         choose_alt_footprint(goal, ctx, false);
     }
     if (!uses_alt_footprint()) {
-        navigator_.set_goal(goal, ctx.pathfinder, position(), layer_, naval_draft_,
+        navigator_.set_goal(goal, ctx.pathfinder, position(),
+                            is_air_unit() ? std::string("Air") : layer(), naval_draft_,
                             is_amphibious() || is_hover(), square, anew);
         if (is_air_unit() && !chase) {
             navigator_.set_air_target(air_target(goal, ctx.terrain));
@@ -833,7 +834,7 @@ bool Unit::tick_orders(f64 dt, SimContext& ctx, f32 econ_eff) {
         if (!command_queue_.front().begun) {
             // Moho's IAiCommandDispatchImpl::Execute, on UNITSTATE_Attached or
             // UNITSTATE_BlockCommandQueue.
-            if ((parent_entity_id() && is_mobile()) || block_command_queue_) {
+            if (((parent_entity_id() || transport_id_) && is_mobile()) || block_command_queue_) {
                 return true;
             }
             // Moho's dispatch makes no task for a build the unit may not make: the order goes.
@@ -938,6 +939,10 @@ void Unit::begin_order(UnitCommand& cmd, SimContext& ctx) {
     mobile_build_ended_ = false;
     // A move task hears only aborts made while it lives (~CUnitMoveTask unlinks its listener).
     aborted_command_ = 0;
+    if (cmd.type == CommandType::AssistCommander) {
+        begin_pod_assist(cmd, ctx);
+        return;
+    }
     // CUnitReclaimTask's constructor (CUnitReclaimTask.cpp:254-256)
     if (cmd.type == CommandType::Reclaim && !cmd.from_patrol) {
         abort_move();
@@ -1123,6 +1128,7 @@ OrderStep Unit::run_order(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_ef
     case CommandType::SpecialAction: return order_special_action(cmd, ctx);
     case CommandType::Pause: return order_pause(ctx.L);
     case CommandType::AssistMove: return order_assist_move(cmd, ctx);
+    case CommandType::AssistCommander: return order_pod_assist(cmd, ctx);
     default: // an order no handler runs: dropped
         command_queue_.pop_front();
         return OrderStep::Next;
@@ -5151,22 +5157,25 @@ void Unit::hold_altitude(f64 dt, const map::Terrain* terrain, f32 altitude) {
     set_position(at);
 }
 
-bool Unit::hover_low(f64 dt, SimContext& ctx) {
+bool Unit::hover_low(f64 dt, SimContext& ctx, const char* layer) {
     if (!is_air_unit()) {
         return true;
     }
     if (current_altitude_ > transport_hover_height_) {
         set_unit_state(UnitState::MovingDown, true);
-        set_vert_event("Down", ctx.L);
-        if (order_step_ended()) {
-            return false;
-        }
     }
+    note_air_flight(0.0f, false, false, true, true);
     hold_altitude(dt, ctx.terrain, transport_hover_height_);
     if (current_altitude_ != transport_hover_height_) {
         return false;
     }
     set_unit_state(UnitState::MovingDown, false);
+    if (layer_ != layer) {
+        set_layer_with_callback(layer, ctx.L);
+        if (order_step_ended()) {
+            return false;
+        }
+    }
     set_vert_event("Hover", ctx.L);
     return !order_step_ended();
 }

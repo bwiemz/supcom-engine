@@ -1234,9 +1234,12 @@ static i32 attach_bone_index(const sim::Entity* parent, lua_State* L, int arg) {
 }
 
 // Moho's Unit::AttachTo and Unit::DetachFrom.
-static void set_attached(sim::Entity& e, bool attached) {
+static void set_attached(sim::Entity& e, bool attached, lua_State* L) {
     if (e.is_unit() && static_cast<sim::Unit&>(e).is_mobile()) {
         static_cast<sim::Unit&>(e).set_unit_state("Attached", attached);
+        if (attached) {
+            (void)static_cast<sim::Unit&>(e).notify_attached(L);
+        }
     }
 }
 
@@ -1254,7 +1257,7 @@ static int entity_AttachTo(lua_State* L) {
     }
     self->set_parent(parent->entity_id(), bone, 0);
     parent->add_child(self->entity_id(), bone);
-    set_attached(*self, true);
+    set_attached(*self, true, L);
     return 0;
 }
 
@@ -1278,7 +1281,7 @@ static int entity_AttachBoneTo(lua_State* L) {
     }
     self->set_parent(parent->entity_id(), parent_bone, self_bone);
     parent->add_child(self->entity_id(), parent_bone);
-    set_attached(*self, true);
+    set_attached(*self, true, L);
     return 0;
 }
 
@@ -1333,7 +1336,7 @@ static int entity_DetachFrom(lua_State* L) {
         sim::Entity* parent = sim ? sim->entity_registry().find(self->parent_entity_id()) : nullptr;
         if (parent) parent->remove_child(self->entity_id());
         self->clear_parent();
-        set_attached(*self, false);
+        set_attached(*self, false, L);
         released(*self, parent, skip_ballistic, L);
     } else if (self->is_unit() && static_cast<sim::Unit*>(self)->transport_id()) {
         // Cargo is attached to its transport (Moho's Entity::DetachFrom): it lets go, as retail's
@@ -1370,7 +1373,7 @@ static int entity_DetachAll(lua_State* L) {
         auto* child = sim->entity_registry().find(c.entity_id);
         if (child) {
             child->clear_parent();
-            set_attached(*child, false);
+            set_attached(*child, false, L);
             released(*child, self, skip_ballistic, L);
         }
         self->remove_child(c.entity_id);
