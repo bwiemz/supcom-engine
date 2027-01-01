@@ -2762,6 +2762,7 @@ void StateIO::save(StateWriter& w, const Projectile& p) {
     }
     w.vec3(p.velocity);
     w.id(p.target_entity_id);
+    w.id(p.target_blip);
     w.i32v(p.target_point);
     w.vec3(p.target_position);
     w.b(p.has_target_position);
@@ -2821,6 +2822,7 @@ void StateIO::load(StateReader& r, Projectile& p) {
     }
     p.velocity = r.vec3();
     p.target_entity_id = r.id();
+    p.target_blip = r.id();
     p.target_point = r.i32v();
     p.target_position = r.vec3();
     p.has_target_position = r.b();

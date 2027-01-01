@@ -12141,8 +12141,8 @@ void test_defence(TestContext& ctx) {
         if split:BeenDestroyed() then error('tracking later destroyed it') end
         split:Destroy()
     )");
-    lua_check("Test 13: a child takes its parent's target: alive, it homes; gone or dying, it is "
-              "destroyed",
+    lua_check("Test 13: a child takes its parent's target: alive, or destroyed but still in the "
+              "sim, it homes; dying, it is destroyed",
               R"(
         local tank = __osc_spawn('uel0201', 'ARMY_2', 310, 830)
         local carrier = tank:CreateProjectile('/projectiles/TDFGauss01/TDFGauss01_proj.bp', 0, 2, 0, 0, 0, 1)
@@ -12153,10 +12153,12 @@ void test_defence(TestContext& ctx) {
         if homing:BeenDestroyed() then error('a child sent at a live unit was destroyed') end
         local gone = __osc_spawn('uel0201', 'ARMY_1', 325, 830)
         carrier:SetNewTarget(gone)
+        __osc_gone_carrier = tank:CreateProjectile('/projectiles/TDFGauss01/TDFGauss01_proj.bp', 0, 2, 0, 0, 0, 1)
+        __osc_gone_carrier:SetNewTarget(gone)
         gone:Destroy()
-        if not carrier:CreateChildProjectile(bp):BeenDestroyed() then
-            error('a child sent at a gone unit lives')
-        end
+        local late = carrier:CreateChildProjectile(bp)
+        if late:BeenDestroyed() then error('a child sent at a unit destroyed this tick was destroyed') end
+        late:Destroy()
         local dying = __osc_spawn('uel0201', 'ARMY_1', 330, 830)
         carrier:SetNewTarget(dying)
         dying:Kill()
@@ -12165,6 +12167,14 @@ void test_defence(TestContext& ctx) {
         end
         homing:Destroy()
         carrier:Destroy()
+    )");
+    run(1);
+    lua_check("Test 13b: a child sent at a unit gone from the sim is destroyed", R"(
+        local bp = '/projectiles/TIFMissileCruise01/TIFMissileCruise01_proj.bp'
+        if not __osc_gone_carrier:CreateChildProjectile(bp):BeenDestroyed() then
+            error('a child sent at a gone unit lives')
+        end
+        __osc_gone_carrier:Destroy()
     )");
 
     // A UEF cruise missile that runs into an anti-missile kills it and flies on: Moho's

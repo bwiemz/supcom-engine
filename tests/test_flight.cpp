@@ -328,11 +328,12 @@ TEST_CASE("A homing shot whose target is gone stops tracking", "[flight]") {
     missile->has_target_position = true;
     missile->turn_rate = 90;
     fly(reg, *missile);
-    reg.find(target)->mark_destroyed();
+    reg.destroy(*reg.find(target));
+    reg.purge_destroyed();
     const Quaternion facing = missile->orientation();
     fly(reg, *missile);
     CHECK_FALSE(missile->tracking);
-    CHECK_FALSE(missile->has_target_position);
+    CHECK_FALSE(missile->has_live_target(reg));
     // Without the latch it turned no further
     CHECK(angle_between(osc::sim::forward_of(missile->orientation()),
                         osc::sim::forward_of(facing)) == Approx(0.0f).margin(1e-5));
@@ -348,7 +349,8 @@ TEST_CASE("A homing shot whose target is gone stops tracking", "[flight]") {
     second->arm_lost_target_aim(reg);
     CHECK(second->keep_last_aim);
     fly(reg, *second);
-    reg.find(tank)->mark_destroyed();
+    reg.destroy(*reg.find(tank));
+    reg.purge_destroyed();
     const Quaternion was = second->orientation();
     fly(reg, *second);
     CHECK_FALSE(second->tracking);

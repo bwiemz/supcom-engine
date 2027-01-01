@@ -1532,6 +1532,10 @@ bool has_desired_target(const EntityRegistry& registry, EntityId id) {
     if (queue.empty() || queue.front().type != CommandType::Attack || !queue.front().engaged) {
         return false;
     }
+    if (const EntityId blip = queue.front().blip) {
+        const SimState* sim = SimState::from_registry(&registry);
+        return !sim || sim->find_blip(blip);
+    }
     const EntityId target = queue.front().target_id;
     const Entity* t = target ? registry.find(target) : nullptr;
     return !target ||
@@ -1558,14 +1562,14 @@ bool keeps_attack_without_weapon(const Unit& unit, const UnitCommand& cmd) {
 
 /// Moho's CAiAttackerImpl::IsTooClose: no weapon that can hit the target has a solution for it,
 /// and one has it inside its minimum range
-bool too_close_to(const Unit& unit, const Entity& target, f32 dist2, const SimState* sim,
-                  SimRandom* rng) {
+bool too_close_to(const Unit& unit, const Entity& target, const Vector3& at, f32 dist2,
+                  const SimState* sim, SimRandom* rng) {
     bool inside = false;
     for (const auto& w : unit.weapons()) {
         if (w->dummy || !w->can_attack(target, sim, rng)) {
             continue;
         }
-        const Weapon::Solution status = w->solution_status(unit, target.position(), dist2);
+        const Weapon::Solution status = w->solution_status(unit, at, dist2);
         if (status == Weapon::Solution::Available && w->enabled) {
             return false;
         }
@@ -1621,6 +1625,15 @@ OrderStep Unit::order_attack(UnitCommand& cmd, SimContext& ctx) {
         return order_attack_ground(cmd, ctx);
     }
     auto* target = registry.find(cmd.target_id);
+    // CAiTarget::GetEntity
+    Vector3 off;
+    bool fake = false;
+    if (const ReconBlip* blip = cmd.blip && ctx.sim ? ctx.sim->find_blip(cmd.blip) : nullptr;
+        blip && blip->fake) {
+        target = registry.find(blip->source);
+        off = blip->jam_offset;
+        fake = true;
+    }
     const auto reach2 = [&] {
         f32 best_range = 0.0f;
         for (const auto& w : weapons_) {
@@ -1664,8 +1677,10 @@ OrderStep Unit::order_attack(UnitCommand& cmd, SimContext& ctx) {
     const bool mobile_target =
         target && target->is_unit() && static_cast<const Unit*>(target)->has_category(kMobile);
     const auto target_aim = [&] {
-        return target->is_unit() ? static_cast<const Unit*>(target)->target_point(cmd.target_point)
-                                 : target->position();
+        const Vector3 at = target->is_unit()
+                               ? static_cast<const Unit*>(target)->target_point(cmd.target_point)
+                               : target->position();
+        return Vector3{at.x + off.x, at.y + off.y, at.z + off.z};
     };
     const auto formation_cell = [&](const Vector3& aim) {
         return adjusted_formation_cell(*ctx.sim, *this, cmd, aim);
@@ -1690,7 +1705,7 @@ OrderStep Unit::order_attack(UnitCommand& cmd, SimContext& ctx) {
             return task_ends();
         }
         if (!cmd.engaged && is_mobile()) {
-            const bool behind = !gone && target->is_unit() && (blip || !cmd.blip);
+            const bool behind = !gone && !fake && target->is_unit() && (blip || !cmd.blip);
             return order_attack_lost(cmd, behind ? static_cast<const Unit*>(target) : nullptr, blip,
                                      mobile_target, task_weapon, ctx);
         }
@@ -1712,9 +1727,11 @@ OrderStep Unit::order_attack(UnitCommand& cmd, SimContext& ctx) {
             cmd.target_pos = blip->position;
         }
     }
+    const Vector3 place{target->position().x + off.x, target->position().y + off.y,
+                        target->position().z + off.z};
     // Check distance to target
-    f32 dx = target->position().x - position().x;
-    f32 dz = target->position().z - position().z;
+    f32 dx = place.x - position().x;
+    f32 dz = place.z - position().z;
     f32 dist2 = dx * dx + dz * dz;
     // Its longest weapon's range: only needed for un-armed guard/patrol leashes.
     f32 range2 = 0.0f;
@@ -1788,7 +1805,7 @@ OrderStep Unit::order_attack(UnitCommand& cmd, SimContext& ctx) {
     const Weapon* const goal_weapon = task_weapon ? target_weapon(*this, *target, ctx.sim) : weapon;
     const bool in_reach =
         weapon && weapon->enabled &&
-        weapon->solution_status(*this, target->position(), dist2) == Weapon::Solution::Available;
+        weapon->solution_status(*this, place, dist2) == Weapon::Solution::Available;
     // A plain attack's unit with no weapon that can hit its target gives the
     // order up, unless it is DIRECTFIRE or a sub under water
     // (CUnitAttackTargetTask::TaskTick's first test, every tick: its
@@ -1862,7 +1879,7 @@ OrderStep Unit::order_attack(UnitCommand& cmd, SimContext& ctx) {
             }
             return;
         }
-        const Vector3 goal = target->position();
+        const Vector3 goal = place;
         if (can_fly()) {
             if (!navigator_.busy() || !stays()) {
                 cmd.goal_aim = aim;
@@ -1912,7 +1929,7 @@ OrderStep Unit::order_attack(UnitCommand& cmd, SimContext& ctx) {
             return OrderStep::Hold;
         }
     }
-    const auto too_close = [&] { return too_close_to(*this, *target, dist2, ctx.sim, rng); };
+    const auto too_close = [&] { return too_close_to(*this, *target, place, dist2, ctx.sim, rng); };
     // The task's Starting state: too close, the unit backs off GuardScanRadius from the target and
     // looks again 9 ticks on (return 10)
     if (is_mobile() && cmd.backoff_wait > 1) {
@@ -1924,7 +1941,7 @@ OrderStep Unit::order_attack(UnitCommand& cmd, SimContext& ctx) {
     if (looked_again) {
         cmd.backoff_wait = 0;
         if (too_close() && dist2 > 0) {
-            back_off(cmd, *target, ctx);
+            back_off(cmd, place, ctx);
             return OrderStep::Hold;
         }
         if (!task_weapon) {
@@ -1951,7 +1968,11 @@ OrderStep Unit::order_attack(UnitCommand& cmd, SimContext& ctx) {
         }
         if (cmd.engaged) {
             navigator_.abort_move();
-            set_course({.kind = AirCourse::Kind::Run, .target_id = target->entity_id()});
+            if (fake) {
+                set_course({.kind = AirCourse::Kind::Run, .at = place});
+            } else {
+                set_course({.kind = AirCourse::Kind::Run, .target_id = target->entity_id()});
+            }
             return OrderStep::Hold;
         }
     }
@@ -1971,10 +1992,8 @@ OrderStep Unit::order_attack(UnitCommand& cmd, SimContext& ctx) {
         if (cmd.engaged) {
             navigator_.abort_move();
             CircleAround around;
-            around.center = target->is_unit()
-                                ? static_cast<const Unit*>(target)->target_point(cmd.target_point)
-                                : target->position();
-            around.move_goal = ctx.sim->keep_motion_target(target->position(), army());
+            around.center = target_aim();
+            around.move_goal = ctx.sim->keep_motion_target(place, army());
             around.top_speed = navigator_.speed_through_goal();
             // (asked again: engage's scripts may have switched a weapon off)
             const Weapon* const circling = target_weapon(*this, *target, ctx.sim);
@@ -2060,8 +2079,8 @@ OrderStep Unit::order_attack_lost(UnitCommand& cmd, const Unit* behind, const Re
         const f32 dx = behind->position().x - position().x;
         const f32 dz = behind->position().z - position().z;
         const f32 dist2 = dx * dx + dz * dz;
-        if (too_close_to(*this, *behind, dist2, ctx.sim, rng) && dist2 > 0) {
-            back_off(cmd, *behind, ctx);
+        if (too_close_to(*this, *behind, behind->position(), dist2, ctx.sim, rng) && dist2 > 0) {
+            back_off(cmd, behind->position(), ctx);
             return OrderStep::Hold;
         }
     }
@@ -2163,6 +2182,9 @@ std::optional<Vector3> Unit::attack_aim(const UnitCommand& cmd, const SimContext
     }
     const Unit* unit = target && target->is_unit() ? static_cast<const Unit*>(target) : nullptr;
     const ReconBlip* blip = cmd.blip && ctx.sim ? ctx.sim->find_blip(cmd.blip) : nullptr;
+    if (blip && blip->fake && ctx.sim->blip_unit(*blip)) {
+        return ctx.sim->blip_target_point(*blip, cmd.target_point);
+    }
     if (!blip && (!target || (unit && unit->is_dying()))) {
         return std::nullopt;
     }
@@ -2172,11 +2194,10 @@ std::optional<Vector3> Unit::attack_aim(const UnitCommand& cmd, const SimContext
     return unit ? unit->target_point(cmd.target_point) : target->position();
 }
 
-void Unit::back_off(UnitCommand& cmd, const Entity& target, SimContext& ctx) {
-    const f32 dx = target.position().x - position().x;
-    const f32 dz = target.position().z - position().z;
+void Unit::back_off(UnitCommand& cmd, const Vector3& at, SimContext& ctx) {
+    const f32 dx = at.x - position().x;
+    const f32 dz = at.z - position().z;
     const f32 dist = std::sqrt(dx * dx + dz * dz);
-    const Vector3 at = target.position();
     set_task_goal(
         {at.x - dx / dist * guard_scan_radius_, at.y, at.z - dz / dist * guard_scan_radius_}, ctx);
     nav_update();
@@ -5500,43 +5521,12 @@ bool Unit::unload_step(SimContext& ctx, const std::vector<EntityId>& ids) {
 
 namespace {
 
-/// ReconBlip::GetTargetPoint.
-Vector3 blip_target_point(const ReconBlip& blip, i32 target_point, const SimContext& ctx) {
-    if (const Unit* unit = live_unit(ctx.registry, blip.source)) {
-        const Vector3 at = unit->target_point(target_point);
-        return {at.x + blip.jam_offset.x, at.y + blip.jam_offset.y, at.z + blip.jam_offset.z};
-    }
-    Vector3 anchor;
-    f32 lift = 0.0f;
-    if (lua_State* L = ctx.L) {
-        const int top = lua_gettop(L);
-        if (blueprints::push_blueprint(L, blip.blueprint_id)) {
-            const int bp = lua_gettop(L);
-            const auto number = [L, bp](const char* key, f32 fallback) {
-                lua_pushstring(L, key);
-                lua_rawget(L, bp);
-                const f32 v = lua_type(L, -1) == LUA_TNUMBER ? static_cast<f32>(lua_tonumber(L, -1))
-                                                             : fallback;
-                lua_pop(L, 1);
-                return v;
-            };
-            lift = number("CollisionOffsetY", 0.0f) + number("SizeY", 1.0f) * 0.5f;
-            anchor = quat_rotate(blip.orientation, {number("CollisionOffsetX", 0.0f), lift,
-                                                    number("CollisionOffsetZ", 0.0f)});
-        }
-        lua_settop(L, top);
-    }
-    // Its root, Entity::GetBoneWorldTransform(-1), is lifted already: the lift counts twice
-    return {blip.position.x + anchor.x, blip.position.y + anchor.y + lift,
-            blip.position.z + anchor.z};
-}
-
 /// CAiTarget::GetTargetPosGun(false) of a fire-at task's target.
 Vector3 fire_at_point(const FireAtTask& task, const SimContext& ctx) {
     const f32 nan = std::numeric_limits<f32>::quiet_NaN();
     if (task.blip) {
         const ReconBlip* blip = ctx.sim ? ctx.sim->find_blip(task.blip) : nullptr;
-        return blip ? blip_target_point(*blip, task.target_point, ctx) : Vector3{nan, nan, nan};
+        return blip ? ctx.sim->blip_target_point(*blip, task.target_point) : Vector3{nan, nan, nan};
     }
     if (!task.target_id) {
         return task.target_pos;
@@ -5654,18 +5644,14 @@ OrderStep Unit::order_fire_at(UnitCommand& cmd, SimContext& ctx) {
                 return OrderStep::Next;
             }
         }
-        // UnitWeapon::SetTarget: a jammer's fake, or a blip whose unit is gone, where it is
         EntityId target = task.target_id;
         EntityId target_blip;
         std::optional<Vector3> ground;
         if (task.blip) {
             const ReconBlip* blip = ctx.sim ? ctx.sim->find_blip(task.blip) : nullptr;
-            const bool behind = blip && !blip->fake && live_unit(ctx.registry, blip->source);
-            target = behind ? blip->source : EntityId();
-            target_blip = behind ? task.blip : EntityId();
-            if (blip && !behind) {
-                ground = fire_at_point(task, ctx);
-            }
+            const Unit* unit = blip ? ctx.sim->blip_unit(*blip) : nullptr;
+            target = unit ? unit->entity_id() : EntityId();
+            target_blip = blip ? task.blip : EntityId();
         } else if (!task.target_id) {
             ground = task.target_pos;
         }
