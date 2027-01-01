@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <deque>
 #include <random>
 
 namespace osc::sim {
@@ -103,14 +104,16 @@ std::vector<std::pair<UdpAddress, std::vector<u8>>> UdpSocketPort::receive() {
 namespace {
 
 /// Every datagram starts with this, then its type and its stream's tag.
-constexpr u8 kMagic = 0xA8;
+/// serials: u16 serial, u16 serial answered (Moho's mSerialNumber, mInResponseTo);
+/// acks: u32 next expected, u32 early mask (Moho's mEarlyMask).
+constexpr u8 kMagic = 0xA9;
 enum Type : u8 {
     kHello = 1,   ///< a joiner opening a stream; then the cookie, once it has one
     kWelcome = 2, ///< the answer
-    kData = 3,    ///< u32 segment, u32 next expected, u32 early mask, bytes
-    kAck = 4,     ///< u32 next expected, u32 early mask
+    kData = 3,    ///< serials, u32 segment, acks, bytes
+    kAck = 4,     ///< serials, acks
     kBye = 5,
-    kDataBundle = 6, ///< u32 next expected, u32 early mask, u8 count, {u32 seq, u16 len, bytes}...
+    kDataBundle = 6, ///< serials, acks, u8 count, {u32 seq, u16 len, bytes}...
     kCookie = 7,     ///< the answer to a hello without its cookie: u64 cookie
     kOpenWay = 8,    ///< nothing: it is for the routers between (open_way)
 };
@@ -118,6 +121,8 @@ enum Type : u8 {
 /// so a single lost datagram recovers on the next frame instead of waiting for RTO.
 constexpr size_t kBundleMaxSegmentBytes = 256;
 constexpr size_t kBundleMaxRedundant = 2;
+/// Moho's NetSpeeds
+constexpr size_t kPingSamples = 24;
 /// Nothing sent to a peer this long: an acknowledgement, to keep it heard.
 constexpr i64 kKeepAliveMs = 1000;
 
@@ -186,10 +191,12 @@ struct ReliableUdp::Stream {
     };
     std::map<u32, Segment> unacked;
     u32 peer_expected = 0;
-    // Adaptive RTT (RFC 6298)
-    bool has_rtt = false;
-    i64 srtt_ms = 0;
-    i64 rttvar_ms = 0;
+    u16 next_serial = 0;
+    u16 in_response_to = 0;
+    std::array<std::pair<u16, i64>, 128> serials_sent{};
+    std::deque<i64> pings;
+    i64 ping_ms = 0;
+    i64 jitter_ms = 0;
     i64 backlog = 0;
     i64 backlog_at = 0;
     // Receiving: the next segment expected, those come early, and the bytes
@@ -202,9 +209,8 @@ struct ReliableUdp::Stream {
     bool accepted_pending = false;
 
     i64 resend_wait(u32 sent_before) const {
-        const i64 ping = has_rtt ? srtt_ms : 0;
         const i64 wait =
-            (i64{1} << std::min(sent_before, kMostResendDoublings)) * (ping + kResendBiasMs);
+            (i64{1} << std::min(sent_before, kMostResendDoublings)) * (ping_ms + kResendBiasMs);
         return std::clamp(wait, kMinResendMs, kMostResendMs);
     }
 
@@ -217,17 +223,27 @@ struct ReliableUdp::Stream {
         backlog_at = now;
     }
 
-    void note_rtt(i64 sample_ms) {
-        const i64 sample = std::max<i64>(1, sample_ms);
-        if (!has_rtt) {
-            srtt_ms = sample;
-            rttvar_ms = std::max<i64>(1, sample / 2);
-            has_rtt = true;
-            return;
+    void note_ping(i64 sample) {
+        if (pings.size() == kPingSamples) {
+            pings.pop_front();
         }
-        const i64 diff = std::abs(srtt_ms - sample);
-        rttvar_ms = (3 * rttvar_ms + diff) / 4;
-        srtt_ms = (7 * srtt_ms + sample) / 8;
+        pings.push_back(sample);
+        std::vector<i64> sorted(pings.begin(), pings.end());
+        std::sort(sorted.begin(), sorted.end());
+        ping_ms = sorted[sorted.size() / 2];
+        for (i64& x : sorted) {
+            x = std::abs(x - ping_ms);
+        }
+        std::sort(sorted.begin(), sorted.end());
+        jitter_ms = sorted[sorted.size() / 2];
+    }
+
+    void put_serials(std::vector<u8>& d, i64 now) {
+        put_u16(d, next_serial);
+        put_u16(d, in_response_to);
+        serials_sent[next_serial & 0x7Fu] = {next_serial, now};
+        ++next_serial;
+        in_response_to = 0;
     }
 
     bool live() const { return state == State::Open || state == State::Closing; }
@@ -371,6 +387,7 @@ void ReliableUdp::send_datagram(Stream& s, const std::vector<u8>& d) {
 void ReliableUdp::send_control(Stream& s, u8 type) {
     std::vector<u8> d = header(type, s.tag);
     if (type == kAck) {
+        s.put_serials(d, now_);
         s.put_acks(d);
     }
     if (type == kHello && s.cookie) put_u64(d, *s.cookie);
@@ -436,10 +453,20 @@ void ReliableUdp::on_datagram(const UdpAddress& from, const std::vector<u8>& d) 
         return;
     }
     s->last_heard = now_;
-    const auto acknowledge = [&](u32 next, u32 early) {
+    const auto heard = [&](u16 answered) {
+        if (answered == 0) {
+            return;
+        }
+        const auto& [serial, at] = s->serials_sent[answered & 0x7Fu];
+        if (serial == answered && now_ >= at) {
+            s->note_ping(now_ - at);
+        }
+    };
+    const auto acknowledge = [&](u16 answered, u32 next, u32 early) {
         if (next > s->next_seq) {
             return;
         }
+        heard(answered);
         s->peer_expected = std::max(s->peer_expected, next);
         for (auto it = s->unacked.begin(); it != s->unacked.end();) {
             const u32 seq = it->first;
@@ -449,13 +476,11 @@ void ReliableUdp::on_datagram(const UdpAddress& from, const std::vector<u8>& d) 
                 ++it;
                 continue;
             }
-            if (it->second.sends == 1 && now_ >= it->second.sent_at) {
-                s->note_rtt(now_ - it->second.sent_at);
-            }
             it = s->unacked.erase(it);
         }
     };
-    const auto adopt = [&] {
+    const auto adopt = [&](u16 serial) {
+        s->in_response_to = serial;
         s->ack_owed = true;
         if (s->send_by < 0) {
             s->send_by = now_ + kAckDelayMs;
@@ -492,30 +517,32 @@ void ReliableUdp::on_datagram(const UdpAddress& from, const std::vector<u8>& d) 
         return;
     case kWelcome:
         if (s->state == State::Connecting) {
-            if (now_ >= s->started) s->note_rtt(now_ - s->started);
+            if (now_ >= s->started) {
+                s->note_ping(now_ - s->started);
+            }
             s->state = State::Open;
         }
         return;
     case kData: {
-        if (d.size() < 18) {
+        if (d.size() < 22) {
             return;
         }
         if (s->state == State::Connecting) s->state = State::Open; // the welcome was lost
-        const u32 seq = get_u32(d, 6);
-        acknowledge(get_u32(d, 10), get_u32(d, 14));
-        adopt();
-        deliver_segment(seq, d.data() + 18, d.size() - 18);
+        const u32 seq = get_u32(d, 10);
+        acknowledge(get_u16(d, 8), get_u32(d, 14), get_u32(d, 18));
+        adopt(get_u16(d, 6));
+        deliver_segment(seq, d.data() + 22, d.size() - 22);
         return;
     }
     case kDataBundle: {
-        if (d.size() < 15) {
+        if (d.size() < 19) {
             return;
         }
         if (s->state == State::Connecting) s->state = State::Open;
-        acknowledge(get_u32(d, 6), get_u32(d, 10));
-        adopt();
-        const u8 count = d[14];
-        size_t pos = 15;
+        acknowledge(get_u16(d, 8), get_u32(d, 10), get_u32(d, 14));
+        adopt(get_u16(d, 6));
+        const u8 count = d[18];
+        size_t pos = 19;
         for (u8 i = 0; i < count; ++i) {
             if (pos + 6 > d.size()) return;
             const u32 seq = get_u32(d, pos);
@@ -528,8 +555,8 @@ void ReliableUdp::on_datagram(const UdpAddress& from, const std::vector<u8>& d) 
         return;
     }
     case kAck:
-        if (d.size() >= 14) {
-            acknowledge(get_u32(d, 6), get_u32(d, 10));
+        if (d.size() >= 18) {
+            acknowledge(get_u16(d, 8), get_u32(d, 10), get_u32(d, 14));
         }
         return;
     case kBye: mark_closed(s_id, *s); return;
@@ -547,6 +574,7 @@ void ReliableUdp::flush(Stream& s) {
     };
     const auto send_segment = [&](u32 seq, Stream::Segment& seg) {
         std::vector<u8> d = header(kData, s.tag);
+        s.put_serials(d, now_);
         put_u32(d, seq);
         s.put_acks(d);
         d.insert(d.end(), seg.bytes.begin(), seg.bytes.end());
@@ -582,7 +610,7 @@ void ReliableUdp::flush(Stream& s) {
         // recovers on the very next frame).
         std::vector<std::pair<u32, const std::vector<u8>*>> bundled;
         if (seg.bytes.size() <= kBundleMaxSegmentBytes && !s.unacked.empty()) {
-            const i64 min_age = s.has_rtt ? std::max<i64>(20, s.srtt_ms + s.rttvar_ms) : 25;
+            const i64 min_age = s.pings.empty() ? 25 : std::max<i64>(20, s.ping_ms + s.jitter_ms);
             size_t payload_total = 6 + seg.bytes.size();
             for (auto it = s.unacked.rbegin();
                  it != s.unacked.rend() && bundled.size() < kBundleMaxRedundant; ++it) {
@@ -596,6 +624,7 @@ void ReliableUdp::flush(Stream& s) {
         if (!bundled.empty()) {
             std::reverse(bundled.begin(), bundled.end());
             std::vector<u8> d = header(kDataBundle, s.tag);
+            s.put_serials(d, now_);
             s.put_acks(d);
             d.push_back(static_cast<u8>(bundled.size() + 1));
             for (const auto& [bseq, bbytes] : bundled) {
@@ -706,10 +735,10 @@ i64 ReliableUdp::quiet_ms(u32 id) const {
     return s && s->state == State::Open ? now_ - s->last_heard : 0;
 }
 
-i64 ReliableUdp::srtt_ms(u32 id) const {
+i64 ReliableUdp::ping_ms(u32 id) const {
     const std::lock_guard lock(mu_);
     const Stream* s = find(id);
-    return (s && s->has_rtt) ? s->srtt_ms : 0;
+    return s ? s->ping_ms : 0;
 }
 
 void ReliableUdp::close(u32 id) {

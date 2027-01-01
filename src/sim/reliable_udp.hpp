@@ -143,8 +143,8 @@ public:
     /// How long since the last datagram from an open stream's peer, in ms (its
     /// keepalives come every second, whatever holds up its frame).
     i64 quiet_ms(u32 id) const;
-    /// Smoothed round-trip time in milliseconds, or 0 before the first sample.
-    i64 srtt_ms(u32 id) const;
+    /// Moho's ping, in milliseconds (0 before the first sample).
+    i64 ping_ms(u32 id) const;
     /// Close a stream: what was sent still goes, then goodbye.
     void close(u32 id);
 

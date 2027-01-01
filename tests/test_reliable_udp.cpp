@@ -28,12 +28,12 @@ using State = ReliableUdp::State;
 namespace {
 
 std::optional<u32> data_segment(const std::vector<u8>& d) {
-    if (d.size() < 18 || d[1] != 3) {
+    if (d.size() < 22 || d[1] != 3) {
         return std::nullopt;
     }
     u32 v = 0;
     for (int i = 0; i < 4; ++i) {
-        v |= static_cast<u32>(d[6 + i]) << (8 * i);
+        v |= static_cast<u32>(d[10 + i]) << (8 * i);
     }
     return v;
 }
@@ -351,7 +351,7 @@ TEST_CASE("An acknowledgement of segments not yet sent is ignored", "[udp]") {
     REQUIRE(p.host.send(p.to_joiner, full.data(), full.size()));
     std::vector<u8> forged(p.net.last_from[kHost].begin(), p.net.last_from[kHost].begin() + 6);
     forged[1] = 4;
-    forged.insert(forged.end(), {0, 1, 0, 0, 0, 0, 0, 0});
+    forged.insert(forged.end(), {0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0});
     p.net.lose.insert({kJoiner, 0});
     REQUIRE(p.joiner.send(p.to_host, full.data(), full.size()));
     p.net.send(kHost, kJoiner, forged);
@@ -362,6 +362,30 @@ TEST_CASE("An acknowledgement of segments not yet sent is ignored", "[udp]") {
         return got.size() == full.size();
     }));
     CHECK(got == full);
+}
+
+TEST_CASE("The round trip follows a path grown longer than the resend time, resent segments "
+          "timing it too",
+          "[udp]") {
+    Pair p;
+    REQUIRE(p.open());
+    REQUIRE(p.joiner.ping_ms(p.to_host) == 30);
+    p.net.latency = 60;
+    const auto sent = bytes(128 * ReliableUdp::kSegmentBytes, 14);
+    REQUIRE(p.joiner.send(p.to_host, sent.data(), sent.size()));
+    std::vector<u8> got;
+    REQUIRE(p.run(2000, [&] {
+        const auto x = p.host.take_received(p.to_joiner);
+        got.insert(got.end(), x.begin(), x.end());
+        return got.size() == sent.size();
+    }));
+    CHECK(got == sent);
+    CHECK(p.joiner.ping_ms(p.to_host) >= 120);
+    size_t again = 0;
+    for (u32 seq = ReliableUdp::kWindow; seq < 128; ++seq) {
+        again += p.net.sent_at[{kJoiner, seq}].size() - 1;
+    }
+    CHECK(again == 0);
 }
 
 TEST_CASE("A bulk transfer keeps to its window: a receive buffer read every pump loses nothing",
@@ -423,14 +447,14 @@ TEST_CASE("A segment no one acknowledges goes again after the round trip and a b
     SECTION("a near peer") {
         Pair p;
         REQUIRE(p.open());
-        REQUIRE(p.joiner.srtt_ms(p.to_host) == 30);
+        REQUIRE(p.joiner.ping_ms(p.to_host) == 30);
         CHECK(gaps(p, 1400) == std::vector<i64>{100, 110, 220, 440, 440});
     }
     SECTION("a far one") {
         Pair p;
         p.net.latency = 150;
         REQUIRE(p.open());
-        REQUIRE(p.joiner.srtt_ms(p.to_host) == 610);
+        REQUIRE(p.joiner.ping_ms(p.to_host) == 610);
         CHECK(gaps(p, 3000) == std::vector<i64>{635, 1000, 1000});
     }
 }
@@ -478,8 +502,8 @@ TEST_CASE("A goodbye that is lost is said again to a peer that sends on", "[udp]
     // One whose stream never was hears nothing, nor does a goodbye bring one
     const size_t before = p.net.sent;
     const UdpAddress stranger{0x0A000001u, 7};
-    p.net.send(stranger, kHost, {0xA8, 4, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0});
-    p.net.send(kJoiner, kHost, {0xA8, 5, 1, 0, 0, 0});
+    p.net.send(stranger, kHost, {0xA9, 4, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0});
+    p.net.send(kJoiner, kHost, {0xA9, 5, 1, 0, 0, 0});
     p.net.now += 10;
     p.host.pump(p.net.now);
     CHECK(p.net.sent == before + 2);
@@ -671,13 +695,13 @@ TEST_CASE("ReliableUdp caps flood streams and stays fast with O(1) lookup", "[ud
     // addresses aren't the sender's): none has a stream.
     for (osc::u16 port = 10000; port < 12000; ++port) {
         const UdpAddress spoof{0x0A000001u, port};
-        std::vector<u8> hello{0xA8, 1, 1, 0, 0, 0};
+        std::vector<u8> hello{0xA9, 1, 1, 0, 0, 0};
         p.net.send(spoof, kHost, hello);
     }
     p.host.pump(p.net.now);
     CHECK(p.host.take_accepted().empty());
     // Nor does one that makes up what it should have heard.
-    std::vector<u8> guess{0xA8, 1, 1, 0, 0, 0};
+    std::vector<u8> guess{0xA9, 1, 1, 0, 0, 0};
     guess.resize(14, 0x5A);
     p.net.send(UdpAddress{0x0A000001u, 9999}, kHost, guess);
     p.host.pump(p.net.now);
@@ -720,7 +744,7 @@ TEST_CASE("Closed reliable UDP streams whose peers never answer don't keep new o
         return UdpAddress{0x0A000001u, static_cast<osc::u16>(10000 + i)};
     };
     for (size_t i = 0; i < ReliableUdp::kMaxStreams; ++i) {
-        p.net.send(caller(i), kHost, {0xA8, 1, 1, 0, 0, 0});
+        p.net.send(caller(i), kHost, {0xA9, 1, 1, 0, 0, 0});
     }
     p.host.pump(p.net.now);
     p.net.deliver();
@@ -729,7 +753,7 @@ TEST_CASE("Closed reliable UDP streams whose peers never answer don't keep new o
         REQUIRE(answers.size() == 1);
         const std::vector<u8>& asked = answers.front().second;
         REQUIRE(asked.size() == 14);
-        std::vector<u8> hello{0xA8, 1, 1, 0, 0, 0};
+        std::vector<u8> hello{0xA9, 1, 1, 0, 0, 0};
         hello.insert(hello.end(), asked.begin() + 6, asked.end());
         answers.clear();
         p.net.send(caller(i), kHost, hello);
@@ -745,7 +769,7 @@ TEST_CASE("Closed reliable UDP streams whose peers never answer don't keep new o
     REQUIRE(closed.size() == ReliableUdp::kMaxStreams);
 
     p.net.send(caller(ReliableUdp::kMaxStreams - 1), kHost,
-               {0xA8, 3, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 42});
+               {0xA9, 3, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 42});
     p.net.now += 10;
     p.host.pump(p.net.now);
     CHECK(p.host.take_received(closed.back()).empty());
@@ -826,8 +850,8 @@ TEST_CASE("ReliableUdp measures RTT, recovers single dropped frames early, and i
         }
         (void)host.take_received(to_joiner);
     }
-    CHECK(joiner.srtt_ms(to_host) > 0);
-    CHECK(joiner.srtt_ms(to_host) < 100);
+    CHECK(joiner.ping_ms(to_host) > 0);
+    CHECK(joiner.ping_ms(to_host) < 100);
 
     // Drop the very next small lockstep frame with NO subsequent frame sent:
     // adaptive RTO on a ~20ms RTT link must recover well under the legacy 200ms floor.
@@ -872,7 +896,7 @@ TEST_CASE("ReliableUdp measures RTT, recovers single dropped frames early, and i
     CHECK(bundled_got == expected);
 
     // Truncated / malformed kDataBundle datagrams are ignored cleanly.
-    std::vector<u8> malformed{0xA8u, 6u, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5u, 0, 0};
+    std::vector<u8> malformed{0xA9u, 6u, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5u, 0, 0};
     net.post(kJoiner, kHost, malformed);
     net.now += 15;
     host.pump(net.now);
