@@ -224,7 +224,7 @@ void ParticleRenderer::update(const ParticleSystem& particles, TextureCache& tex
     const u64 tex_epoch = tex_cache.epoch();
     const auto set_of = [&](const std::string& path) -> VkDescriptorSet {
         if (path.empty()) return tex_cache.fallback_descriptor();
-        const GPUTexture* tex = tex_cache.get(path);
+        const GPUTexture* tex = tex_cache.drawable(path);
         return tex ? tex->descriptor_set : VK_NULL_HANDLE;
     };
     for (const ParticleSystem::Group& run : particles.groups()) {

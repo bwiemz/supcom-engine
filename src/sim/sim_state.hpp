@@ -804,6 +804,9 @@ public:
     void join_formation(const Unit& unit, const UnitCommand& cmd);
     /// The formation `cmd`'s units share; none while only one unit has the order
     const Formation* formation_of(const UnitCommand& cmd) const;
+    /// CAiFormationInstance::GetPriority of `unit` in the formation of its order (the first in its
+    /// queue that is no patrol's or guard's fight)
+    i32 formation_priority(const Unit& unit) const;
     /// The middle of the cell `unit` has in `cmd`'s formation, its own without a slot; none
     /// without a formation. `under_way`: the unit is in it, whose units leave it their places.
     std::optional<Vector3> formation_place(const Unit& unit, const UnitCommand& cmd,
@@ -1207,6 +1210,10 @@ public:
     const ReconBlip* blip_of(const Unit& unit, u32 army) const;
     /// CAiTarget::GetEntity for a real blip: its unit while the unit is in the sim, else `id`.
     EntityId blip_target(EntityId id) const;
+    /// CAiTarget::GetEntity of a blip: its mCreator.
+    const Unit* blip_unit(const ReconBlip& blip) const;
+    /// ReconBlip::GetTargetPoint.
+    Vector3 blip_target_point(const ReconBlip& blip, i32 target_point) const;
 
     /// A fake blip an army holds, where it is now and what the army makes of
     /// it (Moho's CAiReconDBImpl::UpdateBlip for a fake).

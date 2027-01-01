@@ -84,19 +84,22 @@ void test_beam_render(TestContext& ctx) {
     const auto& dir = scratch.path();
     write_dds(dir / "white.dds", 1,
               [](int, u32, u32) { return std::array<u8, 4>{255, 255, 255, 255}; });
-    const auto beam_bp = [&](const char* file, const char* colors, int blend, f32 lod) {
+    const auto beam_bp = [&](const char* file, const char* colors, int blend, f32 lod,
+                             const char* texture = "white") {
         std::ofstream(dir / file) << fmt::format(
             "BeamBlueprint {{\n"
-            "    TextureName = '{}/white.dds',\n"
+            "    TextureName = '{}/{}.dds',\n"
             "    Thickness = 1, Length = 12, RepeatRate = 0.5, UShift = 0.1, VShift = -0.2,\n"
             "    {}\n"
             "    Blendmode = {}, LODCutoff = {},\n"
             "}}\n",
-            kRoot, colors, blend, lod);
+            kRoot, texture, colors, blend, lod);
     };
     beam_bp("add.bp", "StartColor = {x=1,y=0,z=0,w=1}, EndColor = {x=0,y=0,z=1,w=1},", 3, 500);
     beam_bp("mod.bp", "StartColor = {x=1,y=1,z=1,w=1}, EndColor = {x=1,y=1,z=1,w=1},", 1, 500);
     beam_bp("lod.bp", "StartColor = {x=1,y=1,z=1,w=1}, EndColor = {x=1,y=1,z=1,w=1},", 3, 5);
+    beam_bp("unloaded.bp", "StartColor = {x=1,y=1,z=1,w=1}, EndColor = {x=1,y=1,z=1,w=1},", 3, 500,
+            "no_such");
     ctx.vfs.mount(kRoot, std::make_unique<vfs::DirectoryMount>(dir));
     // Registered, as Moho draws only a registered effect blueprint
     (void)register_effect_blueprints(ctx, kRoot);
@@ -429,6 +432,20 @@ void test_beam_render(TestContext& ctx) {
                 fmt::format("Test 9: the collision beam, its beam emitter destroyed: enabled {}, "
                             "a beam drawn {}, an overlay line {}",
                             enabled, beam_of(r, cbfx) != nullptr, line));
+    }
+
+    {
+        run_lua(ctx, fmt::format("__osc_bt_unloaded = AttachBeamEntityToEntity(__osc_bt_c, -1, "
+                                 "__osc_bt_d, -1, 1, '{}/unloaded.bp')\n",
+                                 kRoot));
+        const u32 unloaded = effect_id("__osc_bt_unloaded");
+        (void)shots.shoot(*ctx.sim.terrain(), sx - 12, sz, 60.0f);
+        next();
+        shots.redraw_until_loaded();
+        t.check(beam_of(r, unloaded) != nullptr,
+                fmt::format("Test 10: a beam whose texture doesn't load draws, with "
+                            "b_fails_to_load.dds: {}",
+                            beam_of(r, unloaded) ? "drawn" : "not drawn"));
     }
 
     spdlog::info("Beam test: {}/{} passed", t.pass, t.pass + t.fail);

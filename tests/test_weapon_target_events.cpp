@@ -198,10 +198,10 @@ TEST_CASE("An order that drops a gun's dead target tells its script OnLostTarget
     s.engage();
     s.kill(s.near);
     REQUIRE(s.gun->target_held);
-    s.gun->drop_target(s.g.L);
+    s.gun->drop_target(*s.tank, s.g.L);
     CHECK_FALSE(s.gun->target_held);
     CHECK(s.heard() == "got lost ");
-    s.gun->drop_target(s.g.L);
+    s.gun->drop_target(*s.tank, s.g.L);
     CHECK(s.heard() == "got lost ");
 }
 

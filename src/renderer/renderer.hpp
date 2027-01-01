@@ -345,6 +345,7 @@ public:
     const WaveSystem& wave_system() const { return wave_system_; }
     /// The beams drawn last frame (tests read them; M214a).
     const BeamRenderer& beam_renderer() const { return beam_renderer_; }
+    const ParticleRenderer& particle_renderer() const { return particle_renderer_; }
     const CommandGraphRenderer& command_graph_renderer() const { return command_graph_renderer_; }
     /// What the world view's OnRenderWorld drew this frame (FAF's
     /// UI_DrawLine and kin)

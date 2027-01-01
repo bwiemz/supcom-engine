@@ -12,6 +12,7 @@
 #include <memory>
 #include <optional>
 #include <random>
+#include <set>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -67,10 +68,16 @@ struct Network {
     std::map<std::pair<UdpAddress, u32>, int> segments;
     std::map<std::pair<UdpAddress, u32>, std::vector<i64>> sent_at;
     std::map<UdpAddress, size_t> bytes_from;
+    std::map<UdpAddress, size_t> acks_from;
+    /// Data segments lost once, whatever `loss` says
+    std::set<std::pair<UdpAddress, u32>> lose;
 
     void send(const UdpAddress& from, const UdpAddress& to, const std::vector<u8>& d) {
         ++sent;
         bytes_from[from] += d.size();
+        if (d.size() >= 6 && d[1] == 4) {
+            ++acks_from[from];
+        }
         if (d.size() >= 6 && d[1] == 5 && lose_byes > 0) {
             --lose_byes;
             return;
@@ -79,6 +86,9 @@ struct Network {
             ++data;
             if (segments[{from, *seq}]++ > 0) ++resent;
             sent_at[{from, *seq}].push_back(now);
+            if (lose.erase({from, *seq}) > 0) {
+                return;
+            }
         }
         std::uniform_real_distribution<double> p(0.0, 1.0);
         std::uniform_int_distribution<i64> wait(0, delay);
@@ -195,19 +205,77 @@ TEST_CASE("A reliable UDP stream's acknowledgements ride on its data: nothing is
         got_joiner += p.joiner.take_received(p.to_host).size();
         return false;
     }));
+    p.net.now += ReliableUdp::kSendDelayMs;
+    p.host.pump(p.net.now);
+    p.joiner.pump(p.net.now);
     CHECK(p.net.data >= 400);
     CHECK(p.net.resent == 0);
     CHECK(got_host >= 190 * frame.size());
     CHECK(got_joiner >= 190 * frame.size());
 }
 
-TEST_CASE("A reliable UDP stream sends at once, as a socket would (M220c)", "[udp]") {
+TEST_CASE("A reliable UDP stream holds less than a segment for the send delay, and sends a "
+          "segment's worth at once",
+          "[udp]") {
     Pair p;
     REQUIRE(p.open());
     const size_t before = p.net.data;
-    const std::vector<u8> one{1, 2, 3};
-    REQUIRE(p.joiner.send(p.to_host, one.data(), one.size()));
-    CHECK(p.net.data == before + 1); // no pump yet: it went
+    const std::vector<u8> few{1, 2, 3};
+    REQUIRE(p.joiner.send(p.to_host, few.data(), few.size()));
+    REQUIRE(p.joiner.send(p.to_host, few.data(), few.size()));
+    const i64 sent = p.net.now;
+    p.net.now = sent + ReliableUdp::kSendDelayMs - 1;
+    p.joiner.pump(p.net.now);
+    CHECK(p.net.data == before);
+    p.net.now = sent + ReliableUdp::kSendDelayMs;
+    p.joiner.pump(p.net.now);
+    CHECK(p.net.data == before + 1);
+    const std::vector<u8> full(ReliableUdp::kSegmentBytes, 7);
+    REQUIRE(p.joiner.send(p.to_host, full.data(), full.size()));
+    CHECK(p.net.data == before + 2);
+    std::vector<u8> got;
+    REQUIRE(p.run(100, [&] {
+        const auto x = p.host.take_received(p.to_joiner);
+        got.insert(got.end(), x.begin(), x.end());
+        return got.size() == 2 * few.size() + full.size();
+    }));
+}
+
+TEST_CASE("An acknowledgement waits the acknowledgement delay, for data to ride on, whatever "
+          "came",
+          "[udp]") {
+    Pair p;
+    REQUIRE(p.open());
+    const std::vector<u8> full(ReliableUdp::kSegmentBytes, 7);
+    const auto acks_after = [&](i64 from, i64 ms) {
+        const size_t before = p.net.acks_from[kHost];
+        for (i64 at = from + 1; at <= from + ms; ++at) {
+            p.net.now = at;
+            p.host.pump(p.net.now);
+        }
+        return p.net.acks_from[kHost] - before;
+    };
+    SECTION("a segment in order") {
+        REQUIRE(p.joiner.send(p.to_host, full.data(), full.size()));
+        const i64 at = p.net.now;
+        CHECK(acks_after(at, ReliableUdp::kAckDelayMs) == 0);
+        CHECK(acks_after(at + ReliableUdp::kAckDelayMs, 1) == 1);
+    }
+    SECTION("one come early") {
+        p.net.lose.insert({kJoiner, 0});
+        REQUIRE(p.joiner.send(p.to_host, full.data(), full.size()));
+        REQUIRE(p.joiner.send(p.to_host, full.data(), full.size()));
+        const i64 at = p.net.now;
+        CHECK(acks_after(at, ReliableUdp::kAckDelayMs) == 0);
+        CHECK(acks_after(at + ReliableUdp::kAckDelayMs, 1) == 1);
+    }
+    SECTION("and data of the side's own carries it") {
+        REQUIRE(p.joiner.send(p.to_host, full.data(), full.size()));
+        const i64 at = p.net.now;
+        CHECK(acks_after(at, 1) == 0);
+        REQUIRE(p.host.send(p.to_joiner, full.data(), full.size()));
+        CHECK(acks_after(at + 1, 20) == 0);
+    }
 }
 
 TEST_CASE("A reliable UDP stream survives loss, duplicates and reordering (M220c)", "[udp]") {
@@ -221,6 +289,39 @@ TEST_CASE("A reliable UDP stream survives loss, duplicates and reordering (M220c
     CHECK(p.net.sent > (300000 + 120000) / ReliableUdp::kSegmentBytes);
 }
 
+TEST_CASE("A segment goes again only when its resend time comes, whatever acknowledgements say",
+          "[udp]") {
+    Pair p;
+    REQUIRE(p.open());
+    const std::vector<u8> full(ReliableUdp::kSegmentBytes, 7);
+    const i64 from = p.net.now;
+    const auto pump_to = [&](i64 at) {
+        while (p.net.now < at) {
+            ++p.net.now;
+            p.joiner.pump(p.net.now);
+            p.host.pump(p.net.now);
+        }
+    };
+    SECTION("the peer's data, sent before it had the segment") {
+        REQUIRE(p.joiner.send(p.to_host, full.data(), full.size()));
+        const std::vector<u8> three(3 * full.size(), 8);
+        REQUIRE(p.host.send(p.to_joiner, three.data(), three.size()));
+        pump_to(from + 50);
+        CHECK(p.net.resent == 0);
+    }
+    SECTION("the peer's acknowledgements of what came after a lost one") {
+        p.net.lose.insert({kJoiner, 0});
+        for (int i = 1; i <= 3; ++i) {
+            REQUIRE(p.joiner.send(p.to_host, full.data(), full.size()));
+            pump_to(from + 10 * i);
+        }
+        pump_to(from + 200);
+        const std::vector<i64>& sent = p.net.sent_at[{kJoiner, 0}];
+        REQUIRE(sent.size() >= 2);
+        CHECK(sent[1] - sent[0] >= ReliableUdp::kMinResendMs);
+    }
+}
+
 TEST_CASE("A bulk transfer keeps to its window: a receive buffer read every pump loses nothing",
           "[udp]") {
     Pair p;
@@ -229,6 +330,7 @@ TEST_CASE("A bulk transfer keeps to its window: a receive buffer read every pump
     REQUIRE(p.open());
     exchange(p, bytes(1u << 20, 9), bytes(1u << 20, 10));
     CHECK(p.net.overflowed == 0);
+    CHECK(p.net.resent == 0);
 }
 
 TEST_CASE("A bulk transfer is paced: past its backlog, a stream sends at its rate", "[udp]") {

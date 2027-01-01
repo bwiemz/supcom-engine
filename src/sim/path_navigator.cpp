@@ -73,17 +73,17 @@ void PathNavigator::set_unit(const blueprints::Footprint& fp, i32 footprint_clas
     finder_.set_unit(fp, footprint_class, on_water);
 }
 
-void PathNavigator::set_goal(const NavGoal& goal, f32 x, f32 z) {
+void PathNavigator::set_goal(const NavGoal& goal, f32 x, f32 z, i32 delay) {
     reset();
     // Moho's ConfigureGoal (formation and leader state aside).
     goal_ = goal;
     extended_probe_ = false;
     target_within_one_cell_ = false;
     set_current(x, z);
-    // BeginThinking: the search is asked on the next update.
+    // BeginThinking
     state_ = State::Thinking;
     request_mode_ = 0;
-    request_countdown_ = 1;
+    request_countdown_ = delay;
 }
 
 PathNavigator::Probe PathNavigator::can_path_to(const blueprints::Footprint& fp,

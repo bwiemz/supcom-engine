@@ -1628,6 +1628,7 @@ TEST_CASE("A guard helps with its ward's work before it, in Moho's order: the wa
     } else {
         ward->set_focus_entity_id(work_on->entity_id());
     }
+    eng->set_target_blip_id(osc::sim::EntityId::of(0x30100005u, 1));
     eng->push_command(guard(ward, 1), true);
     sim.tick();
     const UnitCommand* task = handed_out(*eng);
@@ -1635,6 +1636,11 @@ TEST_CASE("A guard helps with its ward's work before it, in Moho's order: the wa
     CHECK(task->type == (work == "repair" ? CommandType::Repair : CommandType::Capture));
     CHECK(task->target_id == work_on->entity_id());
     CHECK(task->command_id == 1);
+    if (work == "capture") {
+        CHECK(eng->capture_task_order() == 1);
+        CHECK(eng->focus_entity_id() == work_on->entity_id());
+        CHECK_FALSE(eng->target_blip_id());
+    }
 }
 
 TEST_CASE("A guard of a point repairs the nearest damaged ally within its GuardScanRadius of the "

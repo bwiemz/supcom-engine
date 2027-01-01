@@ -29,6 +29,7 @@ struct Slot {
     f32 script_x = 0, script_z = 0;
     f32 order = 0; ///< squared distance from the point ahead of the script's first slot
     size_t cat_idx = 0;
+    f32 weight = 0;
 };
 
 struct SpatialCell {
@@ -229,6 +230,7 @@ void run_formation_script(lua_State* L, const std::vector<const FormationMember*
             Slot slot;
             slot.script_x = static_cast<f32>(lua_tonumber(L, entry + 1));
             slot.script_z = static_cast<f32>(lua_tonumber(L, entry + 2));
+            slot.weight = static_cast<f32>(lua_tonumber(L, entry + 4));
             const auto [it, inserted] =
                 cat_to_idx.emplace(lua_topointer(L, entry + 3), cat_rep_slot.size());
             if (inserted) {
@@ -606,7 +608,7 @@ void run_formation_script(lua_State* L, const std::vector<const FormationMember*
         if (best == num_units) continue;
         taken[best] = true;
         remove_unit(best);
-        out.slots.push_back({units[best]->id, slot.x, slot.z});
+        out.slots.push_back({units[best]->id, slot.x, slot.z, slot.weight});
         group.units.push_back(units[best]->id);
     }
     out.groups.push_back(std::move(group));

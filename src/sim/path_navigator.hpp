@@ -73,8 +73,9 @@ public:
     void set_owner(Owner* owner) { owner_ = owner; }
     void set_unit(const blueprints::Footprint& fp, i32 footprint_class, bool on_water);
     /// CAiNavigatorLand::ApplyGoalAndStartPathing: drop the old goal, take
-    /// `goal`, note the unit's cell at (x, z), and ask next tick.
-    void set_goal(const NavGoal& goal, f32 x, f32 z);
+    /// `goal`, note the unit's cell at (x, z), and ask on the `delay`th update
+    /// (BeginThinking).
+    void set_goal(const NavGoal& goal, f32 x, f32 z, i32 delay = 1);
     /// Moho's UpdateCurrentPosition, once a tick: `world` and `queue` are
     /// also where any search it asks for goes.
     void update(const NavUnit& unit, const PathWorld& world, PathQueue& queue);

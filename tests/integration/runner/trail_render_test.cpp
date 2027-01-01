@@ -145,6 +145,10 @@ void test_trail_render(TestContext& ctx) {
              "Lifetime = -1, TrailLength = 8, Size = 1.5, TextureRepeatRate = 1, BlendMode = 1, "
              "LODCutoff = 500,",
              "white");
+    trail_bp("unloaded.bp",
+             "Lifetime = -1, TrailLength = 8, Size = 1.5, TextureRepeatRate = 1, BlendMode = 3, "
+             "LODCutoff = 500,",
+             "no_such", "no_such");
     trail_bp("under.bp",
              "Lifetime = -1, TrailLength = 8, Size = 1.5, TextureRepeatRate = 1, BlendMode = 3, "
              "SortOrder = -102, LODCutoff = 500,",
@@ -741,6 +745,24 @@ void test_trail_render(TestContext& ctx) {
         }
         const size_t n = segments_of(r, lfx).size();
         t.check(n == 2, fmt::format("Test 11: Lifetime 3's trail emitted {} segments (2)", n));
+    }
+
+    {
+        const Spot w0{sx + 20, sz + 60};
+        (void)spawn_unit(ctx, "__osc_tt_w", "uel0105", "ARMY_1", w0, kLift);
+        look_at(w0.x + 3, w0.z, 60.0f);
+        run_lua(ctx, fmt::format("__osc_tt_wfx = CreateTrail(__osc_tt_w, -1, 1, '{}')\n",
+                                 bp("unloaded.bp")));
+        const u32 wfx = effect_id("__osc_tt_wfx");
+        for (int k = 0; k < 6; ++k) {
+            warp("__osc_tt_w", w0.x + static_cast<f32>(k), w0.z, lifted(w0));
+            step();
+        }
+        shots.redraw_until_loaded();
+        const size_t n = segments_of(r, wfx).size();
+        t.check(n > 0, fmt::format("Test 12: a trail whose textures don't load draws, with "
+                                   "b_fails_to_load.dds: {} segments",
+                                   n));
     }
 
     spdlog::info("Trail test: {}/{} passed", t.pass, t.pass + t.fail);
