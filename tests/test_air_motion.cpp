@@ -1573,3 +1573,34 @@ TEST_CASE("A staging platform that repairs with no order takes an aircraft to re
                    [&] { return plane.transport_id() == pad.entity_id(); });
     }
 }
+
+TEST_CASE("An aircraft's horizontal motion event is CalcMoveAir's: near its goal it is Stopped "
+          "or Stopping by its step against its top speed, far Cruise or TopSpeed",
+          "[air_motion]") {
+    const bool far = GENERATE(false, true);
+    CAPTURE(far);
+    World w;
+    Unit& g = w.make("gunship", 60.0f, 128.0f);
+    for (int t = 0; t < 20; ++t) {
+        w.sim.tick();
+    }
+    World::move(g, far ? 160.0f : 63.0f, 128.0f);
+    std::vector<Unit::MotionHorz> seen;
+    for (int t = 0; t < 200; ++t) {
+        w.sim.tick();
+        const f32 dx = g.position().x - g.last_position().x;
+        const f32 dz = g.position().z - g.last_position().z;
+        INFO("tick " << t << " step " << std::sqrt(dx * dx + dz * dz));
+        if (!far) {
+            CHECK(g.motion_horz() != Unit::MotionHorz::Cruise);
+            CHECK(g.motion_horz() != Unit::MotionHorz::TopSpeed);
+        }
+        if (seen.empty() || seen.back() != g.motion_horz()) {
+            seen.push_back(g.motion_horz());
+        }
+    }
+    CHECK(seen.back() == Unit::MotionHorz::Stopped);
+    const bool topped =
+        std::find(seen.begin(), seen.end(), Unit::MotionHorz::TopSpeed) != seen.end();
+    CHECK(topped == far);
+}
