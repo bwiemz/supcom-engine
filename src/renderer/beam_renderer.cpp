@@ -217,8 +217,6 @@ void BeamRenderer::update(const sim::FrameView& view, const Camera& camera,
                           const ReconView* recon, f32 time, u32 fi) {
     groups_.clear();
     drawn_.clear();
-    drawn_effects_.clear();
-    drawn_entities_.clear();
     const sim::WorldSnapshot* cur = view.cur();
     if (!cur || !vertex_mapped_[fi]) return;
 
@@ -258,8 +256,6 @@ void BeamRenderer::update(const sim::FrameView& view, const Camera& camera,
         const BeamBlueprintData* bp = blueprints.get(fx.blueprint_path, L);
         if (!bp) return;                                 // an emitter's, not a beam's
         if (!fidelity_allows(bp->fidelity, fidelity_)) { // Moho destroys it on making
-            drawn_effects_.push_back(fx.id);
-            if (fx.entity_id) drawn_entities_.push_back(fx.entity_id);
             return;
         }
         Vector3 start;
@@ -277,10 +273,6 @@ void BeamRenderer::update(const sim::FrameView& view, const Camera& camera,
         // Past its LODCutoff (its nearer end), not drawn.
         if (bp->lod_cutoff > 0 && std::min(length(sub(start, eye)), length(sub(end, eye))) >
                                       bp->lod_cutoff * lod_cutoff_scale_) {
-            drawn_effects_.push_back(fx.id);
-            if (fx.entity_id) {
-                drawn_entities_.push_back(fx.entity_id);
-            }
             return;
         }
         const GPUTexture* tex = bp->texture.empty() ? nullptr : tex_cache.get(bp->texture);
@@ -312,16 +304,7 @@ void BeamRenderer::update(const sim::FrameView& view, const Camera& camera,
             drawn_.push_back({fx.id, fx.blueprint_path, start, end, bp->thickness, bp->start_color,
                               bp->end_color, bp->blendmode, us, vs, repeat + vs});
         }
-        drawn_effects_.push_back(fx.id);
-        if (fx.entity_id) drawn_entities_.push_back(fx.entity_id);
     });
-
-    if (!std::is_sorted(drawn_effects_.begin(), drawn_effects_.end())) {
-        std::sort(drawn_effects_.begin(), drawn_effects_.end());
-    }
-    if (!std::is_sorted(drawn_entities_.begin(), drawn_entities_.end())) {
-        std::sort(drawn_entities_.begin(), drawn_entities_.end());
-    }
 
     if (strips_.empty()) return;
 

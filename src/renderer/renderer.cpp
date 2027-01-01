@@ -653,9 +653,6 @@ void Renderer::init_sub_renderers() {
     overlay_renderer_.set_recon(&recon_);
     minimap_renderer_.set_icons(&strategic_icon_renderer_);
     particle_system_.set_recon(&recon_);
-    overlay_renderer_.set_beams(&beam_renderer_);
-    overlay_renderer_.set_trails(&trail_renderer_);
-    overlay_renderer_.set_particles(&particle_system_);
 
     // HUD renderer (economy bars)
     hud_renderer_.init(device_, allocator_);
@@ -2635,7 +2632,7 @@ void Renderer::render_snapshot(const sim::FrameView& view, const BuildGhost* gho
     mesh_draws_.fill(0); // this frame's, for tests (M211k)
     cartographic_mesh_draws_.fill(0);
 
-    // Shared single 1024x1024 R8 fog-of-war mask recorded ONCE per dirty slot
+    // Shared single 1024x1024 fog-of-war mask recorded ONCE per dirty slot
     // before any cartographic minimap, cartographic main view, or scene pass.
     if (fog_on_) {
         vision_renderer_.record_mask(cmd_, fi);
@@ -2722,7 +2719,7 @@ void Renderer::render_snapshot(const sim::FrameView& view, const BuildGhost* gho
 void Renderer::record_view(u32 fi, const std::array<f32, 16>& vp, const Frustum& frustum, f32 ticks,
                            bool after_another) {
     // A cartographic view's frame, through its camera, in its rect: its
-    // range rings (at its zoom) and the fog (reading the shared 2D R8 mask).
+    // range rings (at its zoom) and the fog (reading the shared 2D mask).
     if (cartographic_main_) {
         cartographic_main_ = cartographic_.record_main_frame(
             cmd_, fi, window_width_, window_height_, view_area_, vp.data(),
@@ -4172,13 +4169,13 @@ void Renderer::update_view_effects(u32 fi, const std::array<f32, 16>& vp, const 
     beam_renderer_.set_lod_cutoff_scale(vfx_scale);
     trail_renderer_.set_lod_cutoff_scale(vfx_scale);
     particle_system_.set_lod_cutoff_scale(vfx_scale);
-    // FA's beams, before the overlay, which leaves the ones drawn to them (M214a)
+    // FA's beams (M214a)
     beam_renderer_.update(view, *view_camera_, beam_bp_cache_, texture_cache_, L, &recon_,
                           unit_renderer_.shader_time(), fi);
-    // And its trails, which likewise leave their dots to them (M214b)
+    // And its trails (M214b)
     trail_renderer_.update(view, *view_camera_, emit_frustum, trail_bp_cache_, texture_cache_, L,
                            &recon_, fi, &frustum, draw_trails);
-    // And its particles, likewise; a new tick's emission, then this frame's quads (M214c)
+    // And its particles: a new tick's emission, then this frame's quads (M214c)
     {
         PROFILE_ZONE("Render::particle_update");
         // The waves in view emit on the system clock (M213c)
@@ -5556,6 +5553,10 @@ void Renderer::set_volume_heights(const map::Heightmap& h) {
     minimap_vision_.set_heights(lowest, h.max_height());
     main_frame_ranges_.set_heights(lowest, h.max_height());
     vision_renderer_.set_heights(lowest, h.max_height());
+    const auto map_w = static_cast<f32>(h.map_width());
+    const auto map_h = static_cast<f32>(h.map_height());
+    minimap_vision_.set_extent(map_w, map_h);
+    vision_renderer_.set_extent(map_w, map_h);
     cartographic_.set_volume_heights(lowest - 5.0f, h.max_height());
 }
 
@@ -5678,7 +5679,7 @@ void Renderer::update_fog(const sim::FrameView& view, u32 fi) {
     fog_on_ = fog_enabled_ && player_army_ >= 0 && cur && cur->sight.army == player_army_ &&
               !cur->sight.everywhere;
     // The world's, and the cartographic frames' (the minimap's, a main
-    // view's): share the single 1024x1024 R8 mask recorded on vision_renderer_.
+    // view's): share the single 1024x1024 mask recorded on vision_renderer_.
     if (fog_on_) {
         const u64 serial = cur->serial;
         if (serial == 0 || serial != fog_circles_serial_ || player_army_ != fog_circles_army_) {

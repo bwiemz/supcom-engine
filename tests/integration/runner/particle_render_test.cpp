@@ -605,9 +605,8 @@ void test_particle_render(TestContext& ctx) {
         }
     }
 
-    // Test 11: a drawn emitter needs no overlay dot, from the first frame it
-    // is in (one with no blueprint keeps its dot); a retail emitter
-    // (aeon_build_01) draws.
+    // Test 11: no overlay dot on an emitter, drawn from its first frame or
+    // made with no blueprint; a retail emitter (aeon_build_01) draws.
     {
         look_at((q0.x + a0.x) / 2, q0.z, 60.0f);
         const u32 retail = make("__osc_pt_retail", "AtEntity", "__osc_pt_q",
@@ -630,9 +629,9 @@ void test_particle_render(TestContext& ctx) {
                 aa = &e;
         }
         const bool no_dot = qa && !dot_in(first, qa->position) && !dot_in(frame, qa->position);
-        const bool dot = aa && dot_in(frame, aa->position);
+        const bool dot = !aa || dot_in(first, aa->position) || dot_in(frame, aa->position);
         const bool retail_drawn = !particles_of(r, retail).empty();
-        t.check(no_dot && dot && retail_drawn,
+        t.check(no_dot && !dot && retail_drawn,
                 fmt::format("Test 11: no dot on a drawn emitter, its first frame on {}, a dot on "
                             "one with no blueprint {}; retail's aeon_build_01 draws {}",
                             no_dot, dot, retail_drawn));

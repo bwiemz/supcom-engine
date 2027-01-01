@@ -72,6 +72,7 @@ add_executable(osc_integration
     runner/sky_test.cpp
     runner/cartographic_test.cpp
     runner/world_fog_test.cpp
+    runner/fog_edge_test.cpp
     runner/cartographic_main_test.cpp
     runner/playable_boundary_test.cpp
     runner/map_border_test.cpp
@@ -226,6 +227,12 @@ endforeach()
 add_test(NAME data.terrain-glow-test
          COMMAND osc_integration --map /maps/SCMP_023/SCMP_023_scenario.lua --terrain-glow-test)
 set_tests_properties(data.terrain-glow-test PROPERTIES
+    LABELS "data;gate"
+    SKIP_RETURN_CODE 77
+    TIMEOUT 900)
+add_test(NAME data.fog-edge-test
+         COMMAND osc_integration --map /maps/X1MP_012/X1MP_012_scenario.lua --fog-edge-test)
+set_tests_properties(data.fog-edge-test PROPERTIES
     LABELS "data;gate"
     SKIP_RETURN_CODE 77
     TIMEOUT 900)

@@ -823,6 +823,11 @@ void StateIO::save(StateWriter& w, const Weapon& wp) {
     w.b(wp.target_held);
     w.id(wp.shooter_of);
     w.vec3(wp.aiming_at);
+    w.id(wp.blip_lane_mark.entity);
+    w.b(wp.blip_lane_mark.ground);
+    w.vec3(wp.blip_lane_mark.point);
+    w.b(wp.blip_lane_mark.held);
+    w.id(wp.blip_lane_mark.blip);
 }
 
 void StateIO::load(StateReader& r, Weapon& wp) {
@@ -930,6 +935,11 @@ void StateIO::load(StateReader& r, Weapon& wp) {
     wp.target_held = r.b();
     wp.shooter_of = r.id();
     wp.aiming_at = r.vec3();
+    wp.blip_lane_mark.entity = r.id();
+    wp.blip_lane_mark.ground = r.b();
+    wp.blip_lane_mark.point = r.vec3();
+    wp.blip_lane_mark.held = r.b();
+    wp.blip_lane_mark.blip = r.id();
 }
 
 // ----------------------------------------------------------- Manipulators
@@ -1846,6 +1856,7 @@ void StateIO::save(StateWriter& w, const Unit& u) {
     w.b(u.repeat_queue_);
     w.b(u.auto_surface_mode_);
     w.id(u.focus_entity_id_);
+    w.id(u.target_blip_id_);
     w.b(u.can_take_damage_);
     w.b(u.can_be_killed_);
     w.id(u.last_attacker_id_);
@@ -2669,6 +2680,7 @@ void StateIO::load(StateReader& r, Unit& u, SimState& sim) {
     u.repeat_queue_ = r.b();
     u.auto_surface_mode_ = r.b();
     u.focus_entity_id_ = r.id();
+    u.target_blip_id_ = r.id();
     u.can_take_damage_ = r.b();
     u.can_be_killed_ = r.b();
     u.last_attacker_id_ = r.id();

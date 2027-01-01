@@ -12,7 +12,6 @@
 #include <cmath>
 #include <cstddef>
 #include <cstring>
-#include <limits>
 
 namespace osc::renderer {
 
@@ -20,55 +19,55 @@ using stencil_volume::CastPush;
 
 namespace {
 
-// Instanced 2D circle rasterization into the R8_UNORM fog-of-war coverage mask.
-// Each vision circle emits 1 quad (2 tris vs ~180 tris for a 45-sided cylinder)
-// blended with VK_BLEND_OP_MAX so arbitrary overlap counts (>=256) never wrap.
+// Each vision circle is one instanced quad into the R16F mask, which holds the
+// signed distance to the nearest circle's edge (VK_BLEND_OP_MIN), up to the
+// band beyond it.
 const char* const kMaskVert = R"glsl(
 #version 450
 
 layout(push_constant) uniform Push {
     vec2 origin;
     vec2 invSize;
-    float aaPad;
+    float band;
 } pc;
 
 layout(location = 0) in vec2 inCentre;
 layout(location = 1) in float inRadius;
 
-layout(location = 0) out vec2 fragLocal;
+layout(location = 0) out vec2 fragOffset;
+layout(location = 1) flat out float fragRadius;
+layout(location = 2) flat out float fragBand;
 
 void main() {
     const vec2 corners[6] = vec2[](
         vec2(-1.0, -1.0), vec2(1.0, -1.0), vec2(1.0, 1.0),
         vec2(-1.0, -1.0), vec2(1.0, 1.0), vec2(-1.0, 1.0)
     );
-    vec2 c = corners[gl_VertexIndex];
     float r = max(inRadius, 0.0);
-    float ext = r + pc.aaPad;
-    vec2 world = inCentre + c * ext;
-    vec2 uv = (world - pc.origin) * pc.invSize;
-    gl_Position = vec4(uv * 2.0 - 1.0, 0.0, 1.0);
-    fragLocal = r > 0.0 ? c * (ext / r) : vec2(2.0);
+    vec2 offset = corners[gl_VertexIndex] * (r + pc.band);
+    vec2 uv = (inCentre + offset - pc.origin) * pc.invSize;
+    gl_Position = r > 0.0 ? vec4(uv * 2.0 - 1.0, 0.0, 1.0) : vec4(-2.0, -2.0, 0.0, 1.0);
+    fragOffset = offset;
+    fragRadius = r;
+    fragBand = pc.band;
 }
 )glsl";
 
 const char* const kMaskFrag = R"glsl(
 #version 450
 
-layout(location = 0) in vec2 fragLocal;
-layout(location = 0) out float outMask;
+layout(location = 0) in vec2 fragOffset;
+layout(location = 1) flat in float fragRadius;
+layout(location = 2) flat in float fragBand;
+layout(location = 0) out float outDistance;
 
 void main() {
-    float d = length(fragLocal);
-    float w = max(fwidth(d), 1e-4);
-    float cov = clamp((1.0 - d) / w + 0.5, 0.0, 1.0);
-    if (cov <= 0.0) discard;
-    outMask = cov;
+    outDistance = min(length(fragOffset) - fragRadius, fragBand);
 }
 )glsl";
 
-// Fullscreen triangle applying the 2D R8_UNORM fog mask over an orthographic /
-// flat-plane view (e.g. Cartographic minimap or Cartographic main view).
+// Fullscreen triangle applying the fog mask over an orthographic / flat-plane
+// view (e.g. Cartographic minimap or Cartographic main view).
 const char* const kOrthoApplyFrag = R"glsl(
 #version 450
 
@@ -99,15 +98,19 @@ void main() {
     float t = abs(dy) > 1e-5 ? (pc.planeY - p0.y) / dy : 0.0;
     vec2 worldXZ = mix(p0.xz, p1.xz, t);
     vec2 uv = (worldXZ - pc.maskBounds.xy) * pc.maskBounds.zw;
-    float lit = texture(fogMask, uv).r;
+    float d = texture(fogMask, uv).r;
+    float texel = 1.0 / (pc.maskBounds.z * float(textureSize(fogMask, 0).x));
+    float fw = fwidth(d);
+    float w = fw > 0.0 && fw < texel ? fw : texel;
+    float lit = clamp(0.5 - d / w, 0.0, 1.0);
     float alpha = (1.0 - lit) * pc.fogAlpha;
     if (alpha <= 0.001) discard;
     outColor = vec4(0.0, 0.0, 0.0, alpha);
 }
 )glsl";
 
-// Fullscreen triangle applying the 2D R8_UNORM fog mask over a 3D perspective
-// scene by reconstructing world XZ from the depth buffer.
+// Fullscreen triangle applying the fog mask over a 3D perspective scene by
+// reconstructing world XZ from the depth buffer.
 const char* const kDepthApplyFrag = R"glsl(
 #version 450
 
@@ -130,15 +133,15 @@ void main() {
         return;
     }
     float depth = texelFetch(depthTex, ivec2(gl_FragCoord.xy), 0).r;
-    if (depth >= 1.0) {
-        outColor = vec4(0.0, 0.0, 0.0, pc.fogAlpha);
-        return;
-    }
     vec2 ndc = ((gl_FragCoord.xy - pc.area.xy) / pc.area.zw) * 2.0 - 1.0;
     vec4 world = pc.invViewProj * vec4(ndc, depth, 1.0);
     world.xz /= world.w;
     vec2 uv = (world.xz - pc.maskBounds.xy) * pc.maskBounds.zw;
-    float lit = texture(fogMask, uv).r;
+    float d = texture(fogMask, uv).r;
+    float texel = 1.0 / (pc.maskBounds.z * float(textureSize(fogMask, 0).x));
+    float fw = fwidth(d);
+    float w = fw > 0.0 && fw < texel ? fw : texel;
+    float lit = depth < 1.0 ? clamp(0.5 - d / w, 0.0, 1.0) : 0.0;
     float alpha = (1.0 - lit) * pc.fogAlpha;
     if (alpha <= 0.001) discard;
     outColor = vec4(0.0, 0.0, 0.0, alpha);
@@ -148,7 +151,7 @@ void main() {
 struct MaskDrawPush {
     f32 origin[2];
     f32 inv_size[2];
-    f32 aa_pad;
+    f32 band;
 };
 static_assert(sizeof(MaskDrawPush) == 20, "matches kMaskVert push constant block");
 
@@ -380,32 +383,28 @@ bool VisionRenderer::ensure_circle_capacity(u32 fi, u32 needed) {
 void VisionRenderer::init_mask_resources(VkRenderPass render_pass) {
     if (!device_ || !allocator_) return;
 
-    // 1. Samplers (linear clamp-to-border 0 for R8 fog mask; nearest clamp for depth)
+    // 1. Samplers (linear clamp for the fog mask; nearest clamp for depth)
     {
         VkSamplerCreateInfo ci{};
         ci.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
         ci.magFilter = VK_FILTER_LINEAR;
         ci.minFilter = VK_FILTER_LINEAR;
         ci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
-        ci.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
-        ci.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
-        ci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
-        ci.borderColor = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
+        ci.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        ci.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        ci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
         ci.maxLod = 0.0f;
         vkCreateSampler(device_, &ci, nullptr, &mask_sampler_);
 
         ci.magFilter = VK_FILTER_NEAREST;
         ci.minFilter = VK_FILTER_NEAREST;
-        ci.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-        ci.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-        ci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
         vkCreateSampler(device_, &ci, nullptr, &depth_sampler_);
     }
 
-    // 2. Render pass for the 2D R8_UNORM offscreen mask (clear to 0 -> shader read-only)
+    // 2. Render pass for the offscreen mask (cleared to the band -> shader read-only)
     {
         VkAttachmentDescription att{};
-        att.format = VK_FORMAT_R8_UNORM;
+        att.format = kMaskFormat;
         att.samples = VK_SAMPLE_COUNT_1_BIT;
         att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
         att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
@@ -451,12 +450,12 @@ void VisionRenderer::init_mask_resources(VkRenderPass render_pass) {
         }
     }
 
-    // 3. Per-frame-in-flight R8_UNORM mask images and framebuffers
+    // 3. Per-frame-in-flight mask images and framebuffers
     for (u32 i = 0; i < FRAMES_IN_FLIGHT; ++i) {
         VkImageCreateInfo img_ci{};
         img_ci.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
         img_ci.imageType = VK_IMAGE_TYPE_2D;
-        img_ci.format = VK_FORMAT_R8_UNORM;
+        img_ci.format = kMaskFormat;
         img_ci.extent = {kMaskSize, kMaskSize, 1};
         img_ci.mipLevels = 1;
         img_ci.arrayLayers = 1;
@@ -469,7 +468,7 @@ void VisionRenderer::init_mask_resources(VkRenderPass render_pass) {
         alloc_ci.usage = VMA_MEMORY_USAGE_GPU_ONLY;
         if (vmaCreateImage(allocator_, &img_ci, &alloc_ci, &mask_image_[i].image,
                            &mask_image_[i].allocation, nullptr) != VK_SUCCESS) {
-            spdlog::error("VisionRenderer: failed to allocate R8 fog mask image");
+            spdlog::error("VisionRenderer: failed to allocate the fog mask image");
             return;
         }
 
@@ -477,10 +476,10 @@ void VisionRenderer::init_mask_resources(VkRenderPass render_pass) {
         view_ci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
         view_ci.image = mask_image_[i].image;
         view_ci.viewType = VK_IMAGE_VIEW_TYPE_2D;
-        view_ci.format = VK_FORMAT_R8_UNORM;
+        view_ci.format = kMaskFormat;
         view_ci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         if (vkCreateImageView(device_, &view_ci, nullptr, &mask_image_[i].view) != VK_SUCCESS) {
-            spdlog::error("VisionRenderer: failed to create R8 fog mask view");
+            spdlog::error("VisionRenderer: failed to create the fog mask view");
             return;
         }
 
@@ -493,7 +492,7 @@ void VisionRenderer::init_mask_resources(VkRenderPass render_pass) {
         fb_ci.height = kMaskSize;
         fb_ci.layers = 1;
         if (vkCreateFramebuffer(device_, &fb_ci, nullptr, &mask_fb_[i]) != VK_SUCCESS) {
-            spdlog::error("VisionRenderer: failed to create R8 fog mask framebuffer");
+            spdlog::error("VisionRenderer: failed to create the fog mask framebuffer");
             return;
         }
     }
@@ -562,7 +561,7 @@ void VisionRenderer::init_mask_resources(VkRenderPass render_pass) {
         }
     }
 
-    // 5. Mask rasterization pipeline (instanced 2D circle quads with VK_BLEND_OP_MAX)
+    // 5. Mask rasterization pipeline (instanced 2D circle quads with VK_BLEND_OP_MIN)
     mask_draw_layout_ =
         stencil_volume::make_layout(device_, VK_SHADER_STAGE_VERTEX_BIT, sizeof(MaskDrawPush));
     VkShaderModule mask_vert = compile_glsl(device_, kMaskVert, "vision_mask.vert", true);
@@ -617,10 +616,10 @@ void VisionRenderer::init_mask_resources(VkRenderPass render_pass) {
         att.blendEnable = VK_TRUE;
         att.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
         att.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
-        att.colorBlendOp = VK_BLEND_OP_MAX;
+        att.colorBlendOp = VK_BLEND_OP_MIN;
         att.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
         att.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
-        att.alphaBlendOp = VK_BLEND_OP_MAX;
+        att.alphaBlendOp = VK_BLEND_OP_MIN;
         att.colorWriteMask = VK_COLOR_COMPONENT_R_BIT;
         VkPipelineColorBlendStateCreateInfo blend{};
         blend.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
@@ -904,37 +903,13 @@ void VisionRenderer::update(const std::vector<RangeRing>& circles, u32 fi, u64 s
         ++circle_uploads_total_;
     }
 
-    // Tight world AABB over active positive-radius circles (isotropic square
-    // domain padded by 4 texels so rim AA never clips and outside samples 0).
-    f32 min_x = std::numeric_limits<f32>::max();
-    f32 max_x = std::numeric_limits<f32>::lowest();
-    f32 min_z = std::numeric_limits<f32>::max();
-    f32 max_z = std::numeric_limits<f32>::lowest();
-    bool any = false;
-    for (u32 i = 0; i < uploaded; ++i) {
-        const RangeRing& c = circles_[i];
-        if (c.outer <= 0.0f) continue;
-        any = true;
-        min_x = std::min(min_x, c.x - c.outer);
-        max_x = std::max(max_x, c.x + c.outer);
-        min_z = std::min(min_z, c.z - c.outer);
-        max_z = std::max(max_z, c.z + c.outer);
-    }
-    if (!any) {
-        mask_all_fogged_[slot] = true;
-        mask_bounds_[slot] = {0.0f, 0.0f, 1.0f, 1.0f};
-        mask_aa_pad_[slot] = 0.0f;
-        return;
-    }
-    mask_all_fogged_[slot] = false;
-    const f32 span = std::max({max_x - min_x, max_z - min_z, 1.0f});
-    const f32 pad = 4.0f * span / static_cast<f32>(kMaskSize - 8);
-    const f32 full_span = span + 2.0f * pad;
-    const f32 cx = 0.5f * (min_x + max_x);
-    const f32 cz = 0.5f * (min_z + max_z);
-    const f32 inv_span = 1.0f / full_span;
-    mask_bounds_[slot] = {cx - 0.5f * full_span, cz - 0.5f * full_span, inv_span, inv_span};
-    mask_aa_pad_[slot] = 1.5f * full_span / static_cast<f32>(kMaskSize);
+    const bool any =
+        std::any_of(circles_.begin(), circles_.begin() + static_cast<std::ptrdiff_t>(uploaded),
+                    [](const RangeRing& c) { return c.outer > 0.0f; });
+    mask_all_fogged_[slot] = !any;
+    const f32 inv_extent = 1.0f / extent_;
+    mask_bounds_[slot] = {0.0f, 0.0f, inv_extent, inv_extent};
+    mask_band_[slot] = kBandTexels * extent_ / static_cast<f32>(kMaskSize);
 }
 
 VisionRenderer::SharedMask VisionRenderer::shared_mask(u32 fi) const {
@@ -962,7 +937,7 @@ void VisionRenderer::record_mask(VkCommandBuffer cmd, u32 fi) {
     if (mask_recorded_[slot]) return; // unchanged (serial, army) slot already rasterized
 
     VkClearValue clear{};
-    clear.color = {{0.0f, 0.0f, 0.0f, 0.0f}};
+    clear.color = {{mask_band_[slot], 0.0f, 0.0f, 0.0f}};
     VkRenderPassBeginInfo begin{};
     begin.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
     begin.renderPass = mask_pass_;
@@ -980,7 +955,7 @@ void VisionRenderer::record_mask(VkCommandBuffer cmd, u32 fi) {
         push.origin[1] = mask_bounds_[slot][1];
         push.inv_size[0] = mask_bounds_[slot][2];
         push.inv_size[1] = mask_bounds_[slot][3];
-        push.aa_pad = mask_aa_pad_[slot];
+        push.band = mask_band_[slot];
 
         vkc::bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, mask_draw_pipeline_);
         vkc::push_constants(cmd, mask_draw_layout_, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(push),
@@ -1000,7 +975,7 @@ void VisionRenderer::render(VkCommandBuffer cmd, const VkRect2D& area, const f32
                             u32 fi) const {
     if (!drawn_ || fi >= FRAMES_IN_FLIGHT) return;
 
-    // 2D R8 mask path (shared from world VisionRenderer or locally recorded).
+    // 2D mask path (shared from world VisionRenderer or locally recorded).
     const u32 slot = frame_mask_slot_[fi];
     const bool use_shared = shared_mask_[fi].ready && shared_mask_[fi].ds != VK_NULL_HANDLE;
     VkDescriptorSet active_ds = use_shared ? shared_mask_[fi].ds : mask_ds_[slot];

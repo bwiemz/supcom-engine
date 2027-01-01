@@ -3948,6 +3948,7 @@ bool Unit::start_capture(const UnitCommand& cmd, EntityRegistry& registry, lua_S
         ec.capture_request.ask(mass_rate, energy_rate);
     }
     set_capture_target_id(target_id);
+    set_target_blip_id(cmd.blip);
     ++target_unit->captor_count_;
     target_unit->note_target_world_changed();
 
@@ -4012,6 +4013,7 @@ void Unit::stop_capturing(lua_State* L, EntityRegistry& registry) {
     }
     work_progress_ = 0.0f;
     if (!target_id) return;
+    set_target_blip_id(EntityId());
 
     // DoCallback(false): a target dead, or queued for deletion, hears
     // nothing; one alive loses a captor (it is BeingCaptured while any are

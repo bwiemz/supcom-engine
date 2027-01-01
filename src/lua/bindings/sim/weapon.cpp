@@ -92,7 +92,7 @@ static void target_changed(lua_State* L, sim::Weapon& w, const sim::Weapon::Targ
     auto* sim = get_sim(L);
     sim::Unit* u = check_weapon_unit(L, idx);
     if (sim && u) {
-        w.script_target_changed(*u, sim->entity_registry(), L, previous);
+        w.script_target_changed(*u, sim->entity_registry(), L, previous, sim);
     }
 }
 
