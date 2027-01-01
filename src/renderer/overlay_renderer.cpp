@@ -254,6 +254,9 @@ void OverlayRenderer::emit_lifebars(const sim::EntityRecord& e, const sim::Vecto
     // Display.HideLifebars.
     if (e.is_dying || !e.life_bar_render) return;
     const bool friendly = !recon_ || recon_->friendly(e.army);
+    if (held_unmarked(e, friendly)) {
+        return;
+    }
     if (!friendly && e.id != hovered_) return;
     if (e.being_upgraded || (e.attached && !attached_lifebars_) || e.hide_lifebars) return;
 

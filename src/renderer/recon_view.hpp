@@ -26,6 +26,11 @@ inline bool shows_icon(Sight s) {
     return s != Sight::Hidden;
 }
 
+/// RenderStrategicIcons' classify.
+inline bool held_unmarked(const sim::EntityRecord& e, bool friendly) {
+    return friendly ? e.in_carrier : e.attached && e.can_fly;
+}
+
 /// The player's army's intel of the world, brought up to date once per tick.
 /// Its own and its allies' entities are seen (the sim shares allied senses
 /// into each army's grid, so the player's grid holds its allies' too);
