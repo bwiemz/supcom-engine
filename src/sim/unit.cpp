@@ -1729,7 +1729,7 @@ void Unit::tick_commands(f64 dt, SimContext& ctx) {
         !command_queue_.empty() && command_queue_.front().type == CommandType::AssistCommander &&
         command_queue_.front().begun && command_queue_.front().pod_phase != PodPhase::Preparing;
     if (can_fly() && !is_being_built() && (!command_queue_.empty() || lifts_off_) &&
-        !parent_entity_id() && !transport_id_ && !docks &&
+        !parent_entity_id() && !transport_id_ && !docks && vert_event_ != VertEvent::Hover &&
         (layer_.kind() == UnitLayer::Land || layer_.kind() == UnitLayer::Water)) {
         take_off(ctx);
         if (order_step_ended()) {
@@ -5934,7 +5934,10 @@ bool Unit::tick_idle_landing(f64 dt, SimContext& ctx, bool flown) {
             return hold();
         }
         if (transport_hover_height_ > 0 && transport_cold_ && !transport_cold_->cargo_ids.empty()) {
-            hover_low(dt, ctx);
+            const bool wet =
+                ctx.terrain->has_water() &&
+                ctx.terrain->get_terrain_height(pos.x, pos.z) <= ctx.terrain->water_elevation();
+            hover_low(dt, ctx, wet ? "Water" : "Land");
             return true;
         }
         if (!navigator_.air_hold()) {
@@ -6038,6 +6041,7 @@ void Unit::rest_air_body() {
 
 bool Unit::raise_air_vert_event(lua_State* L) {
     const AirFlightCold& af = *air_flight_;
+    const bool hovered = vert_event_ == VertEvent::Hover;
     if (!af.comes_down) {
         set_unit_state(UnitState::MovingUp, false);
         if (af.horz_far) {
@@ -6054,6 +6058,12 @@ bool Unit::raise_air_vert_event(lua_State* L) {
         set_vert_event("Up", L);
     } else if (vert_event_ != VertEvent::Hover) {
         set_vert_event("Top", L);
+    }
+    if (!in_registry()) {
+        return false;
+    }
+    if (hovered && vert_event_ != VertEvent::Hover && !on_air_layer()) {
+        set_layer_with_callback("Air", L);
     }
     return in_registry();
 }

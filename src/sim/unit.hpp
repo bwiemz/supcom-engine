@@ -1906,8 +1906,11 @@ public:
     /// A new vertical motion event, told to the script (when `L` is given)
     /// as OnMotionVertEventChange(new, old).
     void set_vert_event(const char* event, lua_State* L);
-    /// In the air as aircraft are: on the Air layer, and not a ground unit that falls through it.
-    bool is_air_unit() const { return on_air_layer() && (can_fly() || !is_crashing()); }
+    /// In the air as aircraft are: on the Air layer or hovering, and not a ground unit that falls
+    /// through it.
+    bool is_air_unit() const {
+        return (on_air_layer() || vert_event_ == VertEvent::Hover) && (can_fly() || !is_crashing());
+    }
     /// On Moho's Air layer, whatever put it there.
     bool on_air_layer() const { return layer_.kind() == UnitLayer::Air; }
     /// An aircraft, flying or landed (MotionType Air).
@@ -3557,7 +3560,7 @@ private:
     void hold_altitude(f64 dt, const map::Terrain* terrain, f32 altitude);
     /// A transport down to its TransportHoverHeight as to a landing (Moho's
     /// ShouldHoverInsteadOfLand): MovingDown, then the Hover event. True there.
-    bool hover_low(f64 dt, SimContext& ctx);
+    bool hover_low(f64 dt, SimContext& ctx, const char* layer = "Land");
     /// Moho's CUnitMotion::ShouldHoverInsteadOfLand: a transport with a TransportHoverHeight
     /// that is loading or has cargo aboard.
     bool hovers_instead_of_landing() const;

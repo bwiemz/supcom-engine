@@ -529,7 +529,8 @@ void Unit::set_path_goal(const Vector3& goal, const SimContext& ctx, bool chase,
         choose_alt_footprint(goal, ctx, false);
     }
     if (!uses_alt_footprint()) {
-        navigator_.set_goal(goal, ctx.pathfinder, position(), layer_, naval_draft_,
+        navigator_.set_goal(goal, ctx.pathfinder, position(),
+                            is_air_unit() ? std::string("Air") : layer(), naval_draft_,
                             is_amphibious() || is_hover(), square, anew);
         if (is_air_unit() && !chase) {
             navigator_.set_air_target(air_target(goal, ctx.terrain));
@@ -5156,7 +5157,7 @@ void Unit::hold_altitude(f64 dt, const map::Terrain* terrain, f32 altitude) {
     set_position(at);
 }
 
-bool Unit::hover_low(f64 dt, SimContext& ctx) {
+bool Unit::hover_low(f64 dt, SimContext& ctx, const char* layer) {
     if (!is_air_unit()) {
         return true;
     }
@@ -5169,6 +5170,12 @@ bool Unit::hover_low(f64 dt, SimContext& ctx) {
         return false;
     }
     set_unit_state(UnitState::MovingDown, false);
+    if (layer_ != layer) {
+        set_layer_with_callback(layer, ctx.L);
+        if (order_step_ended()) {
+            return false;
+        }
+    }
     set_vert_event("Hover", ctx.L);
     return !order_step_ended();
 }

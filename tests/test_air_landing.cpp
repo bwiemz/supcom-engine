@@ -656,6 +656,55 @@ TEST_CASE("A transport unloading comes down to its hover height as to a landing:
     CHECK(at_drop == "Hover");
 }
 
+TEST_CASE("A transport at its hover height is on the layer below it, and so is its cargo; out of "
+          "the hover both are on Air again",
+          "[air_landing][transport]") {
+    const bool wet = GENERATE(false, true);
+    CAPTURE(wet);
+    World w(128, wet ? 20.0f : 0.0f);
+    Unit& ferry = *w.make("ferry", 40.0f, 40.0f);
+    Unit& tank = *w.make("tank", 44.0f, 40.0f);
+    tank.attach_to_transport(&ferry, w.sim.entity_registry(), w.state.raw());
+    tick_until([&] { w.sim.tick(); }, "the transport hovers", 300,
+               [&] { return ferry.vert_event() == "Hover"; });
+    const char* below = wet ? "Water" : "Land";
+    CHECK(ferry.layer() == below);
+    CHECK(ferry.is_air_unit());
+    w.sim.tick();
+    CHECK(ferry.layer() == below);
+    CHECK(tank.layer() == below);
+    World::move(ferry, 100.0f, 40.0f);
+    tick_until([&] { w.sim.tick(); }, "the transport climbs", 300,
+               [&] { return ferry.vert_event() != "Hover"; });
+    CHECK(ferry.vert_event() == "Up");
+    CHECK(ferry.layer() == "Air");
+    w.sim.tick();
+    CHECK(tank.layer() == "Air");
+}
+
+TEST_CASE("A tank dropped from a hovering transport is let go of from the Land layer to Air",
+          "[air_landing][transport]") {
+    World w;
+    Unit& ferry = *w.make("ferry", 40.0f, 40.0f);
+    Unit& tank = *w.make("tank", 44.0f, 40.0f);
+    tank.attach_to_transport(&ferry, w.sim.entity_registry(), w.state.raw());
+    osc::sim::UnitCommand drop;
+    drop.type = osc::sim::CommandType::TransportUnload;
+    drop.target_pos = ferry.position();
+    ferry.push_command(drop, true);
+    std::string aboard;
+    tick_until([&] { w.sim.tick(); }, "the transport drops its cargo", 300,
+               [&] {
+                   if (ferry.cargo_ids().empty()) {
+                       return true;
+                   }
+                   aboard = tank.layer();
+                   return false;
+               });
+    CHECK(aboard == "Land");
+    CHECK(tank.layer() == "Air");
+}
+
 TEST_CASE("An aircraft flies one step a tick as it passes from one move to the next",
           "[air_landing]") {
     World w;
