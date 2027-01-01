@@ -18,6 +18,7 @@
 #include "map/terrain.hpp"
 #include "sim/anim_cache.hpp"
 #include "sim/bone_data.hpp"
+#include "sim/flight_math.hpp"
 #include "sim/lua_bytes.hpp"
 #include "sim/lua_profile.hpp"
 #include "sim/manipulator.hpp"
@@ -4379,7 +4380,8 @@ TEST_CASE("An attack on a jammer's fake closes in on the fake, and its weapons h
             });
         },
         "a gun fires", 40, [&] { return shot != nullptr; });
-    CHECK_FALSE(shot->target_entity_id);
+    CHECK(shot->target_entity_id == jammer.entity_id());
+    CHECK(shot->target_blip == fake);
     CHECK(shot->target_position.x == place.x);
     CHECK(shot->target_position.y == place.y);
     CHECK(shot->target_position.z == place.z);
@@ -4941,4 +4943,200 @@ TEST_CASE("A turret aiming at a blip leads it by the blip's last move, a tick be
         before = now;
     }
     REQUIRE(compared == 10);
+}
+
+namespace {
+
+osc::sim::Projectile* only_projectile(Recon& w) {
+    osc::sim::Projectile* found = nullptr;
+    w.sim.entity_registry().for_each([&](osc::sim::Entity& e) {
+        if (e.is_projectile()) {
+            found = static_cast<osc::sim::Projectile*>(&e);
+        }
+    });
+    return found;
+}
+
+} // namespace
+
+TEST_CASE("A homing shot at a blip goes on at it while its unit dies and once the unit is gone; "
+          "one at the unit loses it as the unit dies",
+          "[tick-phases][recon][blip][projectiles]") {
+    const bool on_blip = GENERATE(true, false);
+    CAPTURE(on_blip);
+    Recon w(2);
+    w.eye("eye", 0, 100.0f, 100.0f, "Vision", 40.0f);
+    Unit& t = w.make("t", "block", 2, 130.0f, 100.0f);
+    REQUIRE(w.run("Plain.OnKilled = function(self) end"));
+    w.projectile_class("/shell", "OnLostTarget = function(self) lost = GetGameTick() end");
+    w.tick_to(4);
+    const osc::sim::ReconBlip* blip = w.sim.blip_of(t, 0);
+    REQUIRE(blip);
+    const osc::sim::EntityId blip_id = blip->id;
+    REQUIRE(w.run(
+        std::string("lost = 0 target = ") + (on_blip ? "t:GetBlip(1)" : "t") +
+        " shot = EM.CreateProjectile(eye, '/shell', 0, 2, 0)"
+        " PM.SetBallisticAcceleration(shot, 0) PM.SetVelocity(shot, 1, 0, 0)"
+        " PM.SetMaxSpeed(shot, 1) PM.SetTurnRate(shot, 360)"
+        " PM.SetCollideEntity(shot, false) PM.SetCollideSurface(shot, false)"
+        " PM.SetLifetime(shot, 60) PM.SetNewTarget(shot, target) PM.TrackTarget(shot, true)"));
+    osc::sim::Projectile* shot = only_projectile(w);
+    REQUIRE(shot);
+    CHECK(shot->target_blip == (on_blip ? blip_id : osc::sim::EntityId()));
+    w.sim.tick();
+    REQUIRE(shot->tracking);
+    REQUIRE(w.run("t:Kill() killed = GetGameTick() + 1 Warp(eye, {200, 10, 200})"));
+    w.sim.tick();
+    CHECK(w.number("lost") == (on_blip ? 0.0f : w.number("killed")));
+    CHECK(shot->tracking == on_blip);
+    REQUIRE(w.run("trk = PM.GetTrackingTarget(shot) == target and 1 or 0"));
+    CHECK(w.number("trk") == (on_blip ? 1.0f : 0.0f));
+    REQUIRE(w.run("cx, cy, cz = PM.GetCurrentTargetPositionXYZ(shot)"));
+    CHECK(w.number("cx") == t.target_point(shot->target_point).x);
+    CHECK(w.number("cz") == t.target_point(shot->target_point).z);
+
+    const osc::sim::EntityId t_id = t.entity_id();
+    REQUIRE(w.run("EM.Destroy(t)"));
+    for (int i = 0; i < 3; ++i) {
+        w.sim.tick();
+    }
+    REQUIRE_FALSE(w.sim.entity_registry().find(t_id));
+    REQUIRE(w.sim.find_blip(blip_id));
+    CHECK(w.number("lost") == (on_blip ? 0.0f : w.number("killed")));
+    CHECK(shot->tracking == on_blip);
+    REQUIRE(w.run("trk = PM.GetTrackingTarget(shot) == target and 1 or 0"
+                  " cx, cy, cz = PM.GetCurrentTargetPositionXYZ(shot)"
+                  " known = cx == cx and 1 or 0"));
+    CHECK(w.number("trk") == (on_blip ? 1.0f : 0.0f));
+    CHECK(w.number("known") == (on_blip ? 1.0f : 0.0f));
+    if (on_blip) {
+        const osc::sim::Vector3 at =
+            w.sim.blip_target_point(*w.sim.find_blip(blip_id), shot->target_point);
+        CHECK(w.number("cx") == at.x);
+        CHECK(w.number("cy") == at.y);
+        CHECK(w.number("cz") == at.z);
+    }
+}
+
+TEST_CASE("A weapon's shot takes the weapon's target: its blip with the blip's unit, or the unit",
+          "[tick-phases][recon][blip][projectiles][weapons]") {
+    const bool on_blip = GENERATE(true, false);
+    CAPTURE(on_blip);
+    Recon w(2);
+    w.eye("eye", 0, 100.0f, 100.0f, "Vision", 40.0f);
+    Unit& a = w.make("a", "tank", 1, 95.0f, 100.0f);
+    Weapon& gun = w.arm(a, nullptr);
+    gun.rate_of_fire = 10.0f;
+    gun.always_recheck_target = false;
+    gun.enabled = false;
+    const Unit& t = w.make("t", "tank", 2, 110.0f, 100.0f);
+    w.tick_to(4);
+    const osc::sim::ReconBlip* blip = w.sim.blip_of(t, 0);
+    REQUIRE(blip);
+    const osc::sim::EntityId blip_id = blip->id;
+    REQUIRE_FALSE(only_projectile(w));
+    gun.set_target_entity(t.entity_id(), on_blip ? blip_id : osc::sim::EntityId());
+    gun.target_check_clock = 1000000;
+    gun.enabled = true;
+    osc::sim::Projectile* shot = nullptr;
+    tick_until([&] { w.sim.tick(); }, "the gun fires", 20,
+               [&] {
+                   shot = only_projectile(w);
+                   return shot != nullptr;
+               });
+    CHECK(shot->target_entity_id == t.entity_id());
+    CHECK(shot->target_blip == (on_blip ? blip_id : osc::sim::EntityId()));
+}
+
+TEST_CASE("A shot's current target position is where its target is now, at a blip or its unit, "
+          "homing or not",
+          "[tick-phases][recon][blip][projectiles]") {
+    const bool on_blip = GENERATE(true, false);
+    const bool homing = GENERATE(true, false);
+    CAPTURE(on_blip, homing);
+    Recon w(2);
+    w.eye("eye", 0, 100.0f, 100.0f, "Vision", 40.0f);
+    Unit& t = w.make("t", "tank", 2, 115.0f, 100.0f);
+    w.tick_to(4);
+    REQUIRE(w.sim.blip_of(t, 0));
+    REQUIRE(w.run(std::string("target = ") + (on_blip ? "t:GetBlip(1)" : "t") +
+                  " shot = EM.CreateProjectile(eye, '/shell', 0, 2, 0)"
+                  " PM.SetBallisticAcceleration(shot, 0) PM.SetVelocity(shot, 0, 0, -1)"
+                  " PM.SetCollideEntity(shot, false) PM.SetCollideSurface(shot, false)"
+                  " PM.SetLifetime(shot, 60) PM.SetNewTarget(shot, target)" +
+                  (homing ? " PM.TrackTarget(shot, true)" : "")));
+    const osc::sim::Projectile* shot = only_projectile(w);
+    REQUIRE(shot);
+    for (int i = 0; i < 3; ++i) {
+        REQUIRE(w.run("Warp(t, {115, 10, " + std::to_string(110 + 5 * i) + "})"));
+        REQUIRE(w.run("cx, cy, cz = PM.GetCurrentTargetPositionXYZ(shot)"));
+        const osc::sim::Vector3 at = t.target_point(shot->target_point);
+        CHECK(w.number("cx") == at.x);
+        CHECK(w.number("cz") == at.z);
+        w.sim.tick();
+    }
+}
+
+TEST_CASE("A homing shot at a blip leads it by the blip's own last move, at a tick's top speed; "
+          "one at the unit, by the unit's velocity",
+          "[tick-phases][recon][blip][projectiles]") {
+    const bool on_blip = GENERATE(true, false);
+    CAPTURE(on_blip);
+    Recon w(2);
+    w.eye("eye", 0, 100.0f, 100.0f, "Vision", 40.0f);
+    Unit& t = w.make("t", "tank", 2, 115.0f, 100.0f);
+    w.tick_to(4);
+    REQUIRE(w.sim.blip_of(t, 0));
+    const osc::sim::EntityId blip_id = w.sim.blip_of(t, 0)->id;
+    const f32 top = 20.0f;
+    REQUIRE(w.run(
+        std::string("target = ") + (on_blip ? "t:GetBlip(1)" : "t") +
+        " shot = EM.CreateProjectile(eye, '/shell', 0, 2, 0)"
+        " PM.SetBallisticAcceleration(shot, 0) PM.SetVelocity(shot, 0, 0, -1)"
+        " PM.SetMaxSpeed(shot, " +
+        std::to_string(top) +
+        ") PM.SetTurnRate(shot, 100000)"
+        " PM.SetCollideEntity(shot, false) PM.SetCollideSurface(shot, false)"
+        " PM.SetLifetime(shot, 60) PM.SetNewTarget(shot, target) PM.TrackTarget(shot, true)"));
+    const osc::sim::Projectile* shot = only_projectile(w);
+    REQUIRE(shot);
+    int led = 0;
+    for (int i = 0; i < 6; ++i) {
+        const osc::sim::Vector3 now = t.position();
+        t.set_position({now.x, now.y, now.z + 0.3f});
+        const osc::sim::ReconBlip* blip = w.sim.find_blip(blip_id);
+        REQUIRE(blip);
+        const osc::sim::Vector3 moved{blip->position.x - blip->last_position.x,
+                                      blip->position.y - blip->last_position.y,
+                                      blip->position.z - blip->last_position.z};
+        const osc::sim::Vector3 velocity = t.velocity();
+        const osc::sim::Vector3 from = shot->position();
+        w.sim.tick();
+        REQUIRE(shot->tracking);
+        const osc::sim::Vector3 aim0 = t.target_point(shot->target_point);
+        osc::sim::Vector3 aim = aim0;
+        const auto ahead = [&](const osc::sim::Vector3& at) {
+            const f32 dx = from.x - at.x;
+            const f32 dy = from.y - at.y;
+            const f32 dz = from.z - at.z;
+            if (on_blip) {
+                const f32 ticks = std::sqrt((dx * dx + dz * dz) + dy * dy) * (1.0f / (top * 0.1f));
+                return osc::sim::Vector3{aim0.x + moved.x * ticks, aim0.y + moved.y * ticks,
+                                         aim0.z + moved.z * ticks};
+            }
+            const f32 seconds = std::sqrt(dx * dx + dy * dy + dz * dz) / top;
+            return osc::sim::Vector3{aim0.x + velocity.x * seconds, aim0.y + velocity.y * seconds,
+                                     aim0.z + velocity.z * seconds};
+        };
+        aim = ahead(ahead(aim0));
+        if (std::abs(moved.z - velocity.z * 0.1f) > 0.1f) {
+            ++led;
+        }
+        const osc::sim::Vector3 way{aim.x - from.x, aim.y - from.y, aim.z - from.z};
+        const f32 length = std::sqrt(way.x * way.x + way.y * way.y + way.z * way.z);
+        const osc::sim::Vector3 ahead_now = osc::sim::forward_moho(shot->orientation());
+        CHECK(ahead_now.x == Catch::Approx(way.x / length).margin(1e-4));
+        CHECK(ahead_now.z == Catch::Approx(way.z / length).margin(1e-4));
+    }
+    CHECK(led >= 4);
 }

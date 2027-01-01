@@ -176,22 +176,24 @@ static int proj_SetLifetime(lua_State* L) {
 static int proj_SetNewTarget(lua_State* L) {
     auto* p = check_projectile(L);
     if (!p) return 0;
-    auto* target = check_entity(L, 2);
-    if (target && !target->destroyed()) {
-        p->target_entity_id = target->entity_id();
+    auto* sim = get_sim(L);
+    const sim::ReconBlip* blip = check_blip_handle(L, 2);
+    const sim::Unit* blip_unit = blip && sim ? sim->blip_unit(*blip) : nullptr;
+    auto* target = blip ? blip_unit : check_entity(L, 2);
+    if (blip || (target && !target->destroyed())) {
+        p->target_blip = blip ? blip->id : sim::EntityId();
+        p->target_entity_id = target ? target->entity_id() : sim::EntityId();
         // A target point on a unit at random, as Moho's every target made
-        // from an entity (CAiTarget::UpdateTarget). This function's own
-        // body isn't in faf-re: inferred from that.
+        // from an entity (CAiTarget::UpdateTarget).
         p->target_point = -1;
-        auto* sim = get_sim(L);
-        if (target->is_unit() && sim) {
+        if (target && target->is_unit() && sim) {
             const auto& unit = static_cast<const sim::Unit&>(*target);
             p->target_point = unit.pick_target_point(sim->entity_registry().sim_random());
-            p->target_position = unit.target_point(p->target_point);
-        } else {
-            p->target_position = sim::collision_centre(*target);
         }
         p->has_target_position = true;
+        if (sim) {
+            p->target_position = p->target_pos_gun(sim->entity_registry());
+        }
     }
     return 0;
 }
@@ -210,6 +212,7 @@ static int proj_SetNewTargetGround(lua_State* L) {
         p->target_position.z = static_cast<f32>(lua_tonumber(L, -1));
         lua_pop(L, 1);
         p->target_entity_id = sim::EntityId(); // ground target
+        p->target_blip = sim::EntityId();
         p->target_point = -1;
         p->has_target_position = true;
     }
@@ -226,6 +229,7 @@ static int proj_SetNewTargetGroundXYZ(lua_State* L) {
                           static_cast<f32>(luaL_checknumber(L, 3)),
                           static_cast<f32>(luaL_checknumber(L, 4))};
     p->target_entity_id = sim::EntityId(); // ground target
+    p->target_blip = sim::EntityId();
     p->target_point = -1;
     p->has_target_position = true;
     return 0;
@@ -273,34 +277,51 @@ static int proj_SetTurnRateByDist(lua_State* L) {
 
 // --- Projectile target + guidance ---
 
+static sim::Vector3 current_target_position(lua_State* L, const sim::Projectile& p) {
+    auto* sim = get_sim(L);
+    return sim ? p.target_pos_gun(sim->entity_registry()) : sim::Vector3{};
+}
+
 static int proj_GetCurrentTargetPosition(lua_State* L) {
     auto* p = check_projectile(L);
     if (!p) { lua_pushnil(L); return 1; }
+    const sim::Vector3 at = current_target_position(L, *p);
     lua_newtable(L);
-    lua_pushnumber(L, 1); lua_pushnumber(L, p->target_position.x); lua_rawset(L, -3);
-    lua_pushnumber(L, 2); lua_pushnumber(L, p->target_position.y); lua_rawset(L, -3);
-    lua_pushnumber(L, 3); lua_pushnumber(L, p->target_position.z); lua_rawset(L, -3);
+    lua_pushnumber(L, 1);
+    lua_pushnumber(L, at.x);
+    lua_rawset(L, -3);
+    lua_pushnumber(L, 2);
+    lua_pushnumber(L, at.y);
+    lua_rawset(L, -3);
+    lua_pushnumber(L, 3);
+    lua_pushnumber(L, at.z);
+    lua_rawset(L, -3);
     return 1;
 }
 
 static int proj_GetCurrentTargetPositionXYZ(lua_State* L) {
     auto* p = check_projectile(L);
     if (!p) { lua_pushnumber(L, 0); lua_pushnumber(L, 0); lua_pushnumber(L, 0); return 3; }
-    lua_pushnumber(L, p->target_position.x);
-    lua_pushnumber(L, p->target_position.y);
-    lua_pushnumber(L, p->target_position.z);
+    const sim::Vector3 at = current_target_position(L, *p);
+    lua_pushnumber(L, at.x);
+    lua_pushnumber(L, at.y);
+    lua_pushnumber(L, at.z);
     return 3;
 }
 
 static int proj_GetTrackingTarget(lua_State* L) {
     auto* p = check_projectile(L);
-    if (!p || !p->target_entity_id) {
+    auto* sim = get_sim(L);
+    if (!p || !sim || !p->tracking || !p->has_live_target(sim->entity_registry())) {
         lua_pushnil(L);
         return 1;
     }
-    auto* sim = get_sim(L);
-    if (!sim) { lua_pushnil(L); return 1; }
-    auto* target = sim->entity_registry().find(p->target_entity_id);
+    if (p->target_blip) {
+        sim->push_blip(L, p->target_blip);
+        return 1;
+    }
+    const sim::Entity* target =
+        p->target_entity_id ? sim->entity_registry().find(p->target_entity_id) : nullptr;
     if (!target || target->lua_table_ref() < 0) { lua_pushnil(L); return 1; }
     lua_rawgeti(L, LUA_REGISTRYINDEX, target->lua_table_ref());
     return 1;
@@ -457,6 +478,7 @@ static int proj_CreateChildProjectile(lua_State* L) {
     child->set_army(parent->army());
     child->launcher_id = parent->launcher_id;
     child->target_entity_id = parent->target_entity_id;
+    child->target_blip = parent->target_blip;
     child->target_point = parent->target_point;
     child->target_position = parent->target_position;
     child->has_target_position = parent->has_target_position;

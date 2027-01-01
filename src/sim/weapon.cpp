@@ -464,11 +464,6 @@ bool Weapon::blip_unit_in_sim(const EntityRegistry& registry) const {
     return !target_blip || (unit && !unit->destroyed());
 }
 
-bool Weapon::aims_at_blip_place(const EntityRegistry& registry) const {
-    const ReconBlip* blip = held_blip(registry);
-    return blip && (blip->fake || !target_entity_id);
-}
-
 std::optional<Vector3> Weapon::target_point(const EntityRegistry& registry) const {
     if (const Entity* target = target_entity_id ? registry.find(target_entity_id) : nullptr;
         target && !target->destroyed()) {
@@ -2230,17 +2225,19 @@ Projectile* Weapon::launch(Unit& owner, const Vector3& spawn_pos, const Entity* 
     proj->set_position(spawn_pos);
     proj->set_army(owner.army());
     proj->velocity = vel;
-    proj->target_entity_id = (need_compute_bomb_drop || !target || aims_at_blip_place(registry))
-                                 ? EntityId()
-                                 : target->entity_id();
+    proj->target_entity_id = target ? target->entity_id() : EntityId();
+    proj->target_blip = held_blip(registry) ? target_blip : EntityId();
     // It homes on the point its weapon aimed at (Moho copies the target in).
-    proj->target_point = proj->target_entity_id ? current_aim_spot() : -1;
+    proj->target_point = proj->target_entity_id || proj->target_blip ? current_aim_spot() : -1;
     proj->target_position = aim;
     // Sent somewhere: at a target, a ground target or a manual order's
     // point. Fired along its facing with none, it has no target (Moho's
     // weapon target is None then), which a homing shot can't fly with.
     proj->has_target_position =
         target != nullptr || has_ground_target || place || (manual_fire && last_order_point);
+    if (proj->target_entity_id || proj->target_blip) {
+        proj->target_position = proj->target_pos_gun(registry);
+    }
     proj->launcher_id = owner.entity_id();
     // Moho's PROJ_Create takes the weapon's IgnoresAlly (Steam's exe 0x006DD26C)
     proj->ignores_ally = ignores_ally;

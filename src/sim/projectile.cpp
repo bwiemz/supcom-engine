@@ -21,6 +21,7 @@
 #include <bit>
 #include <cmath>
 #include <initializer_list>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -162,9 +163,10 @@ std::optional<GroundHit> ground_hit(const map::Heightmap& ground, const Vector3&
 
 bool ProjectileFlightInputs::exact_equals(const ProjectileFlightInputs& o) const {
     return flags == o.flags && army == o.army && launcher_id == o.launcher_id &&
-           target_entity_id == o.target_entity_id && target_point == o.target_point &&
-           zig_zag_next_tick == o.zig_zag_next_tick && same_vec3_bits(from, o.from) &&
-           same_quat_bits(facing, o.facing) && same_vec3_bits(velocity, o.velocity) &&
+           target_entity_id == o.target_entity_id && target_blip == o.target_blip &&
+           target_point == o.target_point && zig_zag_next_tick == o.zig_zag_next_tick &&
+           same_vec3_bits(from, o.from) && same_quat_bits(facing, o.facing) &&
+           same_vec3_bits(velocity, o.velocity) &&
            same_vec3_bits(angular_velocity, o.angular_velocity) &&
            same_vec3_bits(target_position, o.target_position) &&
            same_vec3_bits(zig_zag_offset, o.zig_zag_offset) &&
@@ -200,6 +202,7 @@ ProjectileFlightInputs Projectile::capture_flight_inputs() const {
     in.zig_zag_next_tick = zig_zag_next_tick;
     in.launcher_id = launcher_id;
     in.target_entity_id = target_entity_id;
+    in.target_blip = target_blip;
     in.army = army();
     in.flags = static_cast<u16>((velocity_align ? 1u : 0u) | (stay_upright ? 2u : 0u) |
                                 (stay_underwater ? 4u : 0u) | (in_water ? 8u : 0u) |
@@ -276,42 +279,22 @@ bool Projectile::speculate_step(f64 dt, u32 tick, const EntityRegistry& registry
         }
     } else {
         // Pure read-only mirror of Projectile::steer (skipping OnLostTarget and RNG zig-zag ticks).
-        bool has_target = has_target_position;
-        Vector3 resolved_target_pos = target_position;
-        const Entity* target = nullptr;
-        if (target_entity_id) {
-            target = registry.find(target_entity_id);
-            if (!target || target->destroyed()) {
-                // Would invoke OnLostTarget Lua script; handle serially.
-                return false;
-            }
-            resolved_target_pos = target->is_unit()
-                                      ? static_cast<const Unit*>(target)->target_point(target_point)
-                                      : collision_centre(*target);
-            out.has_spec_target_entity = true;
-            out.spec_target_pos = resolved_target_pos;
-            out.next_target_position = resolved_target_pos;
-            out.next_has_target_position = true;
-            has_target = true;
-        }
-        if (!has_target) {
+        if (!has_live_target(registry) || aims_at_unitless_blip(registry)) {
             return false;
         }
-        Vector3 aim = resolved_target_pos;
-        if (lead_target && max_speed > 0.0f && target) {
-            const Vector3 v = target->is_unit() ? static_cast<const Unit*>(target)->velocity()
-                              : target->is_projectile()
-                                  ? static_cast<const Projectile*>(target)->velocity
-                                  : Vector3{};
+        Vector3 aim = target_position;
+        const bool at_entity = target_blip || target_entity_id;
+        if (at_entity) {
+            aim = target_pos_gun(registry);
+            out.has_spec_target_entity = true;
+            out.spec_target_pos = aim;
+            out.next_target_position = aim;
+        }
+        if (lead_target && max_speed > 0.0f && at_entity) {
+            const Vector3 v = lead_velocity(registry);
             out.spec_has_target_vel = true;
             out.spec_target_vel = v;
-            const Vector3 aim0 = aim;
-            const auto lead_from = [&](const Vector3& at) {
-                const f32 dx = from.x - at.x, dy = from.y - at.y, dz = from.z - at.z;
-                const f32 t = std::sqrt(dx * dx + dy * dy + dz * dz) / max_speed;
-                return Vector3{aim0.x + v.x * t, aim0.y + v.y * t, aim0.z + v.z * t};
-            };
-            aim = lead_from(lead_from(aim0));
+            aim = led(aim, from, v);
         }
         const f32 water = water_line(terrain);
         if (stay_underwater) aim.y = std::min(aim.y, water - 0.25f);
@@ -528,24 +511,11 @@ void Projectile::update(f64 dt, EntityRegistry& registry, lua_State* L, const ma
         }
         bool tracking_target_ok = true;
         if (tracking && spec->has_spec_target_entity) {
-            const Entity* target = target_entity_id ? registry.find(target_entity_id) : nullptr;
-            if (!target || target->destroyed()) {
+            if (!has_live_target(registry) || aims_at_unitless_blip(registry) ||
+                !same_vec3_bits(target_pos_gun(registry), spec->spec_target_pos) ||
+                (spec->spec_has_target_vel &&
+                 !same_vec3_bits(lead_velocity(registry), spec->spec_target_vel))) {
                 tracking_target_ok = false;
-            } else {
-                const Vector3 cur_pos =
-                    target->is_unit() ? static_cast<const Unit*>(target)->target_point(target_point)
-                                      : collision_centre(*target);
-                if (!same_vec3_bits(cur_pos, spec->spec_target_pos)) {
-                    tracking_target_ok = false;
-                } else if (spec->spec_has_target_vel) {
-                    const Vector3 cur_vel =
-                        target->is_unit()         ? static_cast<const Unit*>(target)->velocity()
-                        : target->is_projectile() ? static_cast<const Projectile*>(target)->velocity
-                                                  : Vector3{};
-                    if (!same_vec3_bits(cur_vel, spec->spec_target_vel)) {
-                        tracking_target_ok = false;
-                    }
-                }
             }
         }
         if (enemy_mask_ok && tracking_target_ok &&
@@ -720,20 +690,10 @@ bool Projectile::steer(Quaternion& facing, EntityRegistry& registry, lua_State* 
     // OnLostTarget shortens a homing shot's life) and it stops tracking,
     // steering this once more at the last aim if it was sent at something on
     // the ground or the water.
-    bool has_target = has_target_position;
-    if (target_entity_id) {
-        auto* target = registry.find(target_entity_id);
-        if (target && !target->destroyed()) {
-            target_position = target->is_unit()
-                                  ? static_cast<const Unit*>(target)->target_point(target_point)
-                                  : collision_centre(*target);
-            has_target_position = true;
-            has_target = true;
-        } else {
-            target_entity_id = EntityId();
-            has_target_position = false;
-            has_target = false;
-        }
+    const bool has_target = has_live_target(registry);
+    const bool at_entity = target_blip || target_entity_id;
+    if (has_target && at_entity) {
+        target_position = target_pos_gun(registry);
     }
     if (!has_target) {
         if (tracking) {
@@ -747,20 +707,8 @@ bool Projectile::steer(Quaternion& facing, EntityRegistry& registry, lua_State* 
 
     // LeadTarget: where its target will be by the time it gets there at its
     // top speed, the time found twice over, both times from the aim
-    if (lead_target && max_speed > 0.0f && target_entity_id) {
-        if (const Entity* target = registry.find(target_entity_id)) {
-            const Vector3 v = target->is_unit() ? static_cast<const Unit*>(target)->velocity()
-                              : target->is_projectile()
-                                  ? static_cast<const Projectile*>(target)->velocity
-                                  : Vector3{};
-            const Vector3 aim0 = aim;
-            const auto lead_from = [&](const Vector3& at) {
-                const f32 dx = pos.x - at.x, dy = pos.y - at.y, dz = pos.z - at.z;
-                const f32 t = std::sqrt(dx * dx + dy * dy + dz * dz) / max_speed;
-                return Vector3{aim0.x + v.x * t, aim0.y + v.y * t, aim0.z + v.z * t};
-            };
-            aim = lead_from(lead_from(aim0));
-        }
+    if (lead_target && max_speed > 0.0f && has_target && at_entity) {
+        aim = led(aim, pos, lead_velocity(registry));
     }
 
     // A torpedo aims at most a quarter under the surface, so one launched
@@ -821,10 +769,16 @@ void Projectile::arm_lost_target_aim(const EntityRegistry& registry) {
     // Moho's Projectile constructor: a homing shot sent at something neither
     // in the air nor under the water steers on at where it last was.
     keep_last_aim = false;
-    if (!tracking || !target_entity_id) {
+    if (!tracking) {
         return;
     }
-    const Entity* target = registry.find(target_entity_id);
+    if (target_blip) {
+        const ReconBlip* blip = held_blip(registry);
+        const auto layer = blip ? static_cast<UnitLayer>(blip->layer) : UnitLayer::Air;
+        keep_last_aim = layer != UnitLayer::Air && layer != UnitLayer::Sub;
+        return;
+    }
+    const Entity* target = target_entity_id ? registry.find(target_entity_id) : nullptr;
     if (!target || !target->is_unit()) return;
     const std::string layer = static_cast<const Unit*>(target)->layer();
     keep_last_aim = layer != "Air" && layer != "Sub";
@@ -1674,12 +1628,83 @@ void Projectile::deal_engine_damage(lua_State* L, Entity* target, EntityRegistry
 }
 
 bool Projectile::has_live_target(const EntityRegistry& registry) const {
+    if (target_blip) {
+        const ReconBlip* blip = held_blip(registry);
+        return blip && !blip->destroyed;
+    }
     if (!target_entity_id) {
         return has_target_position;
     }
     const Entity* target = registry.find(target_entity_id);
-    if (!target || target->destroyed()) return false;
-    return !target->is_unit() || !static_cast<const Unit*>(target)->is_dying();
+    return target && (!target->is_unit() || !static_cast<const Unit*>(target)->dead());
+}
+
+const ReconBlip* Projectile::held_blip(const EntityRegistry& registry) const {
+    const SimState* sim = target_blip ? SimState::from_registry(&registry) : nullptr;
+    return sim ? sim->find_blip(target_blip) : nullptr;
+}
+
+bool Projectile::aims_at_unitless_blip(const EntityRegistry& registry) const {
+    const ReconBlip* blip = held_blip(registry);
+    const SimState* sim = blip ? SimState::from_registry(&registry) : nullptr;
+    return sim && !sim->blip_unit(*blip);
+}
+
+Vector3 Projectile::target_pos_gun(const EntityRegistry& registry) const {
+    constexpr f32 kNaN = std::numeric_limits<f32>::quiet_NaN();
+    if (target_blip) {
+        const ReconBlip* blip = held_blip(registry);
+        const SimState* sim = blip ? SimState::from_registry(&registry) : nullptr;
+        return sim ? sim->blip_target_point(*blip, target_point) : Vector3{kNaN, kNaN, kNaN};
+    }
+    if (target_entity_id) {
+        const Entity* target = registry.find(target_entity_id);
+        if (!target) {
+            return {kNaN, kNaN, kNaN};
+        }
+        return target->is_unit() ? static_cast<const Unit*>(target)->target_point(target_point)
+                                 : collision_centre(*target);
+    }
+    return has_target_position ? target_position : Vector3{};
+}
+
+Vector3 Projectile::lead_velocity(const EntityRegistry& registry) const {
+    if (target_blip) {
+        const ReconBlip* blip = held_blip(registry);
+        if (!blip) {
+            return {};
+        }
+        const Vector3& p = blip->position;
+        const Vector3& was = blip->last_position;
+        return {p.x - was.x, p.y - was.y, p.z - was.z};
+    }
+    const Entity* target = target_entity_id ? registry.find(target_entity_id) : nullptr;
+    if (!target) {
+        return {};
+    }
+    if (target->is_unit()) {
+        return static_cast<const Unit*>(target)->velocity();
+    }
+    return target->is_projectile() ? static_cast<const Projectile*>(target)->velocity : Vector3{};
+}
+
+Vector3 Projectile::led(const Vector3& aim, const Vector3& from, const Vector3& v) const {
+    if (target_blip) {
+        // Moho's UpdateTracking
+        const f32 per_tick = 1.0f / (max_speed * 0.1f);
+        const auto ahead = [&](const Vector3& at) {
+            const f32 dx = from.x - at.x, dy = from.y - at.y, dz = from.z - at.z;
+            const f32 t = std::sqrt((dx * dx + dz * dz) + dy * dy) * per_tick;
+            return Vector3{aim.x + v.x * t, aim.y + v.y * t, aim.z + v.z * t};
+        };
+        return ahead(ahead(aim));
+    }
+    const auto ahead = [&](const Vector3& at) {
+        const f32 dx = from.x - at.x, dy = from.y - at.y, dz = from.z - at.z;
+        const f32 t = std::sqrt(dx * dx + dy * dy + dz * dz) / max_speed;
+        return Vector3{aim.x + v.x * t, aim.y + v.y * t, aim.z + v.z * t};
+    };
+    return ahead(ahead(aim));
 }
 
 } // namespace osc::sim

@@ -272,7 +272,6 @@ public:
     bool has_target() const { return target_entity_id || has_ground_target || target_blip; }
     const ReconBlip* held_blip(const EntityRegistry& registry) const;
     Vector3 target_offset(const EntityRegistry& registry) const;
-    bool aims_at_blip_place(const EntityRegistry& registry) const;
     /// UnitWeapon::CanAttackTarget asks of a blip's unit.
     bool blip_unit_in_sim(const EntityRegistry& registry) const;
     /// The target point it aims at on its target now: -1 (the centre) for

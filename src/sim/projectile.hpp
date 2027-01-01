@@ -19,6 +19,7 @@ namespace osc::sim {
 
 class EntityRegistry;
 class LineColliderGrid;
+struct ReconBlip;
 class SimRandom;
 class SimState;
 struct ProjectilePhysicsTemplate;
@@ -46,6 +47,7 @@ struct ProjectileFlightInputs {
     u32 zig_zag_next_tick = 0;
     EntityId launcher_id{};
     EntityId target_entity_id{};
+    EntityId target_blip{};
     i32 army = -1;
     u16 flags = 0;
 
@@ -155,7 +157,10 @@ public:
     static constexpr f32 DEFAULT_LIFETIME = 15.0f;
 
     Vector3 velocity;
+    /// Moho's CAiTarget::GetEntity.
     EntityId target_entity_id{};
+    /// Moho's CAiTarget on a recon blip.
+    EntityId target_blip{};
     /// Which of its target unit's target points it homes on (its weapon's
     /// aim spot; -1: the unit's centre).
     i32 target_point = -1;
@@ -186,10 +191,10 @@ public:
     f32 ballistic_accel = 0;     // vertical gravity (negative = down)
     f32 turn_rate = 0;           // degrees/sec: how fast it turns its facing
     bool tracking = false;       // TrackTarget(true/false)
-    /// Whether it has a target to go for (Moho's CAiTarget::HasTarget): its
-    /// target unit or entity, alive and not dying, else a point it was sent
-    /// to.
+    /// Moho's CAiTarget::HasTarget.
     bool has_live_target(const EntityRegistry& registry) const;
+    /// Moho's CAiTarget::GetTargetPosGun.
+    Vector3 target_pos_gun(const EntityRegistry& registry) const;
     bool lead_target = true;     // Physics.LeadTarget: it aims where its target will be
     f32 max_zig_zag = 0;         // Physics.MaxZigZag, ChangeMaxZigZag
     f32 zig_zag_freq = 0;        // Physics.ZigZagFrequency (seconds), ChangeZigZagFrequency
@@ -331,6 +336,10 @@ private:
     /// projectile is gone (OnLostTarget may destroy it).
     bool steer(Quaternion& facing, EntityRegistry& registry, lua_State* L,
                const map::Terrain* terrain, u32 tick);
+    const ReconBlip* held_blip(const EntityRegistry& registry) const;
+    bool aims_at_unitless_blip(const EntityRegistry& registry) const;
+    Vector3 lead_velocity(const EntityRegistry& registry) const;
+    Vector3 led(const Vector3& aim, const Vector3& from, const Vector3& v) const;
     /// The engine's own damage, for projectiles no weapon passed DamageData to
     /// (the engine-fired silo and OverCharge shots).
     void deal_engine_damage(lua_State* L, Entity* target, EntityRegistry& registry);
