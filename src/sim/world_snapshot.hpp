@@ -240,7 +240,6 @@ struct EntityRecord {
     EntityId capture_target_id{};
     f32 work_progress = 0;
     u8 vet_level = 0;
-    u32 cargo_count = 0;
     i32 nuke_silo_ammo = 0;
     i32 tactical_silo_ammo = 0;
     i32 weapon_count = 0;

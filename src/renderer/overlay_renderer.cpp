@@ -391,7 +391,7 @@ void OverlayRenderer::add_unit_overlays(const sim::FrameView& view, const sim::W
                                         const std::unordered_set<sim::EntityId>* selected_ids,
                                         const Frustum* frustum, f32 sw, f32 sh, f32 cam_dist) {
     // Nothing in this pass draws when unit bars are off or zoomed past both
-    // lifebar and chevron/cargo cutoffs: skip scanning all entities.
+    // lifebar and chevron cutoffs: skip scanning all entities.
     const bool lifebars_active = camera.zoom() < kLifebarLod;
     const bool extras_active = cam_dist < 400.0f;
     if (!unit_bars_ || (!lifebars_active && !extras_active)) return;
@@ -439,22 +439,6 @@ void OverlayRenderer::add_unit_overlays(const sim::FrameView& view, const sim::W
                     f32 cx = start_x + v * (CHEV_SIZE + CHEV_GAP);
                     emit_quad(cx, cy, CHEV_SIZE, CHEV_SIZE, 1.0f, 0.85f, 0.1f, 0.9f); // gold
                 }
-            }
-        }
-
-        // --- Transport cargo indicators (small dots below unit) ---
-        if (unit->cargo_count > 0) {
-            constexpr f32 CARGO_DOT = 4.0f;
-            constexpr f32 CARGO_GAP = 2.0f;
-            constexpr f32 CARGO_Y = 8.0f; // below unit center
-            u32 cargo_count = unit->cargo_count;
-            if (cargo_count > 8) cargo_count = 8; // cap display at 8
-            f32 total_cw = cargo_count * CARGO_DOT + (cargo_count - 1) * CARGO_GAP;
-            f32 cx_start = sx - total_cw * 0.5f;
-            for (u32 ci = 0; ci < cargo_count; ci++) {
-                f32 cx = cx_start + ci * (CARGO_DOT + CARGO_GAP);
-                emit_quad(cx, sy + CARGO_Y, CARGO_DOT, CARGO_DOT,
-                          0.3f, 0.8f, 1.0f, 0.8f); // light blue
             }
         }
     });

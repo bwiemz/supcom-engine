@@ -167,7 +167,7 @@ private:
     void emit_argb(f32 left, f32 top, f32 right, f32 bottom, u32 argb);
     // The frame's overlays, in update's order. `vp_matrix`, `sw` and `sh`
     // project world to screen.
-    /// Each unit in view: its lifebars, veterancy chevrons and cargo dots.
+    /// Each unit in view: its lifebars and veterancy chevrons.
     void add_unit_overlays(const sim::FrameView& view, const sim::WorldSnapshot& snap,
                            const Camera& camera, const std::array<f32, 16>& vp_matrix,
                            const std::unordered_set<sim::EntityId>* selected_ids,
