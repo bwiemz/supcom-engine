@@ -869,7 +869,6 @@ TEST_CASE("capture_world records what the renderer draws a unit with", "[interp]
     u.set_build_target_id(target);
     u.set_work_progress(0.25f);
     u.set_vet_level(2);
-    u.add_cargo(target);
     u.give_nuke_silo_ammo(3);
     u.add_adjacent(target);
     u.add_intel("Radar", 40);
@@ -915,7 +914,6 @@ TEST_CASE("capture_world records what the renderer draws a unit with", "[interp]
     CHECK(r->build_target_id == target);
     CHECK(r->work_progress == 0.25f);
     CHECK(r->vet_level == 2);
-    CHECK(r->cargo_count == 1);
     CHECK(r->nuke_silo_ammo == 3);
 
     const auto cmds = snap.commands_of(*r);

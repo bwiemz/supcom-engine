@@ -379,7 +379,6 @@ void capture_unit(const Unit& u, EntityRecord& r, SideLists& out) {
     r.capture_target_id = u.capture_target_id();
     r.work_progress = u.work_progress();
     r.vet_level = u.vet_level();
-    r.cargo_count = static_cast<u32>(u.cargo_ids().size());
     r.nuke_silo_ammo = u.nuke_silo_ammo();
     r.tactical_silo_ammo = u.tactical_silo_ammo();
     r.weapon_count = u.weapon_count();

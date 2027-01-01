@@ -1226,6 +1226,34 @@ void test_strategic_icons(TestContext& ctx) {
                             exhaust.size(), beams, differ, compared, marked_out, marked_in));
     }
 
+    {
+        const Spot at{sx + 48, sz - 30};
+        const sim::EntityId carrier =
+            spawn_unit(ctx, "__osc_ic_carrier", "uea0107", "ARMY_1", at, 20.0f);
+        const sim::EntityId rider_a =
+            spawn_unit(ctx, "__osc_ic_rider_a", "uel0105", "ARMY_1", {sx + 44, sz - 34});
+        const sim::EntityId rider_b =
+            spawn_unit(ctx, "__osc_ic_rider_b", "uel0105", "ARMY_1", {sx + 46, sz - 34});
+        size_t cargo = 0;
+        if (auto* e = ctx.sim.entity_registry().find(carrier); e && e->is_unit()) {
+            auto* u = static_cast<sim::Unit*>(e);
+            u->add_cargo(rider_a);
+            u->add_cargo(rider_b);
+            cargo = u->cargo_ids().size();
+        }
+        (void)shots.shoot(*ctx.sim.terrain(), at.x, at.z, 60.0f);
+        (void)next();
+        shots.redraw_until_loaded(&selection);
+        const Frame frame = drawn(r);
+        const auto marks =
+            std::count_if(frame.overlay.begin(), frame.overlay.end(),
+                          [](const Quad& q) { return same_colour(q, 0.3f, 0.8f, 1.0f); });
+        t.check(cargo == 2 && marks == 0,
+                fmt::format("Test 40: a transport carrying {} (2), from 60: {} cargo marks in the "
+                            "overlay (0)",
+                            cargo, marks));
+    }
+
     spdlog::info("Strategic icon test: {}/{} passed", t.pass, t.pass + t.fail);
 }
 
