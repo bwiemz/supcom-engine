@@ -81,6 +81,10 @@ public:
     /// them for the ICE adapter.
     static constexpr i64 kSendBytesPerSecond = i64{1} << 20;
     static constexpr i64 kMostBacklogBytes = i64{256} << 10;
+    /// Moho's net_AckDelay and net_SendDelay, as FAF's userInit.lua sets them
+    /// for the ICE adapter.
+    static constexpr i64 kAckDelayMs = 5;
+    static constexpr i64 kSendDelayMs = 2;
     /// A joiner's hello.
     static constexpr i64 kHelloEveryMs = 250;
     /// A stream closed here with no word from its peer this long is gone (an
@@ -128,8 +132,9 @@ public:
     /// `now`: a monotonic clock in milliseconds.
     void pump(i64 now);
 
-    /// Send bytes on an open stream (at once, as far as its window and backlog allow),
-    /// or queue them on one still connecting. False if neither.
+    /// Send bytes on an open stream (as far as its window and backlog allow; less
+    /// than a segment waits the send delay for more), or queue them on one still
+    /// connecting. False if neither.
     bool send(u32 id, const u8* data, size_t len);
     /// The bytes that came in order since the last call.
     std::vector<u8> take_received(u32 id);
