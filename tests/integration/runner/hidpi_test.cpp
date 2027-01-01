@@ -15,6 +15,7 @@
 #include "ui/ui_control.hpp"
 #include "ui/ui_layout.hpp"
 
+#include <GLFW/glfw3.h>
 #include <fmt/format.h>
 #include <spdlog/spdlog.h>
 
@@ -336,6 +337,7 @@ void run_hidpi_minimap_test(TestContext& ui, const std::function<void(int)>& pum
     (void)ui.lua_state.do_string(std::string(kMiniMap) +
                                  ":CameraReset() GetCamera('MiniMap'):SetMaxZoomMult(1.0)");
     (void)shots.grab();
+    (void)shots.grab();
     const auto whole = r.minimap_frame();
     const f32 mx = points->rect.x + points->rect.w * 0.25f;
     const f32 my = points->rect.y + points->rect.h * 0.5f;
@@ -403,6 +405,42 @@ void run_hidpi_minimap_test(TestContext& ui, const std::function<void(int)>& pum
             fmt::format("Test 10: zoomed, the view still shows its cartographic frame, and {} of "
                         "its {} pixels differ from the whole map's",
                         changed, seen));
+
+    r.set_scripted_pointer({mx, my, 0, 0});
+    const f64 picked_x = ui_number(ui.lua_state, "GetMouseWorldPos().x");
+    const f64 picked_z = ui_number(ui.lua_state, "GetMouseWorldPos().z");
+    t.check(std::abs(picked_x - after[0]) < 0.1 && std::abs(picked_z - after[1]) < 0.1,
+            fmt::format("Test 11: over it, GetMouseWorldPos is the ground it shows under the "
+                        "mouse: ({:.2f}, {:.2f}), shown ({:.2f}, {:.2f})",
+                        picked_x, picked_z, after[0], after[1]));
+
+    r.camera().set_disable_cursor_fixing(true);
+    r.camera().set_input_enabled(true);
+    const f32 main_x = r.camera().focus_x();
+    const f32 main_z = r.camera().focus_z();
+    const f32 cx = points->rect.x + points->rect.w * 0.5f;
+    const f32 cy = points->rect.y + points->rect.h * 0.5f;
+    constexpr u32 kMiddle = 1u << GLFW_MOUSE_BUTTON_MIDDLE;
+    r.set_scripted_pointer({cx, cy, kMiddle, 0});
+    shots.redraw();
+    r.set_scripted_pointer({cx + 20.0f, cy - 10.0f, kMiddle, 0});
+    shots.redraw();
+    r.set_scripted_pointer({cx + 20.0f, cy - 10.0f, 0, 0});
+    shots.redraw();
+    shots.redraw();
+    const auto dragged = r.minimap_frame();
+    const f32 per_point = near ? (near->x1 - near->x0) / points->rect.w : 0.0f;
+    const bool moved = near && dragged &&
+                       std::abs(dragged->x0 - (near->x0 - 20.0f * per_point)) < 0.5f &&
+                       std::abs(dragged->z0 - (near->z0 + 10.0f * per_point)) < 0.5f;
+    t.check(moved && std::abs(r.camera().focus_x() - main_x) < 0.01f &&
+                std::abs(r.camera().focus_z() - main_z) < 0.01f,
+            fmt::format("Test 12: a middle drag over it pans its camera with the mouse: x {} -> "
+                        "{}, z {} -> {}; the main camera stays",
+                        near ? near->x0 : 0.0f, dragged ? dragged->x0 : 0.0f,
+                        near ? near->z0 : 0.0f, dragged ? dragged->z0 : 0.0f));
+    r.set_scripted_pointer({0, 0, 0, 0});
+    r.camera().set_input_enabled(false);
     lua_pushstring(L, "__osc_renderer");
     lua_pushnil(L);
     lua_rawset(L, LUA_REGISTRYINDEX);

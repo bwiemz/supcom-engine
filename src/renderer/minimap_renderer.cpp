@@ -614,6 +614,16 @@ void MinimapRenderer::render(VkCommandBuffer cmd, VkPipelineLayout layout, u32 v
     vkCmdSetScissor(cmd, 0, 1, &full_scissor);
 }
 
+bool MinimapRenderer::world_at(f32 mx, f32 my, f32& out_wx, f32& out_wz) const {
+    if (area_.w <= 0 || area_.h <= 0 || mx < view_.x || mx > view_.x + view_.w || my < view_.y ||
+        my > view_.y + view_.h) {
+        return false;
+    }
+    out_wx = (mx - area_.x) / area_.w * map_w_;
+    out_wz = (my - area_.y) / area_.h * map_h_;
+    return true;
+}
+
 bool MinimapRenderer::hit_test(f32 mx, f32 my, u32 /*viewport_w*/, u32 /*viewport_h*/,
                                 f32 map_w, f32 map_h,
                                 f32& out_wx, f32& out_wz) const {

@@ -165,6 +165,7 @@ public:
     bool hit_test(f32 mx, f32 my, u32 viewport_w, u32 viewport_h,
                   f32 map_w, f32 map_h,
                   f32& out_wx, f32& out_wz) const;
+    bool world_at(f32 mx, f32 my, f32& out_wx, f32& out_wz) const;
 
     static constexpr u32 MINIMAP_SIZE = 200; // pixels
     static constexpr u32 MINIMAP_MARGIN = 10; // from bottom-left corner

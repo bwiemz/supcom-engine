@@ -871,6 +871,10 @@ private:
                                  const std::unordered_set<sim::EntityId>* selected_ids, f32 span,
                                  u32 fi);
     MinimapWorld minimap_world(const ui::WorldView& wv, const MapArea& shown);
+    CameraInput camera_input();
+    bool over_minimap(const CameraInput& in) const;
+    void drive_minimap_cameras(const CameraInput& in, f64 dt);
+    std::vector<SceneView> with_minimaps(std::vector<SceneView> views) const;
     /// The minimap's rings and fog into its cartographic frame (record()'s
     /// overlays), frame slot `fi`'s.
     void draw_minimap_overlays(VkCommandBuffer cmd, const f32* view_proj, const VkRect2D& area,
@@ -1180,6 +1184,7 @@ private:
     /// cartographic one painted), recorded before the scene's passes.
     std::optional<CartographicRenderer::View> cartographic_view_;
     f32 minimap_zoom_ratio_ = 1.0f;
+    std::vector<SceneView> minimap_views_;
     /// Dirty key governing cartographic minimap & minimap_units_ re-rendering.
     struct MinimapCacheKey {
         u64 snapshot_serial = 0;
