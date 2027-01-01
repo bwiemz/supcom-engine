@@ -118,13 +118,8 @@ enum Type : u8 {
 /// so a single lost datagram recovers on the next frame instead of waiting for RTO.
 constexpr size_t kBundleMaxSegmentBytes = 256;
 constexpr size_t kBundleMaxRedundant = 2;
-constexpr u32 kFastRetransmitDupAcks = 2;
 /// Nothing sent to a peer this long: an acknowledgement, to keep it heard.
 constexpr i64 kKeepAliveMs = 1000;
-/// An acknowledgement of what came in order waits this long for data of
-/// ours to ride on (as TCP's delayed ACK): a lockstep's traffic, a frame
-/// each way each tick, then needs none of its own.
-constexpr i64 kAckDelayMs = 20;
 
 void put_u16(std::vector<u8>& out, u16 v) {
     const u32 uv = v;
@@ -190,23 +185,18 @@ struct ReliableUdp::Stream {
         u32 sends = 0;
     };
     std::map<u32, Segment> unacked;
-    // Adaptive RTT (RFC 6298) & duplicate-ACK fast retransmit
+    // Adaptive RTT (RFC 6298)
     bool has_rtt = false;
     i64 srtt_ms = 0;
     i64 rttvar_ms = 0;
-    u32 last_ack = 0;
-    u32 dup_acks = 0;
-    bool fast_resend = false;
     i64 backlog = 0;
     i64 backlog_at = 0;
     // Receiving: the next segment expected, those come early, and the bytes
     u32 expected = 0;
     std::map<u32, std::vector<u8>> early;
     std::vector<u8> received;
-    /// An acknowledgement owed: at once (a segment early or again: its
-    /// sender may be resending), or since when (in order: it may wait)
-    bool ack_now = false;
-    i64 ack_owed_since = -1;
+    bool ack_owed = false;
+    i64 send_by = -1;
 
     bool accepted_pending = false;
 
@@ -432,34 +422,22 @@ void ReliableUdp::on_datagram(const UdpAddress& from, const std::vector<u8>& d) 
     }
     s->last_heard = now_;
     const auto acknowledge = [&](u32 next) {
-        auto end = s->unacked.lower_bound(next);
-        if (end != s->unacked.begin()) {
-            for (auto it = s->unacked.begin(); it != end; ++it) {
-                if (it->second.sends == 1 && now_ >= it->second.sent_at) {
-                    s->note_rtt(now_ - it->second.sent_at);
-                }
+        const auto end = s->unacked.lower_bound(next);
+        for (auto it = s->unacked.begin(); it != end; ++it) {
+            if (it->second.sends == 1 && now_ >= it->second.sent_at) {
+                s->note_rtt(now_ - it->second.sent_at);
             }
-            s->unacked.erase(s->unacked.begin(), end);
-            s->dup_acks = 0;
-            s->last_ack = next;
-            return;
         }
-        if (!s->unacked.empty() && next == s->unacked.begin()->first) {
-            if (next == s->last_ack) {
-                ++s->dup_acks;
-            } else {
-                s->last_ack = next;
-                s->dup_acks = 1;
-            }
-            if (s->dup_acks >= kFastRetransmitDupAcks) {
-                s->fast_resend = true;
-                s->dup_acks = 0;
-            }
+        s->unacked.erase(s->unacked.begin(), end);
+    };
+    const auto adopt = [&] {
+        s->ack_owed = true;
+        if (s->send_by < 0) {
+            s->send_by = now_ + kAckDelayMs;
         }
     };
     const auto deliver_segment = [&](u32 seq, const u8* payload, size_t len) {
         if (seq == s->expected) {
-            if (s->ack_owed_since < 0) s->ack_owed_since = now_;
             const bool keep = s->state != State::Closing;
             if (keep) {
                 s->received.insert(s->received.end(), payload, payload + len);
@@ -474,7 +452,6 @@ void ReliableUdp::on_datagram(const UdpAddress& from, const std::vector<u8>& d) 
                 ++s->expected;
             }
         } else {
-            s->ack_now = true;
             if (seq > s->expected && seq - s->expected < kWindow) {
                 s->early.emplace(seq, std::vector<u8>(payload, payload + len));
             }
@@ -499,6 +476,7 @@ void ReliableUdp::on_datagram(const UdpAddress& from, const std::vector<u8>& d) 
         if (s->state == State::Connecting) s->state = State::Open; // the welcome was lost
         const u32 seq = get_u32(d, 6);
         acknowledge(get_u32(d, 10));
+        adopt();
         deliver_segment(seq, d.data() + 14, d.size() - 14);
         return;
     }
@@ -506,6 +484,7 @@ void ReliableUdp::on_datagram(const UdpAddress& from, const std::vector<u8>& d) 
         if (d.size() < 11) return;
         if (s->state == State::Connecting) s->state = State::Open;
         acknowledge(get_u32(d, 6));
+        adopt();
         const u8 count = d[10];
         size_t pos = 11;
         for (u8 i = 0; i < count; ++i) {
@@ -543,13 +522,6 @@ void ReliableUdp::flush(Stream& s) {
         send_datagram(s, d);
         went(seg);
     };
-    // Fast retransmit on duplicate ACKs before waiting for RTO.
-    if (s.fast_resend) {
-        s.fast_resend = false;
-        if (!s.unacked.empty()) {
-            s.unacked.begin()->second.due = now_;
-        }
-    }
     std::vector<std::pair<i64, u32>> due;
     for (const auto& [seq, seg] : s.unacked) {
         if (seg.due <= now_) {
@@ -563,8 +535,10 @@ void ReliableUdp::flush(Stream& s) {
         }
         send_segment(seq, s.unacked.at(seq));
     }
+    const bool hold = now_ < s.send_by && now_ - s.last_sent < kKeepAliveMs;
     size_t at = 0;
-    while (at < s.outgoing.size() && s.unacked.size() < kWindow && s.may_send(now_)) {
+    while (at < s.outgoing.size() && s.unacked.size() < kWindow && s.may_send(now_) &&
+           !(hold && s.outgoing.size() - at < kSegmentBytes)) {
         const size_t n = std::min(kSegmentBytes, s.outgoing.size() - at);
         Stream::Segment seg;
         seg.bytes.assign(s.outgoing.begin() + static_cast<long>(at),
@@ -610,16 +584,15 @@ void ReliableUdp::flush(Stream& s) {
         at += n;
     }
     s.outgoing.erase(s.outgoing.begin(), s.outgoing.begin() + static_cast<long>(at));
-    const bool ack_owed =
-        s.ack_now || (s.ack_owed_since >= 0 && now_ - s.ack_owed_since >= kAckDelayMs);
-    if (!sent && (ack_owed || now_ - s.last_sent >= kKeepAliveMs) && s.may_send(now_)) {
+    const bool ack_due = s.ack_owed && now_ >= s.send_by;
+    if (!sent && (ack_due || now_ - s.last_sent >= kKeepAliveMs) && s.may_send(now_)) {
         send_control(s, kAck);
         sent = true;
     }
     if (sent) { // what we sent says what we have
         s.last_sent = now_;
-        s.ack_now = false;
-        s.ack_owed_since = -1;
+        s.ack_owed = false;
+        s.send_by = s.outgoing.empty() ? -1 : now_ + kSendDelayMs;
     }
     // Closing, and everything sent has arrived: goodbye
     if (s.state == State::Closing && s.outgoing.empty() && s.unacked.empty() && s.may_send(now_)) {
@@ -666,8 +639,9 @@ bool ReliableUdp::send(u32 id, const u8* data, size_t len) {
     Stream* s = find(id);
     if (!s || (s->state != State::Open && s->state != State::Connecting)) return false;
     s->outgoing.insert(s->outgoing.end(), data, data + len);
-    // Sent now, as a socket's would be (on the last pump's clock); a stream
-    // still connecting sends once it opens
+    if (s->send_by < 0) {
+        s->send_by = now_ + kSendDelayMs;
+    }
     if (s->state == State::Open) flush(*s);
     return true;
 }
