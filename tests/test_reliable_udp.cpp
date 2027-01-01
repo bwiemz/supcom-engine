@@ -388,6 +388,18 @@ TEST_CASE("The round trip follows a path grown longer than the resend time, rese
     CHECK(again == 0);
 }
 
+TEST_CASE("A quiet stream's keepalives are answered, so its round trip follows a path that grows "
+          "while it is quiet",
+          "[udp]") {
+    Pair p;
+    REQUIRE(p.open());
+    REQUIRE(p.joiner.ping_ms(p.to_host) == 30);
+    p.net.latency = 100;
+    REQUIRE_FALSE(p.run(1000, [] { return false; }));
+    CHECK(p.joiner.ping_ms(p.to_host) >= 200);
+    CHECK(p.host.ping_ms(p.to_joiner) >= 200);
+}
+
 TEST_CASE("A bulk transfer keeps to its window: a receive buffer read every pump loses nothing",
           "[udp]") {
     Pair p;
@@ -495,7 +507,7 @@ TEST_CASE("A goodbye that is lost is said again to a peer that sends on", "[udp]
     p.host.close(p.to_joiner);
     REQUIRE(p.run(100, [&] { return p.host.state(p.to_joiner) == State::Closed; }));
     CHECK(p.joiner.state(p.to_host) == State::Open);
-    // Its keepalives, one a second, are answered: the second gets it
+    // Its keepalives, one every two seconds, are answered: the second gets it
     REQUIRE(p.run(500, [&] { return p.joiner.state(p.to_host) == State::Closed; }));
     CHECK(p.net.lose_byes == 0);
 

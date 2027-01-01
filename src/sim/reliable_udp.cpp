@@ -116,6 +116,7 @@ enum Type : u8 {
     kDataBundle = 6, ///< serials, acks, u8 count, {u32 seq, u16 len, bytes}...
     kCookie = 7,     ///< the answer to a hello without its cookie: u64 cookie
     kOpenWay = 8,    ///< nothing: it is for the routers between (open_way)
+    kKeepAlive = 9,  ///< serials, acks
 };
 /// Redundant bundling caps: small lockstep frames piggyback recent unacked frames
 /// so a single lost datagram recovers on the next frame instead of waiting for RTO.
@@ -123,8 +124,8 @@ constexpr size_t kBundleMaxSegmentBytes = 256;
 constexpr size_t kBundleMaxRedundant = 2;
 /// Moho's NetSpeeds
 constexpr size_t kPingSamples = 24;
-/// Nothing sent to a peer this long: an acknowledgement, to keep it heard.
-constexpr i64 kKeepAliveMs = 1000;
+/// Moho's mKeepAliveFreqUs
+constexpr i64 kKeepAliveMs = 2000;
 
 void put_u16(std::vector<u8>& out, u16 v) {
     const u32 uv = v;
@@ -179,7 +180,7 @@ struct ReliableUdp::Stream {
     i64 last_heard = 0;
     i64 last_hello = -1;
     std::optional<u64> cookie; ///< the listener's, for the next hello
-    i64 last_sent = 0;
+    i64 last_keepalive = 0;
     // Sending: bytes not yet in a segment, and those unacknowledged
     std::vector<u8> outgoing;
     u32 next_seq = 0;
@@ -386,7 +387,7 @@ void ReliableUdp::send_datagram(Stream& s, const std::vector<u8>& d) {
 
 void ReliableUdp::send_control(Stream& s, u8 type) {
     std::vector<u8> d = header(type, s.tag);
-    if (type == kAck) {
+    if (type == kAck || type == kKeepAlive) {
         s.put_serials(d, now_);
         s.put_acks(d);
     }
@@ -439,7 +440,7 @@ void ReliableUdp::on_datagram(const UdpAddress& from, const std::vector<u8>& d) 
         fresh->peer = from;
         fresh->tag = tag;
         fresh->state = State::Open;
-        fresh->started = fresh->last_heard = fresh->last_sent = now_;
+        fresh->started = fresh->last_heard = fresh->last_keepalive = now_;
         fresh->accepted_pending = true;
         const u32 id = next_id_++;
         send_control(*fresh, kWelcome);
@@ -559,6 +560,12 @@ void ReliableUdp::on_datagram(const UdpAddress& from, const std::vector<u8>& d) 
             acknowledge(get_u16(d, 8), get_u32(d, 10), get_u32(d, 14));
         }
         return;
+    case kKeepAlive:
+        if (d.size() >= 18) {
+            acknowledge(get_u16(d, 8), get_u32(d, 10), get_u32(d, 14));
+            adopt(get_u16(d, 6));
+        }
+        return;
     case kBye: mark_closed(s_id, *s); return;
     default: return;
     }
@@ -594,7 +601,7 @@ void ReliableUdp::flush(Stream& s) {
         }
         send_segment(seq, s.unacked.at(seq));
     }
-    const bool hold = now_ < s.send_by && now_ - s.last_sent < kKeepAliveMs;
+    const bool hold = now_ < s.send_by && now_ - s.last_keepalive < kKeepAliveMs;
     size_t at = 0;
     while (at < s.outgoing.size() && s.next_seq - s.peer_expected < kWindow && s.may_send(now_) &&
            !(hold && s.outgoing.size() - at < kSegmentBytes)) {
@@ -644,13 +651,21 @@ void ReliableUdp::flush(Stream& s) {
         at += n;
     }
     s.outgoing.erase(s.outgoing.begin(), s.outgoing.begin() + static_cast<long>(at));
-    const bool ack_due = s.ack_owed && now_ >= s.send_by;
-    if (!sent && (ack_due || now_ - s.last_sent >= kKeepAliveMs) && s.may_send(now_)) {
-        send_control(s, kAck);
-        sent = true;
+    bool bare_ack = false;
+    if (!sent && s.may_send(now_)) {
+        if (now_ - s.last_keepalive >= kKeepAliveMs) {
+            send_control(s, kKeepAlive);
+            sent = true;
+        } else if (s.ack_owed && now_ >= s.send_by) {
+            send_control(s, kAck);
+            sent = true;
+            bare_ack = true;
+        }
     }
     if (sent) { // what we sent says what we have
-        s.last_sent = now_;
+        if (!bare_ack) {
+            s.last_keepalive = now_;
+        }
         s.ack_owed = false;
         s.send_by = s.outgoing.empty() ? -1 : now_ + kSendDelayMs;
     }
