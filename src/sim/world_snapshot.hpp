@@ -269,6 +269,8 @@ struct EntityRecord {
     bool hide_lifebars = false;
     bool being_upgraded = false; ///< unit state BeingUpgraded
     bool attached = false;       ///< Unit::attached, Moho's mIsBusy
+    bool in_carrier = false;     ///< held by a CARRIER unit
+    bool can_fly = false;        ///< Unit::can_fly
     f32 build_rate = 0;
     EntityId creator_id{};
     f32 mass_produced = 0, energy_produced = 0;   ///< per second, when producing

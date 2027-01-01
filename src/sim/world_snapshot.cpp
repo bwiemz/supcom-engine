@@ -400,6 +400,12 @@ void capture_unit(const Unit& u, EntityRecord& r, SideLists& out) {
     r.hide_lifebars = u.life_bar().hide;
     r.being_upgraded = u.has_unit_state(UnitState::BeingUpgraded);
     r.attached = u.attached();
+    static const CategoryName kCarrier{"CARRIER"};
+    const EntityId holder = u.parent_entity_id() ? u.parent_entity_id() : u.transport_id();
+    const Entity* held_by = holder && u.registry() ? u.registry()->find(holder) : nullptr;
+    r.in_carrier =
+        held_by && held_by->is_unit() && static_cast<const Unit*>(held_by)->has_category(kCarrier);
+    r.can_fly = u.can_fly();
     r.build_rate = u.build_rate();
     r.creator_id = u.creator_id();
     const auto& econ = u.economy();

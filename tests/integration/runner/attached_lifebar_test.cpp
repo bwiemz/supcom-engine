@@ -1,5 +1,6 @@
 // --attached-lifebar-test: the health bar of a unit attached to anything, as Moho's
 // RenderStrategicIcons gates it on mIsBusy and the show_attached_unit_lifebars option.
+// --held-marks-test: RenderStrategicIcons' classify.
 
 #include "integration_tests.hpp"
 #include "intel_probe.hpp"
@@ -10,11 +11,14 @@
 #include "renderer/renderer.hpp"
 #include "sim/entity.hpp"
 #include "sim/sim_state.hpp"
+#include "sim/unit.hpp"
 
 #include <spdlog/spdlog.h>
 
+#include <array>
 #include <cmath>
 #include <optional>
+#include <string>
 
 namespace osc::test {
 
@@ -98,6 +102,121 @@ void test_attached_lifebars(TestContext& ctx) {
     t.check(health_fill_under(f, free_id) && health_fill_under(f, held_id) &&
                 health_fill_under(f, tank_id),
             "option on: all three health bars show");
+}
+
+void test_held_marks(TestContext& ctx) {
+    spdlog::info("=== HELD MARKS TEST: icons and health bars of units a carrier holds ===");
+    Tally t;
+
+    const auto spot = quiet_spot(ctx.sim);
+    if (!spot) {
+        t.check(false, "dry ground 60 from every unit");
+        return;
+    }
+    const f32 sx = spot->x;
+    const f32 sz = spot->z;
+    (void)spawn_unit(ctx, "__osc_hm_czar1", "uaa0310", "ARMY_1", {sx - 15, sz});
+    const sim::EntityId own_id =
+        spawn_unit(ctx, "__osc_hm_own", "uaa0102", "ARMY_1", {sx - 15, sz});
+    const sim::EntityId own_free_id =
+        spawn_unit(ctx, "__osc_hm_own_free", "uaa0102", "ARMY_1", {sx - 15, sz + 40});
+    (void)spawn_unit(ctx, "__osc_hm_czar2", "uaa0310", "ARMY_2", {sx + 25, sz + 40});
+    const sim::EntityId theirs_id =
+        spawn_unit(ctx, "__osc_hm_theirs", "uaa0102", "ARMY_2", {sx + 25, sz + 40});
+    const sim::EntityId theirs_free_id =
+        spawn_unit(ctx, "__osc_hm_theirs_free", "uaa0102", "ARMY_2", {sx + 25, sz});
+    run_lua(ctx, "for _, u in {__osc_hm_own, __osc_hm_theirs, __osc_hm_theirs_free} do\n"
+                 "  u:SetHealth(u, u:GetMaxHealth() * 0.1)\n"
+                 "end\n"
+                 "__osc_hm_czar1:AddUnitToStorage(__osc_hm_own)\n"
+                 "__osc_hm_czar2:AddUnitToStorage(__osc_hm_theirs)\n");
+    tick_for(ctx, 2);
+    for (const sim::EntityId id : {own_id, theirs_id}) {
+        const auto* e = ctx.sim.entity_registry().find(id);
+        if (!e || !static_cast<const sim::Unit*>(e)->attached()) {
+            t.check(false, "the fighters are stored in their carriers");
+            return;
+        }
+    }
+
+    OffscreenShots shots(ctx);
+    if (!shots.ok()) {
+        t.check(false, "renderer init (no Vulkan?)");
+        return;
+    }
+    renderer::Renderer& r = shots.renderer();
+    r.set_player_army(0);
+    r.camera().set_free(false);
+    r.set_attached_lifebars(true);
+
+    const auto at = [&](sim::EntityId id) -> std::optional<std::array<f32, 2>> {
+        const sim::Entity* e = ctx.sim.entity_registry().find(id);
+        return e ? screen_of(r, e->position()) : std::nullopt;
+    };
+    const auto icon_of = [&](const Frame& frame, sim::EntityId id) -> const Quad* {
+        const auto p = at(id);
+        if (!p) {
+            return nullptr;
+        }
+        for (const Quad& q : frame.icons) {
+            if (std::abs(q.x - std::floor((*p)[0])) < 2.0f &&
+                std::abs(q.y - std::floor((*p)[1])) < 2.0f) {
+                return &q;
+            }
+        }
+        return nullptr;
+    };
+    const auto icon_as = [&](const Frame& frame, sim::EntityId id, const std::string& texture) {
+        const auto p = at(id);
+        if (!p) {
+            return false;
+        }
+        for (const Quad& q : frame.icons) {
+            if (q.texture == texture && std::abs(q.x - std::floor((*p)[0])) < 2.0f &&
+                std::abs(q.y - std::floor((*p)[1])) < 2.0f) {
+                return true;
+            }
+        }
+        return false;
+    };
+    const auto health_fill_under = [&](const Frame& frame, sim::EntityId id) {
+        const auto p = at(id);
+        if (!p) {
+            return false;
+        }
+        for (const Quad& q : frame.overlay) {
+            if ((same_colour(q, 1.0f, 0.0f, 0.0f) || same_colour(q, 1.0f, 1.0f, 0.0f)) &&
+                std::abs(q.x - (*p)[0]) < 40.0f && q.y > (*p)[1] - 2.0f && q.y < (*p)[1] + 40.0f) {
+                return true;
+            }
+        }
+        return false;
+    };
+    const auto frame_hovering = [&](sim::EntityId hovered) {
+        r.set_selection_marks(hovered, std::nullopt);
+        shots.recapture();
+        shots.redraw();
+        return drawn(r);
+    };
+
+    (void)shots.shoot(*ctx.sim.terrain(), sx + 5, sz + 20, 400.0f);
+    Frame f = frame_hovering({});
+    const Quad* fighter = icon_of(f, theirs_free_id);
+    t.check(fighter && icon_of(f, own_free_id), "far: the free fighters have their icons");
+    const std::string texture = fighter ? fighter->texture : std::string();
+    t.check(!icon_as(f, own_id, texture), "far: no icon for the fighter in the player's carrier");
+    t.check(!icon_as(f, theirs_id, texture),
+            "far: no icon for the fighter in the other army's carrier");
+
+    (void)shots.shoot(*ctx.sim.terrain(), sx + 5, sz + 20, 110.0f);
+    f = frame_hovering(theirs_free_id);
+    t.check(health_fill_under(f, theirs_free_id),
+            "near: the other army's free fighter, hovered, has its health bar");
+    t.check(!health_fill_under(f, own_id),
+            "near: no health bar for the fighter in the player's carrier");
+    f = frame_hovering(theirs_id);
+    t.check(!health_fill_under(f, theirs_id),
+            "near: no health bar for the fighter in the other army's carrier, hovered");
 }
 
 } // namespace osc::test

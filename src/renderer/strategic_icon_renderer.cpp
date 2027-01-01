@@ -1107,6 +1107,9 @@ void StrategicIconRenderer::collect(const sim::FrameView& view,
     // player's remembered structures gone from it unseen (M215d).
     const auto one = [&](const sim::EntityRecord& entity) {
         if (!entity.is_unit || entity.is_being_built || entity.is_dying) return;
+        if (held_unmarked(entity, !recon_ || recon_->friendly(entity.army))) {
+            return;
+        }
         const Sight sight = recon_ ? recon_->sight(entity) : Sight::Seen;
         if (!shows_icon(sight)) return;
 

@@ -177,6 +177,7 @@ constexpr Mode kModesBefore[] = {
     {"--strategic-icon-test", test_strategic_icons, false},
     {"--economy-overlay-test", test_economy_overlay, false},
     {"--attached-lifebar-test", test_attached_lifebars, false},
+    {"--held-marks-test", test_held_marks, false},
     {"--resource-icon-render-test", test_resource_icon_render, false},
     {"--counter-intel-test", test_counter_intel, false},
     {"--beam-render-test", test_beam_render, false},
@@ -448,6 +449,7 @@ std::string IntegrationModes::usage() const {
               << "  --strategic-icon-test FA's strategic icons\n"
               << "  --economy-overlay-test RenderOverlayEconomy's per-unit readout\n"
               << "  --attached-lifebar-test An attached unit's health bar\n"
+              << "  --held-marks-test  Icons and health bars of units a carrier holds\n"
               << "  --resource-icon-render-test The deposits' icons and their pulsing glow\n"
               << "  --counter-intel-test Cloak, stealth, the water, and maybe-dead structures\n"
               << "  --beam-render-test FA's beams: strips, colours, UV scroll, blends, LOD\n"
