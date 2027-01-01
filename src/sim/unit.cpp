@@ -1284,13 +1284,14 @@ void Unit::tick_weapons(SimContext& ctx) {
 
 void Unit::issue_auto_attack(Weapon& weapon, EntityId target_id, SimContext& ctx) {
     const Entity* target = ctx.registry.find(target_id);
-    if (!ctx.sim || !target || target->destroyed() || destroyed() || dying_) {
+    const ReconBlip* blip = ctx.sim && !target ? ctx.sim->find_blip(target_id) : nullptr;
+    if (!ctx.sim || (!blip && (!target || target->destroyed())) || destroyed() || dying_) {
         return;
     }
     UnitCommand attack;
     attack.type = CommandType::Attack;
     attack.target_id = target_id;
-    attack.target_pos = target->position();
+    attack.target_pos = blip ? blip->position : target->position();
     // The order clears the queue (IssueCommandToSelectedUnits' clear), and with it an attack
     // whose target is dead: that task's end stops the attacker at once (stop_attacker). The
     // weapon's own next look stays as its search set it: its task's return value sets its pending

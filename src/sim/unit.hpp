@@ -1707,6 +1707,12 @@ public:
         return {near_enemies_->looked_at, static_cast<u32>(near_enemies_->ids.size())};
     }
     void gather_near_enemies(const SimState& sim, const EntityRegistry& registry);
+    /// Unit::UpdateBlipsInRange's jamming blips.
+    void jamming_blips_about(const SimState& sim, const EntityRegistry& registry,
+                             std::vector<const ReconBlip*>& out) const;
+    /// CUnitGuardTask::GetBestEnemy.
+    EntityId guard_enemy(const Weapon& weapon, const SimState& sim,
+                         const EntityRegistry& registry) const;
     /// Whether Moho's FindBestEnemy skips `enemy` whatever the weapon.
     bool passes_over(const Unit& enemy, const SimState* sim, const EntityRegistry& registry) const;
     /// A weapon with AutoInitiateAttackCommand picked `target`: the unit
@@ -3281,7 +3287,7 @@ private:
     /// CAiTarget::GetTargetPosGun for an attack's target, while it has one.
     std::optional<Vector3> attack_aim(const UnitCommand& cmd, const SimContext& ctx) const;
     /// The attack task's back-off from a target too close (TaskTick's Starting state).
-    void back_off(UnitCommand& cmd, const Entity& target, SimContext& ctx);
+    void back_off(UnitCommand& cmd, const Vector3& at, SimContext& ctx);
     /// CUnitAttackTargetTask::SetWeaponGoal
     void set_weapon_goal(const Weapon& weapon, f32 x, f32 z, f32 y, SimContext& ctx);
     bool attack_completes(UnitCommand& cmd, bool taken, SimContext& ctx);

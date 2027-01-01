@@ -289,11 +289,23 @@ EntityId attack_order_target(const Unit& owner) {
     if (!order.engaged) {
         return {};
     }
-    return order.target_id;
+    const SimState* sim = order.blip ? owner.sim_state() : nullptr;
+    if (!sim) {
+        return order.target_id;
+    }
+    const ReconBlip* blip = sim->find_blip(order.blip);
+    const Unit* unit = blip ? sim->blip_unit(*blip) : nullptr;
+    return unit ? unit->entity_id() : EntityId();
 }
 
 EntityId attack_order_blip(const Unit& owner) {
     return attack_order_target(owner) ? owner.command_queue().front().blip : EntityId();
+}
+
+Vector3 attack_order_offset(const Unit& owner) {
+    const SimState* sim = owner.sim_state();
+    const ReconBlip* blip = sim ? sim->find_blip(attack_order_blip(owner)) : nullptr;
+    return blip ? blip->jam_offset : Vector3{};
 }
 
 // ReTargetOnMiss (Moho's CAcquireTargetTask): the misses in a row before its first weapon passes
@@ -437,11 +449,38 @@ u32 Weapon::fire_period() const {
     return std::max(static_cast<u32>(std::nearbyint(ticks)), 1u);
 }
 
+const ReconBlip* Weapon::held_blip(const EntityRegistry& registry) const {
+    const SimState* sim = target_blip ? SimState::from_registry(&registry) : nullptr;
+    return sim ? sim->find_blip(target_blip) : nullptr;
+}
+
+Vector3 Weapon::target_offset(const EntityRegistry& registry) const {
+    const ReconBlip* blip = held_blip(registry);
+    return blip ? blip->jam_offset : Vector3{};
+}
+
+bool Weapon::blip_unit_in_sim(const EntityRegistry& registry) const {
+    const Entity* unit = target_entity_id ? registry.find(target_entity_id) : nullptr;
+    return !target_blip || (unit && !unit->destroyed());
+}
+
+bool Weapon::aims_at_blip_place(const EntityRegistry& registry) const {
+    const ReconBlip* blip = held_blip(registry);
+    return blip && (blip->fake || !target_entity_id);
+}
+
 std::optional<Vector3> Weapon::target_point(const EntityRegistry& registry) const {
+    if (const Entity* target = target_entity_id ? registry.find(target_entity_id) : nullptr;
+        target && !target->destroyed()) {
+        const Vector3 off = target_offset(registry);
+        const Vector3& at = target->position();
+        return Vector3{at.x + off.x, at.y + off.y, at.z + off.z};
+    }
+    if (const ReconBlip* blip = held_blip(registry)) {
+        return blip->position;
+    }
     if (target_entity_id) {
-        const Entity* target = registry.find(target_entity_id);
-        if (!target || target->destroyed()) return std::nullopt;
-        return target->position();
+        return std::nullopt;
     }
     if (has_ground_target) return ground_target;
     return std::nullopt;
@@ -463,6 +502,9 @@ bool Weapon::can_fire(const Unit& owner, const EntityRegistry& registry,
         }
     }
     if (!enabled || !has_target() || owner.busy() || owner.is_stunned()) return false;
+    if (!blip_unit_in_sim(registry)) {
+        return false;
+    }
     // Moho's CanFire: an aircraft (Air.CanFly, which every RULEUMT_Air unit
     // has) fires only on the Air layer, landed or not; a unit that unpacks to
     // fire only while Immobile (retail's WeaponUnpackingState sets it).
@@ -517,6 +559,8 @@ bool Weapon::bomb_ready(const Unit& owner, const Vector3& at,
         } else {
             aim = unit.target_point(current_aim_spot());
         }
+        const Vector3 off = target_offset(registry);
+        aim = {aim.x + off.x, aim.y + off.y, aim.z + off.z};
     }
     const std::optional<Vector3> release =
         calc_bomb_drop(owner.velocity(), owner.position(), aim, kGravity);
@@ -576,7 +620,8 @@ void Weapon::fire_step(Unit& owner, EntityRegistry& registry, lua_State* L, cons
         }
         const Entity* target = cached_target;
         // CFireWeaponTask fires only at a target CAiTarget::HasTarget takes.
-        if (!target || !can_attack(*target, sim) || !target_alive(*target, sim)) {
+        if (!target || target->destroyed() || !can_attack(*target, sim) ||
+            !target_alive(*target, sim)) {
             return;
         }
     }
@@ -657,16 +702,21 @@ void Weapon::acquire_step(Unit& owner, EntityRegistry& registry, lua_State* L, c
     }
     // A target that is gone keeps its slot until the weapon next looks: Moho's weak pointer, an
     // entity target holding no entity. Nothing set it, so its script hears nothing of it.
-    if (target_entity_id) {
+    if (target_blip && sim && !sim->find_blip(target_blip)) {
+        target_entity_id = EntityId();
+        target_blip = EntityId();
+        target_held = true;
+        blip_lane_mark = target_mark();
+        cached_target_id = EntityId{};
+        cached_target = nullptr;
+    } else if (target_entity_id) {
         if (target_entity_id != cached_target_id) {
             cached_target_id = target_entity_id;
             cached_target = registry.find(cached_target_id);
         }
-        if (!cached_target || cached_target->destroyed() ||
-            (target_blip && sim && !sim->find_blip(target_blip))) {
+        if (!cached_target || cached_target->destroyed()) {
             target_entity_id = EntityId();
-            target_blip = EntityId();
-            target_held = true;
+            target_held = !target_blip;
             blip_lane_mark = target_mark();
             cached_target_id = EntityId{};
             cached_target = nullptr;
@@ -703,9 +753,13 @@ void Weapon::fire_at_order(Unit& owner, EntityRegistry& registry, lua_State* L,
         return;
     }
     if (!overcharge) {
+        if (const Entity* target = target_entity_id ? registry.find(target_entity_id) : nullptr;
+            target_blip && (!target || target->destroyed()) && held_blip(registry)) {
+            target_entity_id = EntityId();
+        }
         if (const std::optional<Vector3> at = target_point(registry)) {
             last_order_point = at;
-        } else if (target_entity_id) {
+        } else if (target_entity_id || target_blip) {
             target_entity_id = EntityId();
             target_blip = EntityId();
             target_held = true;
@@ -737,8 +791,8 @@ void Weapon::fire_launch(Unit& owner, EntityId target_id, EntityId blip,
     } else {
         const Entity* target = target_id ? registry.find(target_id) : nullptr;
         const bool gone = !target || target->destroyed();
-        set_target_entity(gone ? EntityId() : target_id, gone ? EntityId() : blip);
-        target_held = gone;
+        set_target_entity(gone ? EntityId() : target_id, blip);
+        target_held = gone && !blip;
     }
     last_order_point = target_point(registry);
     if (!(target_mark() == previous)) {
@@ -758,7 +812,7 @@ void Weapon::fire_launch(Unit& owner, EntityId target_id, EntityId blip,
 }
 
 void Weapon::fire_direct(Unit& owner, EntityRegistry& registry, lua_State* L, const SimState* sim) {
-    if (!has_target() || fire_clock > 0 || ground_fire_barred()) {
+    if (!has_target() || !blip_unit_in_sim(registry) || fire_clock > 0 || ground_fire_barred()) {
         return;
     }
     const std::optional<Vector3> at = target_point(registry);
@@ -922,7 +976,7 @@ bool Weapon::report_target_change(const Unit& owner, lua_State* L, const TargetM
     }
     // Moho's UnitWeapon::SetTarget tells its script of a target only after none, and of none
     // only after a target: of one target after another, a held one among them, it hears nothing.
-    const bool had = previous.entity || previous.ground || previous.held;
+    const bool had = previous.entity || previous.ground || previous.held || previous.blip;
     const bool has = has_target() || target_held;
     if (had && !has) {
         // Moho's OnHaltFire: a manual weapon whose order went must not fire on.
@@ -1022,13 +1076,15 @@ bool Weapon::can_attack(const Entity& target, const SimState* sim, SimRandom* rn
            !restrict_disallow.matches(categories);
 }
 
-bool Weapon::can_target(const Unit& owner, const Entity& target, const SimState* sim,
-                        bool ordered) const {
+bool Weapon::can_target(const Unit& owner, const Entity& target, const SimState* sim, bool ordered,
+                        const Vector3& offset) const {
     if (!can_pick(owner, target, sim, ordered)) {
         return false;
     }
-    const f32 dx = target.position().x - owner.position().x;
-    const f32 dz = target.position().z - owner.position().z;
+    const Vector3 at{target.position().x + offset.x, target.position().y + offset.y,
+                     target.position().z + offset.z};
+    const f32 dx = at.x - owner.position().x;
+    const f32 dz = at.z - owner.position().z;
     const f32 dist2 = dx * dx + dz * dz;
     const f32 reach = max_range * std::max(1.0f, tracking_radius);
     if (dist2 > reach * reach || dist2 < min_range * min_range) {
@@ -1037,11 +1093,12 @@ bool Weapon::can_target(const Unit& owner, const Entity& target, const SimState*
     // Only targets within the arc about the unit's facing; a mobile unit's
     // slaved weapon may hold one outside it, which its hull turns to (Moho's
     // FindBestEnemy keeps NoSolution candidates for it).
-    if (!(slaved_to_body && owner.is_mobile()) && !in_heading_arc(owner, target.position()))
+    if (!(slaved_to_body && owner.is_mobile()) && !in_heading_arc(owner, at)) {
         return false;
-    if (max_height_diff > 0 &&
-        std::fabs(target.position().y - owner.position().y) > max_height_diff)
+    }
+    if (max_height_diff > 0 && std::fabs(at.y - owner.position().y) > max_height_diff) {
         return false;
+    }
     return true;
 }
 
@@ -1100,34 +1157,68 @@ bool Weapon::passes_enemy_filters(const Unit& owner, const Unit& enemy, const Si
     return !owner.passes_over(enemy, sim, registry);
 }
 
+EntityId EnemyPick::key() const {
+    if (blip) {
+        return blip->id;
+    }
+    return unit ? unit->entity_id() : EntityId();
+}
+
 Entity* Weapon::find_best_enemy(const Unit& owner, const std::vector<Entity*>& candidates,
                                 f32 range, bool use_3d, const SimState* sim,
                                 const EntityRegistry& registry, bool may_target_checked) const {
-    return find_best_enemy_impl(owner, candidates, range, use_3d, sim, registry, may_target_checked,
-                                /*filters_checked=*/false, target_entity_id);
+    return find_best_enemy_impl(owner, candidates, {}, range, use_3d, sim, registry,
+                                may_target_checked, /*filters_checked=*/false, target_key())
+        .unit;
 }
 
 Entity* Weapon::find_best_enemy_filtered(const Unit& owner, const std::vector<Entity*>& candidates,
                                          f32 range, bool use_3d, const SimState* sim,
                                          const EntityRegistry& registry) const {
-    return find_best_enemy_impl(owner, candidates, range, use_3d, sim, registry,
-                                /*may_target_checked=*/true, /*filters_checked=*/true,
-                                target_entity_id);
+    return find_best_enemy_impl(owner, candidates, {}, range, use_3d, sim, registry,
+                                /*may_target_checked=*/true, /*filters_checked=*/true, target_key())
+        .unit;
 }
 
-Entity* Weapon::find_best_enemy_impl(const Unit& owner, const std::vector<Entity*>& candidates,
-                                     f32 range, bool use_3d, const SimState* sim,
-                                     const EntityRegistry& registry, bool may_target_checked,
-                                     bool filters_checked, EntityId current_id) const {
-    if (owner.army() < 0) {
-        return nullptr;
+EnemyPick Weapon::find_best_enemy_or_blip(const Unit& owner, const std::vector<Entity*>& candidates,
+                                          const std::vector<const ReconBlip*>& blips, f32 range,
+                                          bool use_3d, const SimState* sim,
+                                          const EntityRegistry& registry) const {
+    return find_best_enemy_impl(owner, candidates, blips, range, use_3d, sim, registry,
+                                /*may_target_checked=*/true, /*filters_checked=*/true,
+                                target_key());
+}
+
+bool Weapon::can_attack_blip(const ReconBlip& blip, const Unit& source) const {
+    if (ignore_if_disabled && !enabled) {
+        return false;
     }
+    LayerField layer;
+    layer.set(static_cast<UnitLayer>(blip.layer));
+    if (fire_target_layer_caps != 0xFF && !(layer.bit() & fire_target_layer_caps)) {
+        return false;
+    }
+    const CategoryBits& bits = source.category_bits();
+    return (restrict_only_allow.empty() || restrict_only_allow.matches(bits)) &&
+           !restrict_disallow.matches(bits);
+}
+
+EnemyPick Weapon::find_best_enemy_impl(const Unit& owner, const std::vector<Entity*>& candidates,
+                                       const std::vector<const ReconBlip*>& blips, f32 range,
+                                       bool use_3d, const SimState* sim,
+                                       const EntityRegistry& registry, bool may_target_checked,
+                                       bool filters_checked, EntityId current_key) const {
+    if (owner.army() < 0) {
+        return {};
+    }
+    static const CategoryName kBenign{"BENIGN"};
+    const auto army = static_cast<u32>(owner.army());
     const Vector3 at = owner.position();
     const Vector3 forward = aim_bone >= 0 ? owner.bone_world_forward(aim_bone)
                                           : quat_rotate(owner.orientation(), Vector3{0, 0, 1});
-    const Entity* current = current_id ? registry.find(current_id) : nullptr;
     constexpr u32 kNoCategory = 9999;
-    Entity* best = nullptr;
+    EnemyPick best;
+    EntityId best_key;
     f32 best_distance = std::numeric_limits<f32>::infinity();
     Solution best_solution = Solution::OutsideMaxRange;
     u32 best_category = kNoCategory;
@@ -1135,12 +1226,106 @@ Entity* Weapon::find_best_enemy_impl(const Unit& owner, const std::vector<Entity
         sim && sim->terrain() && sim->con_vars().weapon_terrain_blockage_test
             ? &sim->terrain()->heightmap()
             : nullptr;
+    const auto weigh = [&](const EnemyPick& candidate, EntityId key, const Vector3& pos, f32 dist2,
+                           f32 dx, f32 dz, const CategoryBits& categories, bool seen) {
+        const Solution status = solution_status(owner, pos, dist2);
+        if ((status == Solution::InsideMinRange || status == Solution::NoSolution) &&
+            !(owner.is_mobile() && (auto_initiate_attack_command || slaved_to_body))) {
+            return;
+        }
+        if (owner.need_unpack() && status != Solution::Available) {
+            return;
+        }
+        f32 used = dist2;
+        if (use_3d) {
+            Vector3 to{dx, at.y - pos.y, dz};
+            const f32 length = std::sqrt(to.x * to.x + to.y * to.y + to.z * to.z);
+            to = length > 0.0f ? Vector3{to.x / length, to.y / length, to.z / length} : Vector3{};
+            used = to.y * forward.y + to.z * forward.z + to.x * forward.x;
+        }
+        if (status != Solution::Available && !auto_initiate_attack_command) {
+            used = use_3d ? used + 4.0f : used * 4.0f;
+        }
+        u32 closest_seen = kNoCategory;
+        // The priorities' pick, on copies until the terrain has had its say.
+        EntityId pick = best_key;
+        f32 pick_distance = best_distance;
+        Solution pick_solution = best_solution;
+        u32 pick_category = best_category;
+        bool taken = false;
+        for (u32 i = 0; i < target_priorities.size(); ++i) {
+            if (i > pick_category || (status > pick_solution && pick)) {
+                break;
+            }
+            if (!target_priorities[i].matches(categories)) {
+                continue;
+            }
+            if (seen) {
+                closest_seen = i;
+            }
+            bool take = false;
+            if (pick_category > closest_seen) {
+                take = true;
+            } else if (current_key) {
+                take = !(current_key == pick || (!(pick_distance > used) && current_key != key));
+            } else {
+                take = pick_distance > used;
+            }
+            if (take) {
+                pick_distance = used;
+                pick = key;
+                pick_solution = status;
+                pick_category = closest_seen;
+                taken = true;
+            }
+        }
+        if (!taken || (blockage && ground_hides(owner, pos, ballistic_arc, *blockage))) {
+            return;
+        }
+        best = candidate;
+        best_key = pick;
+        best_distance = pick_distance;
+        best_solution = pick_solution;
+        best_category = pick_category;
+    };
     // Every test before the priorities below is a filter, with no effect on the others: the
     // cheap ones go first (the army's knowledge is two lookups, after the allies are left out),
     // and the terrain's line of fire (Moho's AI_TestForTerrainBlockage, up to four ray casts)
     // last, asked only of a candidate the priorities would take. One they wouldn't take changes
     // nothing whether or not the ground hides it, so the pick is the same.
-    for (Entity* e : candidates) {
+    size_t next_unit = 0;
+    size_t next_blip = 0;
+    while (next_unit < candidates.size() || next_blip < blips.size()) {
+        Entity* e = next_unit < candidates.size() ? candidates[next_unit] : nullptr;
+        const bool unit_first =
+            next_unit < candidates.size() &&
+            (next_blip >= blips.size() || !e || !(blips[next_blip]->source < e->entity_id()));
+        if (!unit_first) {
+            const ReconBlip& blip = *blips[next_blip++];
+            const Unit* source = sim ? sim->blip_unit(blip) : nullptr;
+            if (!source || blip.destroyed) {
+                continue;
+            }
+            const Vector3& pos = blip.position;
+            const f32 dx = at.x - pos.x;
+            const f32 dz = at.z - pos.z;
+            const f32 dist2 = dx * dx + dz * dz;
+            if (dist2 > range * range || !sim->is_enemy(owner.army(), blip.army) ||
+                source->has_category(kBenign) || blacklisted(blip.id) ||
+                !can_attack_blip(blip, *source)) {
+                continue;
+            }
+            if (blip.layer != static_cast<u8>(UnitLayer::Air) && sim->has_playable_rect() &&
+                (pos.x < sim->playable_x0() || pos.x > sim->playable_x1() ||
+                 pos.z < sim->playable_z0() || pos.z > sim->playable_z1())) {
+                continue;
+            }
+            const bool seen =
+                army < ReconBlip::kArmies && (blip.flags[army] & SimState::kReconLOSEver) != 0;
+            weigh({nullptr, &blip}, blip.id, pos, dist2, dx, dz, source->category_bits(), seen);
+            continue;
+        }
+        ++next_unit;
         if (!e || e->destroyed() || !e->is_unit()) {
             continue;
         }
@@ -1162,66 +1347,8 @@ Entity* Weapon::find_best_enemy_impl(const Unit& owner, const std::vector<Entity
                 continue;
             }
         }
-        const Solution status = solution_status(owner, pos, dist2);
-        if ((status == Solution::InsideMinRange || status == Solution::NoSolution) &&
-            !(owner.is_mobile() && (auto_initiate_attack_command || slaved_to_body))) {
-            continue;
-        }
-        if (owner.need_unpack() && status != Solution::Available) {
-            continue;
-        }
-        f32 used = dist2;
-        if (use_3d) {
-            Vector3 to{dx, at.y - pos.y, dz};
-            const f32 length = std::sqrt(to.x * to.x + to.y * to.y + to.z * to.z);
-            to = length > 0.0f ? Vector3{to.x / length, to.y / length, to.z / length} : Vector3{};
-            used = to.y * forward.y + to.z * forward.z + to.x * forward.x;
-        }
-        if (status != Solution::Available && !auto_initiate_attack_command) {
-            used = use_3d ? used + 4.0f : used * 4.0f;
-        }
-        const bool seen = !sim || sim->los_ever(enemy, static_cast<u32>(owner.army()));
-        const CategoryBits& categories = enemy.category_bits();
-        u32 closest_seen = kNoCategory;
-        // The priorities' pick, on copies until the terrain has had its say.
-        Entity* pick = best;
-        f32 pick_distance = best_distance;
-        Solution pick_solution = best_solution;
-        u32 pick_category = best_category;
-        bool taken = false;
-        for (u32 i = 0; i < target_priorities.size(); ++i) {
-            if (i > pick_category || (status > pick_solution && pick)) {
-                break;
-            }
-            if (!target_priorities[i].matches(categories)) {
-                continue;
-            }
-            if (seen) {
-                closest_seen = i;
-            }
-            bool take = false;
-            if (pick_category > closest_seen) {
-                take = true;
-            } else if (current) {
-                take = !(current == pick || (!(pick_distance > used) && current != e));
-            } else {
-                take = pick_distance > used;
-            }
-            if (take) {
-                pick_distance = used;
-                pick = e;
-                pick_solution = status;
-                pick_category = closest_seen;
-                taken = true;
-            }
-        }
-        if (!taken || (blockage && ground_hides(owner, pos, ballistic_arc, *blockage))) {
-            continue;
-        }
-        best = pick;
-        best_distance = pick_distance;
-        best_solution = pick_solution;
-        best_category = pick_category;
+        const bool seen = !sim || sim->los_ever(enemy, army);
+        weigh({e, nullptr}, e->entity_id(), pos, dist2, dx, dz, enemy.category_bits(), seen);
     }
     return best;
 }
@@ -1291,8 +1418,8 @@ void Weapon::update_targeting(Unit& owner, EntityRegistry& registry, const SimSt
     // it, whatever the priorities say.
     if (ordered && !passing_over) {
         const Entity* target = registry.find(ordered);
-        if (target &&
-            (flier ? can_pick(owner, *target, sim, true) : can_target(owner, *target, sim, true))) {
+        if (target && (flier ? can_pick(owner, *target, sim, true)
+                             : can_target(owner, *target, sim, true, attack_order_offset(owner)))) {
             if (ordered != target_entity_id || ordered_blip != target_blip) {
                 set_target_entity(ordered, ordered_blip);
             }
@@ -1324,7 +1451,7 @@ void Weapon::update_targeting(Unit& owner, EntityRegistry& registry, const SimSt
     const EntityId had_blip = target_blip;
     if (target_entity_id) {
         const Entity& target = *registry.find(target_entity_id);
-        if (!can_target(owner, target, sim) ||
+        if (!can_target(owner, target, sim, false, target_offset(registry)) ||
             (always_recheck_target && !known_to_army(owner, target, sim))) {
             target_entity_id = EntityId();
             target_blip = EntityId();
@@ -1363,7 +1490,7 @@ void Weapon::update_targeting(Unit& owner, EntityRegistry& registry, const SimSt
                 if (entry.weapon == this && entry.has_target_scan && !entry.is_projectile_scan &&
                     (!entry.needs_pose_epoch ||
                      owner.owner_pose_epoch() == plan->snapshot_pose_epoch) &&
-                    entry.assumed_current_target == target_entity_id &&
+                    entry.assumed_current_target == target_key() &&
                     entry.query_digest == query_digest()) {
                     best_id = entry.best_id;
                     used_speculative = true;
@@ -1386,12 +1513,16 @@ void Weapon::update_targeting(Unit& owner, EntityRegistry& registry, const SimSt
             registry.units_in_radius_for_armies_into(owner.position().x, owner.position().z, reach,
                                                      enemy_mask, /*include_overflow=*/true,
                                                      candidates, keep);
-            if (const Entity* best = find_best_enemy_impl(
-                    owner, candidates, reach, turreted || slaved_to_body, sim, registry,
-                    /*may_target_checked=*/true,
-                    /*filters_checked=*/true, target_blip ? EntityId() : target_entity_id)) {
-                best_id = best->entity_id();
+            thread_local std::vector<const ReconBlip*> jammed;
+            jammed.clear();
+            if (sim) {
+                owner.jamming_blips_about(*sim, registry, jammed);
             }
+            best_id = find_best_enemy_impl(owner, candidates, jammed, reach,
+                                           turreted || slaved_to_body, sim, registry,
+                                           /*may_target_checked=*/true,
+                                           /*filters_checked=*/true, target_key())
+                          .key();
         }
     }
     if (!best_id) {
@@ -1419,19 +1550,25 @@ void Weapon::update_targeting(Unit& owner, EntityRegistry& registry, const SimSt
     }
     // Moho's CAiTarget::UpdateTarget picks a target point on what it found before SetTarget,
     // which keeps the target it had or picks the aim's anew.
-    const auto& found = static_cast<const Unit&>(*registry.find(best_id));
-    (void)found.pick_target_point(registry.sim_random());
+    const ReconBlip* best_blip = sim ? sim->find_blip(best_id) : nullptr;
+    const Unit* found =
+        best_blip ? sim->blip_unit(*best_blip) : static_cast<const Unit*>(registry.find(best_id));
+    if (found) {
+        (void)found->pick_target_point(registry.sim_random());
+    }
     // An idle aircraft's weapon with AutoInitiateAttackCommand makes the enemy it found its unit's
     // attack order, whether or not it had it already: Moho's CAcquireTargetTask::Execute (Steam
     // 0x5DF7E0) issues the order after each such search while CheckAutoInitiate passes. So a
     // weapon that kept its pick through a move attacks it once the move ends.
     if (auto_initiate_attack_command && owner.is_mobile() && owner.auto_initiate_allowed(registry))
         owner.request_auto_attack(best_id);
-    if (best_id == target_entity_id && !target_blip) {
+    const EntityId unit_id = best_blip ? (found ? found->entity_id() : EntityId()) : best_id;
+    const EntityId blip_id = best_blip ? best_id : EntityId();
+    if (unit_id == target_entity_id && blip_id == target_blip) {
         return;
     }
-    target_entity_id = best_id;
-    target_blip = EntityId();
+    target_entity_id = unit_id;
+    target_blip = blip_id;
     retarget_misses = 0;
     target_held = false;
     has_ground_target = false;
@@ -1461,6 +1598,7 @@ size_t Weapon::speculate_unit_targets(const Unit& owner, const EntityRegistry& r
     const map::Terrain* terrain = sim ? sim->terrain() : nullptr;
     const bool flier = owner.layer_enum() == UnitLayer::Air;
     const EntityId ordered = attack_order_target(owner);
+    const Vector3 ordered_offset = attack_order_offset(owner);
     const bool owner_attacking = owner.attacking();
     const bool owner_unpack = owner.need_unpack();
     const bool owner_moved = owner.moved_last_tick();
@@ -1548,8 +1686,9 @@ size_t Weapon::speculate_unit_targets(const Unit& owner, const EntityRegistry& r
                 }
                 if (!skip_unit_scan && ordered && !passing_over) {
                     const Entity* target = registry.find(ordered);
-                    if (target && (flier ? w.can_pick(owner, *target, sim, true)
-                                         : w.can_target(owner, *target, sim, true))) {
+                    if (target &&
+                        (flier ? w.can_pick(owner, *target, sim, true)
+                               : w.can_target(owner, *target, sim, true, ordered_offset))) {
                         skip_unit_scan = true;
                     }
                 }
@@ -1559,15 +1698,18 @@ size_t Weapon::speculate_unit_targets(const Unit& owner, const EntityRegistry& r
                     skip_unit_scan = true;
                 }
                 EntityId assumed_current = w.target_entity_id;
+                EntityId assumed_blip = w.held_blip(registry) ? w.target_blip : EntityId();
                 if (!skip_unit_scan) {
                     if (assumed_current) {
                         const Entity* target = registry.find(assumed_current);
                         if (!target || target->destroyed()) {
                             assumed_current = EntityId();
-                        } else if (!w.can_target(owner, *target, sim) ||
+                        } else if (!w.can_target(owner, *target, sim, false,
+                                                 w.target_offset(registry)) ||
                                    (w.always_recheck_target &&
                                     !known_to_army(owner, *target, sim))) {
                             assumed_current = EntityId();
+                            assumed_blip = EntityId();
                         } else if (!w.always_recheck_target) {
                             skip_unit_scan = true;
                         }
@@ -1591,15 +1733,18 @@ size_t Weapon::speculate_unit_targets(const Unit& owner, const EntityRegistry& r
                     registry.units_in_radius_for_armies_into(
                         owner.position().x, owner.position().z, reach, enemy_mask,
                         /*include_overflow=*/true, candidates, keep);
-                    EntityId best_id{};
-                    if (const Entity* best = w.find_best_enemy_impl(
-                            owner, candidates, reach, w.turreted || w.slaved_to_body, sim, registry,
-                            /*may_target_checked=*/true, /*filters_checked=*/true,
-                            w.target_blip ? EntityId() : assumed_current)) {
-                        best_id = best->entity_id();
+                    thread_local std::vector<const ReconBlip*> jammed;
+                    jammed.clear();
+                    if (sim) {
+                        owner.jamming_blips_about(*sim, registry, jammed);
                     }
-                    rec.assumed_current_target = assumed_current;
-                    rec.best_id = best_id;
+                    const EntityId current_key = assumed_blip ? assumed_blip : assumed_current;
+                    rec.assumed_current_target = current_key;
+                    rec.best_id = w.find_best_enemy_impl(owner, candidates, jammed, reach,
+                                                         w.turreted || w.slaved_to_body, sim,
+                                                         registry, /*may_target_checked=*/true,
+                                                         /*filters_checked=*/true, current_key)
+                                      .key();
                     rec.has_target_scan = true;
                     rec.is_projectile_scan = false;
                     rec.needs_pose_epoch = w.heading_arc_range < 180.0f;
@@ -1830,8 +1975,10 @@ void Weapon::update_aim(Unit& owner, EntityRegistry& registry) {
 void Weapon::update_aim_impl(Unit& owner, const Entity* target) {
     if (!owner.has_aim_manipulator()) return;
 
-    const bool aiming = (target && target_alive(*target, nullptr)) || has_ground_target;
-    const bool lost = !aiming && (target_entity_id || target_held);
+    const EntityRegistry* registry = owner.registry();
+    const bool aiming = (target && target_alive(*target, nullptr)) || has_ground_target ||
+                        (!target_entity_id && registry && held_blip(*registry));
+    const bool lost = !aiming && (target_entity_id || target_blip || target_held);
 
     // Refresh versioned inline aim manipulator cache on manipulator list changes.
     const u32 mver = owner.manipulator_version();
@@ -1904,19 +2051,23 @@ void Weapon::aim(AimManipulator& controller, const Unit& owner) {
 }
 
 bool Weapon::try_fire(Unit& owner, EntityRegistry& registry, lua_State* L, const SimState* sim) {
-    // At a unit, or at its ground target.
     auto* target = target_entity_id ? registry.find(target_entity_id) : nullptr;
     const bool ordered = target_entity_id == attack_order_target(owner);
     if (target_entity_id &&
-        (!target || is_gone(*target) || (!ordered && !is_weapon_targetable(owner, *target, sim)) ||
+        (!target || target->destroyed() || !target_alive(*target, sim) ||
+         (!ordered && !is_weapon_targetable(owner, *target, sim)) ||
          (fire_target_layer_caps != 0xFF && target->is_unit() &&
           !(static_cast<Unit*>(target)->layer_bit() & fire_target_layer_caps)))) {
         target_entity_id = EntityId();
         target_blip = EntityId();
         return false;
     }
-    if (!target && !has_ground_target) return false;
-    const Vector3 at = target ? target->position() : ground_target;
+    const std::optional<Vector3> place = target ? std::nullopt : blip_place_point(registry);
+    if (!target && !has_ground_target && !place) {
+        return false;
+    }
+    const Vector3 at =
+        target ? *target_point(registry) : (has_ground_target ? ground_target : *place);
 
     // A bomb only at its release point (bomb_ready); a winged auto-attacker
     // only under way.
@@ -1967,8 +2118,24 @@ std::optional<f32> Weapon::firing_pitch(f32 dist, f32 rise, f32 speed) const {
 }
 
 Vector3 Weapon::point_on(const Entity& target) const {
-    return target.is_unit() ? static_cast<const Unit&>(target).target_point(current_aim_spot())
-                            : collision_centre(target);
+    const Vector3 at = target.is_unit()
+                           ? static_cast<const Unit&>(target).target_point(current_aim_spot())
+                           : collision_centre(target);
+    const EntityRegistry* registry = target.registry();
+    if (!registry || target.entity_id() != target_entity_id) {
+        return at;
+    }
+    const Vector3 off = target_offset(*registry);
+    return {at.x + off.x, at.y + off.y, at.z + off.z};
+}
+
+std::optional<Vector3> Weapon::blip_place_point(const EntityRegistry& registry) const {
+    const ReconBlip* blip = target_entity_id ? nullptr : held_blip(registry);
+    const SimState* sim = blip ? SimState::from_registry(&registry) : nullptr;
+    if (!sim) {
+        return std::nullopt;
+    }
+    return sim->blip_target_point(*blip, current_aim_spot());
 }
 
 Vector3 Weapon::target_velocity(const Entity& target) const {
@@ -2032,6 +2199,11 @@ Vector3 Weapon::aim_direction(const Unit& owner, const Entity* target, const Vec
         const Lead aimed = lead(*target, from, muzzle_forward);
         return way(from, aimed.at, aimed.speed);
     }
+    if (const EntityRegistry* registry = owner.registry(); registry && !has_ground_target) {
+        if (const std::optional<Vector3> at = blip_place_point(*registry)) {
+            return way(from, *at, muzzle_speed_at(flat_distance(from, *at), nullptr));
+        }
+    }
     if (!has_ground_target) {
         return kNoDirection;
     }
@@ -2049,10 +2221,13 @@ Projectile* Weapon::launch(Unit& owner, const Vector3& spawn_pos, const Entity* 
     // leads), its ground target, where a manual weapon's last order sent it,
     // or along the owner's facing to its reach with none.
     Vector3 aim;
+    const std::optional<Vector3> place = target ? std::nullopt : blip_place_point(registry);
     if (target) {
         aim = aim_point(*target, owner, spawn_pos, muzzle_dir.value_or(owner_facing(owner)));
     } else if (has_ground_target) {
         aim = ground_target;
+    } else if (place) {
+        aim = *place;
     } else if (manual_fire && last_order_point) {
         aim = *last_order_point;
     } else {
@@ -2140,7 +2315,9 @@ Projectile* Weapon::launch(Unit& owner, const Vector3& spawn_pos, const Entity* 
     proj->set_position(spawn_pos);
     proj->set_army(owner.army());
     proj->velocity = vel;
-    proj->target_entity_id = (need_compute_bomb_drop || !target) ? EntityId() : target->entity_id();
+    proj->target_entity_id = (need_compute_bomb_drop || !target || aims_at_blip_place(registry))
+                                 ? EntityId()
+                                 : target->entity_id();
     // It homes on the point its weapon aimed at (Moho copies the target in).
     proj->target_point = proj->target_entity_id ? current_aim_spot() : -1;
     proj->target_position = aim;
@@ -2148,7 +2325,7 @@ Projectile* Weapon::launch(Unit& owner, const Vector3& spawn_pos, const Entity* 
     // point. Fired along its facing with none, it has no target (Moho's
     // weapon target is None then), which a homing shot can't fly with.
     proj->has_target_position =
-        target != nullptr || has_ground_target || (manual_fire && last_order_point);
+        target != nullptr || has_ground_target || place || (manual_fire && last_order_point);
     proj->launcher_id = owner.entity_id();
     // Moho's PROJ_Create takes the weapon's IgnoresAlly (Steam's exe 0x006DD26C)
     proj->ignores_ally = ignores_ally;
@@ -2196,8 +2373,11 @@ Projectile* Weapon::launch(Unit& owner, const Vector3& spawn_pos, const Entity* 
         Vector3 at = unscattered;
         const f32 ahead = owner.air_combat_rules().predict_ahead_for_bomb_drop;
         if (ahead > 0.0f && target && target->is_unit() &&
-            static_cast<const Unit*>(target)->is_mobile())
+            static_cast<const Unit*>(target)->is_mobile()) {
+            const Vector3 off = target_offset(registry);
             at = predict_ahead(*target, ahead);
+            at = {at.x + off.x, at.y + off.y, at.z + off.z};
+        }
         const Vector3& v = owner.velocity();
         const f32 speed = std::sqrt(v.x * v.x + v.y * v.y + v.z * v.z);
         const f32 ax = at.x - owner.position().x;

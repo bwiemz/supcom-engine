@@ -2431,6 +2431,53 @@ EntityId SimState::blip_target(EntityId id) const {
     return blip && !blip->fake && entity_registry_.find(blip->source) ? blip->source : id;
 }
 
+const Unit* SimState::blip_unit(const ReconBlip& blip) const {
+    const Entity* e = entity_registry_.find(blip.source);
+    return e && e->is_unit() ? static_cast<const Unit*>(e) : nullptr;
+}
+
+Vector3 SimState::blip_target_point(const ReconBlip& blip, i32 target_point) const {
+    if (const Unit* unit = blip_unit(blip)) {
+        const Vector3 at = unit->target_point(target_point);
+        return {at.x + blip.jam_offset.x, at.y + blip.jam_offset.y, at.z + blip.jam_offset.z};
+    }
+    Vector3 anchor;
+    f32 lift = 0.0f;
+    if (lua_State* L = L_) {
+        const int top = lua_gettop(L);
+        if (blueprints::push_blueprint(L, blip.blueprint_id)) {
+            const int bp = lua_gettop(L);
+            const auto number = [L, bp](const char* key, f32 fallback) {
+                lua_pushstring(L, key);
+                lua_rawget(L, bp);
+                const f32 v = lua_type(L, -1) == LUA_TNUMBER ? static_cast<f32>(lua_tonumber(L, -1))
+                                                             : fallback;
+                lua_pop(L, 1);
+                return v;
+            };
+            lift = number("CollisionOffsetY", 0.0f) + number("SizeY", 1.0f) * 0.5f;
+            anchor = quat_rotate(blip.orientation, {number("CollisionOffsetX", 0.0f), lift,
+                                                    number("CollisionOffsetZ", 0.0f)});
+        }
+        lua_settop(L, top);
+    }
+    // Its root, Entity::GetBoneWorldTransform(-1), is lifted already: the lift counts twice
+    return {blip.position.x + anchor.x, blip.position.y + anchor.y + lift,
+            blip.position.z + anchor.z};
+}
+
+void SimState::jamming_blips(const Unit& unit, u32 army, std::vector<const ReconBlip*>& out) const {
+    if (army >= ReconBlip::kArmies || !jams(unit)) {
+        return;
+    }
+    for (const EntityId id : unit.recon_blips()) {
+        const ReconBlip* blip = find_blip(id);
+        if (blip && blip->used_by(army) && (blip->flags[army] & kReconKnownFake) == 0) {
+            out.push_back(blip);
+        }
+    }
+}
+
 void SimState::aim_at_blip(UnitCommand& command) const {
     const ReconBlip* blip = find_blip(command.target_id);
     if (!blip) {

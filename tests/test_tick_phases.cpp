@@ -47,6 +47,7 @@ extern "C" {
 #include <cmath>
 #include <memory>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -4258,6 +4259,220 @@ struct Launches : Phases {
 
 } // namespace
 
+TEST_CASE("A weapon holding a blip aims at its unit's target point until the unit leaves the sim "
+          "at the end of the tick it is destroyed in, then at the blip's place lifted",
+          "[tick-phases][recon][blip][weapons]") {
+    Recon w(2);
+    w.eye("eye", 0, 100.0f, 100.0f, "Radar", 80.0f);
+    Unit& a = w.make("a", "tank", 1, 95.0f, 100.0f);
+    REQUIRE(w.run("gun = {}"));
+    Weapon& gun = w.arm(a, "gun");
+    lua_State* L = w.state.raw();
+    lua_getglobal(L, "gun");
+    lua_pushstring(L, "_c_object");
+    lua_pushlightuserdata(L, &gun);
+    lua_rawset(L, -3);
+    lua_settop(L, 0);
+    Unit& site = w.make("site", "block", 2, 110.0f, 100.0f);
+    const osc::sim::EntityId site_id = site.entity_id();
+    w.tick_to(4);
+    const osc::sim::ReconBlip* blip = w.sim.blip_of(site, 0);
+    REQUIRE(blip);
+    const osc::sim::EntityId blip_id = blip->id;
+    gun.set_target_entity(site_id, blip_id);
+    gun.target_check_clock = 1000000;
+    const osc::sim::Vector3 unit_point = site.target_point(gun.current_aim_spot());
+    const auto aimed = [&] {
+        REQUIRE(w.run("local at = moho.weapon_methods.GetCurrentTargetPos(gun)"
+                      " x, y, z = at and at[1] or 0, at and at[2] or 0, at and at[3] or 0"));
+        return osc::sim::Vector3{w.number("x"), w.number("y"), w.number("z")};
+    };
+    REQUIRE(w.run("EM.Destroy(site)"));
+    REQUIRE(w.sim.entity_registry().find(site_id));
+    const osc::sim::Vector3 before = aimed();
+    CHECK(before.x == unit_point.x);
+    CHECK(before.y == unit_point.y);
+    CHECK(before.z == unit_point.z);
+    w.sim.tick();
+    REQUIRE_FALSE(w.sim.entity_registry().find(site_id));
+    blip = w.sim.find_blip(blip_id);
+    REQUIRE(blip);
+    REQUIRE(gun.target_blip == blip_id);
+    const osc::sim::Vector3 after = aimed();
+    CHECK(after.x == blip->position.x);
+    CHECK(after.y == blip->position.y + 1.0f);
+    CHECK(after.z == blip->position.z);
+}
+
+TEST_CASE("An attack on a jammer's fake closes in on the fake, and its weapons hold the fake, "
+          "with the jammer, and fire at the fake's place; a formation's followers take it with "
+          "their leader",
+          "[tick-phases][recon][blip][weapons]") {
+    const bool form = GENERATE(false, true);
+    CAPTURE(form);
+    Recon w(2);
+    w.eye("eye", 0, 60.0f, 100.0f, "Radar", 120.0f);
+    REQUIRE(w.run("function import(path) return {Blip = BlipClass, Line = function(units)"
+                  " return {{-1, 0, {}, 0, true}, {1, 0, {}, 0, true}} end} end"));
+    std::vector<Unit*> attackers;
+    for (const char* name : {"a", "b"}) {
+        Unit& u = w.make(name, "tank", 1, 60.0f, attackers.empty() ? 98.0f : 102.0f);
+        u.set_max_speed(5.0f);
+        Unit::Drive drive;
+        drive.max_accel = 50.0f;
+        u.set_drive(drive);
+        u.add_command_cap("RULEUCC_Attack");
+        Weapon& gun = w.arm(u, nullptr);
+        gun.max_range = 20.0f;
+        gun.damage = 0.0f;
+        attackers.push_back(&u);
+    }
+    Unit& jammer = w.make("j", "tank", 2, 120.0f, 100.0f);
+    jammer.set_jammer(1, 5.0f, 10.0f);
+    jammer.add_intel("Jammer", 0.0f);
+    jammer.enable_intel("Jammer");
+    tick_until([&] { w.sim.tick(); }, "army 1 holds the fake", 20,
+               [&] { return w.sim.held_fakes(0).size() == 1; });
+    const osc::sim::EntityId fake = w.sim.held_fakes(0).front().blip;
+    const osc::sim::Vector3 off = w.sim.find_blip(fake)->jam_offset;
+    if (form) {
+        lua_State* L = w.state.raw();
+        w.sim.push_blip(L, fake);
+        lua_setglobal(L, "f");
+        REQUIRE(w.run("IssueFormAttack({a, b}, f, 'Line', 90)"));
+    } else {
+        w.sim.schedule_command(0, {attackers[0]->entity_id(), attackers[1]->entity_id()},
+                               order(CommandType::Attack, fake), true);
+    }
+    const auto engaged = [](const Unit* u) {
+        return !u->command_queue().empty() && u->command_queue().front().engaged;
+    };
+    tick_until([&] { w.sim.tick(); }, "both attacks engage", 300,
+               [&] { return engaged(attackers[0]) && engaged(attackers[1]); });
+    for (int i = 0; i < 2; ++i) {
+        w.sim.tick();
+    }
+    const osc::sim::Vector3 tp = jammer.target_point(-1);
+    const osc::sim::Vector3 place{tp.x + off.x, tp.y + off.y, tp.z + off.z};
+    for (const Unit* u : attackers) {
+        const Weapon& gun = *u->weapons().front();
+        CHECK(gun.target_blip == fake);
+        CHECK(gun.target_entity_id == jammer.entity_id());
+        const f32 dx = u->position().x - place.x;
+        const f32 dz = u->position().z - place.z;
+        CHECK(dx * dx + dz * dz <= 20.0f * 20.0f);
+    }
+    std::set<osc::sim::EntityId> earlier;
+    w.sim.entity_registry().for_each([&](osc::sim::Entity& e) {
+        if (e.is_projectile()) {
+            earlier.insert(e.entity_id());
+        }
+    });
+    const osc::sim::Projectile* shot = nullptr;
+    tick_until(
+        [&] {
+            w.sim.tick();
+            w.sim.entity_registry().for_each([&](osc::sim::Entity& e) {
+                if (e.is_projectile() && !earlier.contains(e.entity_id())) {
+                    shot = static_cast<const osc::sim::Projectile*>(&e);
+                }
+            });
+        },
+        "a gun fires", 40, [&] { return shot != nullptr; });
+    CHECK_FALSE(shot->target_entity_id);
+    CHECK(shot->target_position.x == place.x);
+    CHECK(shot->target_position.y == place.y);
+    CHECK(shot->target_position.z == place.z);
+    REQUIRE(w.run("Warp(j, {120, 10, 104})"));
+    w.sim.tick();
+    for (const Unit* u : attackers) {
+        REQUIRE(engaged(u));
+        const std::optional<osc::sim::Vector3> at =
+            u->weapons().front()->target_point(w.sim.entity_registry());
+        REQUIRE(at);
+        CHECK(at->z == jammer.position().z + off.z);
+    }
+}
+
+namespace {
+
+struct JammedWorld {
+    Recon w{2};
+    Unit* a = nullptr;
+    Unit* jammer = nullptr;
+    Weapon* gun = nullptr;
+    osc::sim::EntityId fake;
+    f32 to_jammer = 0.0f;
+
+    JammedWorld(bool gathers, bool guard, bool auto_attack) {
+        w.eye("eye", 0, 40.0f, 100.0f, "Radar", 150.0f);
+        jammer = &w.make("j", "tank", 2, 120.0f, 100.0f);
+        jammer->set_jammer(1, 9.0f, 10.0f);
+        jammer->add_intel("Jammer", 0.0f);
+        jammer->enable_intel("Jammer");
+        tick_until([&] { w.sim.tick(); }, "army 1 holds the fake", 20,
+                   [&] { return w.sim.held_fakes(0).size() == 1; });
+        fake = w.sim.held_fakes(0).front().blip;
+        const osc::sim::Vector3 at = w.sim.find_blip(fake)->position;
+        const f32 dx = at.x - jammer->position().x;
+        const f32 dz = at.z - jammer->position().z;
+        const f32 off = std::sqrt(dx * dx + dz * dz);
+        REQUIRE(off > 0.5f);
+        to_jammer = off + 19.5f;
+        a = &w.make("a", "tank", 1, at.x + dx / off * 19.5f, at.z + dz / off * 19.5f);
+        a->add_command_cap("RULEUCC_Attack");
+        a->add_command_cap("RULEUCC_Guard");
+        a->set_guard_scan_radius(gathers ? to_jammer + 1.0f : to_jammer - 0.25f);
+        gun = &w.arm(*a, nullptr);
+        gun->max_range = 20.0f;
+        gun->tracking_radius = 1.0f;
+        gun->damage = 0.0f;
+        gun->auto_initiate_attack_command = auto_attack;
+        if (guard) {
+            UnitCommand cmd;
+            cmd.type = CommandType::Guard;
+            cmd.target_pos = a->position();
+            w.sim.schedule_command(0, {a->entity_id()}, cmd, true);
+        }
+    }
+};
+
+} // namespace
+
+TEST_CASE("A weapon's search takes a jammer's fake its army doesn't know to be fake, the jammer "
+          "within its unit's GuardScanRadius; FAF's exe only under an order of a kind 0x30 holds",
+          "[tick-phases][recon][blip][weapons]") {
+    const bool gathers = GENERATE(true, false);
+    const bool faf = GENERATE(false, true);
+    CAPTURE(gathers, faf);
+    JammedWorld j(gathers, false, false);
+    j.w.sim.set_faf_exe(faf);
+    for (int i = 0; i < 5; ++i) {
+        j.w.sim.tick();
+    }
+    if (gathers && !faf) {
+        CHECK(j.gun->target_blip == j.fake);
+        CHECK(j.gun->target_entity_id == j.jammer->entity_id());
+    } else {
+        CHECK_FALSE(j.gun->target_blip);
+        CHECK_FALSE(j.gun->target_entity_id);
+    }
+}
+
+TEST_CASE("A guard and a weapon that starts its own attacks attack a jammer's fake they find",
+          "[tick-phases][recon][blip][weapons]") {
+    const bool guard = GENERATE(true, false);
+    CAPTURE(guard);
+    JammedWorld j(true, guard, !guard);
+    tick_until([&] { j.w.sim.tick(); }, "it attacks the fake", 40,
+               [&] {
+                   const auto& queue = j.a->command_queue();
+                   return std::any_of(queue.begin(), queue.end(), [&](const UnitCommand& c) {
+                       return c.type == CommandType::Attack && c.blip == j.fake;
+                   });
+               });
+}
+
 TEST_CASE("A launch in its weapon's band with a missile fires in the order's first tick, whatever "
           "its aim and fire clock, and ends by its unit's Busy",
           "[tick-phases][launch]") {
@@ -4362,8 +4577,9 @@ TEST_CASE("A launch at a target gone from the sim is in the band, and fires",
     CHECK_FALSE(w.gun.last_order_point);
 }
 
-TEST_CASE("A launch at a blip goes by the blip: a unit's at its unit, a jammer's fake where it "
-          "is, and one whose unit is gone at its place, its blueprint's lift counted twice",
+TEST_CASE("A launch at a blip hands its weapon the blip: a unit's with its unit, a jammer's fake "
+          "with the jammer and aimed where the fake is, and one whose unit is gone aimed at its "
+          "place, its blueprint's lift counted twice",
           "[tick-phases][launch][blip]") {
     const std::string at = GENERATE("unit", "fake", "unit gone");
     CAPTURE(at);
@@ -4405,6 +4621,12 @@ TEST_CASE("A launch at a blip goes by the blip: a unit's at its unit, a jammer's
         const f32 lift = -0.25f + 0.8f * 0.5f;
         aim = {aim.x + 0.25f, aim.y + lift + lift, aim.z + 0.5f};
     }
+    lua_State* L = w.state.raw();
+    lua_getglobal(L, "gun");
+    lua_pushstring(L, "_c_object");
+    lua_pushlightuserdata(L, &w.gun);
+    lua_rawset(L, -3);
+    lua_settop(L, 0);
     w.give(false);
     UnitCommand cmd = order(CommandType::Tactical, blip_id);
     cmd.target_pos = blip->position;
@@ -4412,14 +4634,39 @@ TEST_CASE("A launch at a blip goes by the blip: a unit's at its unit, a jammer's
     tick_until([&] { w.sim.tick(); }, "it fires", 5,
                [&] { return w.text("heard").find("fire") != std::string::npos; });
     if (at == "unit") {
-        CHECK(w.gun.target_entity_id == site);
-        CHECK(w.gun.target_blip == blip_id);
-        return;
+        aim = block.target_point(w.gun.current_aim_spot());
     }
-    REQUIRE(w.gun.has_ground_target);
-    CHECK(w.gun.ground_target.x == aim.x);
-    CHECK(w.gun.ground_target.y == aim.y);
-    CHECK(w.gun.ground_target.z == aim.z);
+    CHECK(w.gun.target_blip == blip_id);
+    CHECK(w.gun.target_entity_id == (at == "unit"   ? site
+                                     : at == "fake" ? jammer.entity_id()
+                                                    : osc::sim::EntityId()));
+    CHECK_FALSE(w.gun.has_ground_target);
+    REQUIRE(w.run("local at = moho.weapon_methods.GetCurrentTargetPos(gun)"
+                  " x, y, z = at[1], at[2], at[3]"
+                  " local t = moho.weapon_methods.GetCurrentTarget(gun)"
+                  " held = t and moho.blip_methods.GetEntityId(t) or 0"
+                  " has = moho.weapon_methods.WeaponHasTarget(gun) and 1 or 0"));
+    CHECK(w.number("x") == aim.x);
+    CHECK(w.number("y") == aim.y);
+    CHECK(w.number("z") == aim.z);
+    CHECK(w.number("held") == static_cast<f32>(blip_id.moho()));
+    CHECK(w.number("has") == 1.0f);
+}
+
+TEST_CASE("WeaponHasTarget is true for a weapon aimed at the ground", "[tick-phases][weapons]") {
+    Phases w;
+    Unit& tank = w.make("tank", "tank", 1, 100.0f, 100.0f);
+    REQUIRE(w.run("gun = {}"));
+    Weapon& gun = w.arm(tank, "gun");
+    lua_State* L = w.state.raw();
+    lua_getglobal(L, "gun");
+    lua_pushstring(L, "_c_object");
+    lua_pushlightuserdata(L, &gun);
+    lua_rawset(L, -3);
+    lua_settop(L, 0);
+    gun.set_target_ground({110.0f, 10.0f, 100.0f});
+    REQUIRE(w.run("has = moho.weapon_methods.WeaponHasTarget(gun) and 1 or 0"));
+    CHECK(w.number("has") == 1.0f);
 }
 
 TEST_CASE("A launch without a missile asks its silo for one unless the silo's front build is of "
@@ -4698,12 +4945,16 @@ TEST_CASE("A launch waiting for its missile goes on after a save, at a jammer's 
     CHECK(gun.shots_at_target == 0);
     at(19);
     CHECK(gun.shots_at_target == 1);
-    CHECK(gun.has_ground_target);
+    CHECK(gun.has_ground_target != fake);
     if (fake) {
-        const osc::sim::ReconBlip* blip = back.sim.find_blip(back.sim.held_fakes(0).front().blip);
+        const osc::sim::EntityId held = back.sim.held_fakes(0).front().blip;
+        const osc::sim::ReconBlip* blip = back.sim.find_blip(held);
         REQUIRE(blip);
-        CHECK(gun.ground_target.x == blip->position.x);
-        CHECK(gun.ground_target.z == blip->position.z);
+        CHECK(gun.target_blip == held);
+        const std::optional<osc::sim::Vector3> place = gun.target_point(back.sim.entity_registry());
+        REQUIRE(place);
+        CHECK(place->x == blip->position.x);
+        CHECK(place->z == blip->position.z);
     }
 }
 

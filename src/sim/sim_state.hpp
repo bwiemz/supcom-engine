@@ -1207,6 +1207,14 @@ public:
     const ReconBlip* blip_of(const Unit& unit, u32 army) const;
     /// CAiTarget::GetEntity for a real blip: its unit while the unit is in the sim, else `id`.
     EntityId blip_target(EntityId id) const;
+    /// CAiTarget::GetEntity of a blip: its mCreator.
+    const Unit* blip_unit(const ReconBlip& blip) const;
+    /// ReconBlip::GetTargetPoint.
+    Vector3 blip_target_point(const ReconBlip& blip, i32 target_point) const;
+    /// Moho's HasActiveJamming.
+    bool jams(const Unit& unit) const { return active_jammer_blips(unit) > 0; }
+    /// CAiReconDBImpl::ReconGetJamingBlips.
+    void jamming_blips(const Unit& unit, u32 army, std::vector<const ReconBlip*>& out) const;
 
     /// A fake blip an army holds, where it is now and what the army makes of
     /// it (Moho's CAiReconDBImpl::UpdateBlip for a fake).

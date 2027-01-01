@@ -23,6 +23,7 @@ namespace osc::sim {
 class AimManipulator;
 class EntityRegistry;
 class Projectile;
+struct ReconBlip;
 class SimRandom;
 class SimState;
 class Unit;
@@ -34,6 +35,13 @@ struct LiveWeaponTrack {
     LiveWeaponTrack& operator=(const LiveWeaponTrack&) = default;
     LiveWeaponTrack& operator=(LiveWeaponTrack&&) noexcept = default;
     ~LiveWeaponTrack();
+};
+
+struct EnemyPick {
+    Entity* unit = nullptr;
+    const ReconBlip* blip = nullptr;
+    explicit operator bool() const { return unit || blip; }
+    EntityId key() const;
 };
 
 class Weapon : private LiveWeaponTrack {
@@ -268,7 +276,12 @@ public:
     /// its first result's truth (true when there is no such method).
     bool call_script(lua_State* L, const char* method, const char* arg = nullptr) const;
 
-    bool has_target() const { return target_entity_id || has_ground_target; }
+    bool has_target() const { return target_entity_id || has_ground_target || target_blip; }
+    const ReconBlip* held_blip(const EntityRegistry& registry) const;
+    Vector3 target_offset(const EntityRegistry& registry) const;
+    bool aims_at_blip_place(const EntityRegistry& registry) const;
+    /// UnitWeapon::CanAttackTarget asks of a blip's unit.
+    bool blip_unit_in_sim(const EntityRegistry& registry) const;
     /// The target point it aims at on its target now: -1 (the centre) for
     /// a target it hasn't picked one on yet.
     i32 current_aim_spot() const { return aim_spot_target == target_key() ? aim_spot : -1; }
@@ -347,6 +360,13 @@ public:
     Entity* find_best_enemy_filtered(const Unit& owner, const std::vector<Entity*>& candidates,
                                      f32 range, bool use_3d, const SimState* sim,
                                      const EntityRegistry& registry) const;
+    /// Moho's FindBestEnemy over Unit::mBlipsInRange.
+    EnemyPick find_best_enemy_or_blip(const Unit& owner, const std::vector<Entity*>& candidates,
+                                      const std::vector<const ReconBlip*>& blips, f32 range,
+                                      bool use_3d, const SimState* sim,
+                                      const EntityRegistry& registry) const;
+    /// CanWeaponAttackEntityTarget for a recon blip.
+    bool can_attack_blip(const ReconBlip& blip, const Unit& source) const;
     /// All pure per-candidate enemy filters hoisted ahead of sorting (may_target, do_not_target,
     /// blacklist, cloak/omni targetability, can_attack, passes_over). Set `ignore_blacklist` when
     /// simulating a unit whose blacklist will clear on move before update_targeting runs.
@@ -447,7 +467,7 @@ public:
     /// Priorities are not checked: an attack order can pick any such unit. An attack order's
     /// target (`ordered`) may be of any army, or cloaked: Moho's CanAttackTarget asks neither.
     bool can_target(const Unit& owner, const Entity& target, const SimState* sim,
-                    bool ordered = false) const;
+                    bool ordered = false, const Vector3& offset = {}) const;
     /// can_target, wherever the target is.
     bool can_pick(const Unit& owner, const Entity& target, const SimState* sim,
                   bool ordered = false) const;
@@ -559,6 +579,8 @@ private:
         f32 speed;
     };
     Lead lead(const Entity& target, const Vector3& from, const Vector3& muzzle_forward) const;
+    /// CAiTarget::GetTargetPosGun of a blip with no unit.
+    std::optional<Vector3> blip_place_point(const EntityRegistry& registry) const;
     /// Straight to `to`, or up the arc a shot leaving at `speed` falls onto it by.
     Vector3 way(const Vector3& from, const Vector3& to, f32 speed) const;
     /// Moho's GetTargetPosGun.
@@ -566,12 +588,13 @@ private:
     /// Moho's GetVelocity of its target's entity: the blip's own when it holds one.
     Vector3 target_velocity(const Entity& target) const;
     /// Internal find_best_enemy implementation; `filters_checked` skips pure filters already
-    /// hoisted into the spatial-grid predicate (`update_targeting`), and `current_id` overrides
-    /// `target_entity_id` for read-only speculative evaluation.
-    Entity* find_best_enemy_impl(const Unit& owner, const std::vector<Entity*>& candidates,
-                                 f32 range, bool use_3d, const SimState* sim,
-                                 const EntityRegistry& registry, bool may_target_checked,
-                                 bool filters_checked, EntityId current_id) const;
+    /// hoisted into the spatial-grid predicate (`update_targeting`), and `current_key` overrides
+    /// `target_key()` for read-only speculative evaluation.
+    EnemyPick find_best_enemy_impl(const Unit& owner, const std::vector<Entity*>& candidates,
+                                   const std::vector<const ReconBlip*>& blips, f32 range,
+                                   bool use_3d, const SimState* sim, const EntityRegistry& registry,
+                                   bool may_target_checked, bool filters_checked,
+                                   EntityId current_key) const;
     /// Cached muzzle bone lookup (SimThread-only; guarded by owner.bone_data()).
     i32 resolve_muzzle_bone(const Unit& owner) const;
 
