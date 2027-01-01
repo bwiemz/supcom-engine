@@ -131,14 +131,17 @@ static int weapon_GetBlueprint(lua_State* L) {
 
 static int weapon_GetCurrentTarget(lua_State* L) {
     auto* w = check_weapon(L);
-    if (!w || !w->target_entity_id) {
+    auto* sim = get_sim(L);
+    if (!w || !sim) {
         lua_pushnil(L);
         return 1;
     }
-    auto* sim = get_sim(L);
-    if (!sim) { lua_pushnil(L); return 1; }
-    if (w->target_blip) {
+    if (w->held_blip(sim->entity_registry())) {
         sim->push_blip(L, w->target_blip);
+        return 1;
+    }
+    if (!w->target_entity_id) {
+        lua_pushnil(L);
         return 1;
     }
     auto* target = sim->entity_registry().find(w->target_entity_id);
@@ -156,7 +159,9 @@ static int weapon_GetCurrentTargetPos(lua_State* L) {
     auto* sim = get_sim(L);
     auto at = w && sim ? w->target_point(sim->entity_registry()) : std::nullopt;
     if (!at) { lua_pushnil(L); return 1; }
-    if (w->target_entity_id) {
+    if (const sim::ReconBlip* blip = w->held_blip(sim->entity_registry())) {
+        at = sim->blip_target_point(*blip, w->current_aim_spot());
+    } else if (w->target_entity_id) {
         const auto* target = sim->entity_registry().find(w->target_entity_id);
         if (target && target->is_unit())
             at = static_cast<const sim::Unit*>(target)->target_point(w->current_aim_spot());
@@ -167,7 +172,7 @@ static int weapon_GetCurrentTargetPos(lua_State* L) {
 
 static int weapon_WeaponHasTarget(lua_State* L) {
     auto* w = check_weapon(L);
-    lua_pushboolean(L, w && w->target_entity_id);
+    lua_pushboolean(L, w && (w->has_target() || w->target_held));
     return 1;
 }
 
