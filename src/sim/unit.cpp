@@ -1310,7 +1310,7 @@ void Unit::stop_attacker(lua_State* L) {
         if (destroyed() || dying_) {
             return;
         }
-        weapons_[i]->drop_target(L);
+        weapons_[i]->drop_target(*this, L);
     }
     if (destroyed() || dying_) {
         return;
@@ -1319,6 +1319,18 @@ void Unit::stop_attacker(lua_State* L) {
         weapon->look_again_in(weapon->auto_initiate_attack_command ? 2
                                                                    : weapon->target_check_period);
     }
+}
+
+void Unit::make_capture_task(u32 order, EntityId focus, EntityId blip) {
+    capture_task_order_ = order;
+    focus_entity_id_ = focus;
+    target_blip_id_ = blip;
+}
+
+void Unit::end_capture_task() {
+    capture_task_order_ = 0;
+    focus_entity_id_ = EntityId();
+    target_blip_id_ = EntityId();
 }
 
 bool Unit::end_gone_attack(lua_State* L) {
@@ -1405,7 +1417,7 @@ bool Unit::end_gone_tasks(SimContext& ctx) {
         (!structure_cold_ || structure_cold_->assist_pending_bp.empty()) &&
         !(build_target_id_ && build_released_with_order_) && !awaits_rebuild() &&
         !is_reclaiming() && !is_repairing() && !repair_inherits_work() && !is_capturing() &&
-        !silo_assist_id_) {
+        !capture_task_order_ && !silo_assist_id_) {
         return true;
     }
     end_gone_fire_at();
@@ -1563,6 +1575,10 @@ bool Unit::end_gone_tasks(SimContext& ctx) {
     if (has_unit_state(UnitState::Repairing) && !(head && head->type == CommandType::Repair)) {
         set_unit_state(UnitState::Repairing, false);
     }
+    if (capture_task_order_ &&
+        !(head && head->type == CommandType::Capture && head->command_id == capture_task_order_)) {
+        end_capture_task();
+    }
     if (is_capturing() && !(head && head->type == CommandType::Capture)) {
         stop_capturing(ctx.L, ctx.registry);
         if (order_step_ended()) {
@@ -1607,6 +1623,10 @@ void Unit::end_moved_work(const UnitCommand& cmd, lua_State* L, EntityRegistry& 
     case CommandType::Capture:
         if (capture_target_id_) {
             stop_capturing(L, registry);
+        }
+        if (capture_task_order_ == cmd.command_id) {
+            make_capture_task(cmd.command_id, registry.find(target) ? target : EntityId(),
+                              cmd.blip);
         }
         break;
     default: return;
@@ -3948,7 +3968,6 @@ bool Unit::start_capture(const UnitCommand& cmd, EntityRegistry& registry, lua_S
         ec.capture_request.ask(mass_rate, energy_rate);
     }
     set_capture_target_id(target_id);
-    set_target_blip_id(cmd.blip);
     ++target_unit->captor_count_;
     target_unit->note_target_world_changed();
 
@@ -4013,7 +4032,6 @@ void Unit::stop_capturing(lua_State* L, EntityRegistry& registry) {
     }
     work_progress_ = 0.0f;
     if (!target_id) return;
-    set_target_blip_id(EntityId());
 
     // DoCallback(false): a target dead, or queued for deletion, hears
     // nothing; one alive loses a captor (it is BeingCaptured while any are

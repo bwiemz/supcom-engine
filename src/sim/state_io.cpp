@@ -27,7 +27,7 @@ namespace {
 
 constexpr char kMagic[8] = {'O', 'S', 'C', 'S', 'I', 'M', '0', '1'};
 constexpr u32 kVersion =
-    197; // 2: entities' wanted loops (M216b);
+    199; // 2: entities' wanted loops (M216b);
          // 162: Waitable multi-waiter list, Platoon per-squad target priorities;
          // 3: emitter overrides (M214d);
          // 4: jammers' fake blips (M215e); 5: intel handles (M215g);
@@ -235,6 +235,7 @@ constexpr u32 kVersion =
          // 195: an army's storage total and each unit's storage in it (Moho's CEconStorage)
          // 196: launch orders' fire-at task
          // 197: a unit's target blip lane, and the target each weapon last kept it for
+         // 199: the order whose capture task a unit has made
 
 
 // Past any game's ids (entities_ is indexed by id: a late game's runs to a
