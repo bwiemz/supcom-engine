@@ -1248,9 +1248,13 @@ bool Unit::step_course(f64 dt, SimContext& ctx) {
     case AirCourse::Kind::Winged:
         fly_winged_to(*this, course.at, *ctx.sim, ctx.terrain, fdt);
         break;
-    case AirCourse::Kind::Hold: hold_altitude(dt, ctx.terrain, course.altitude); break;
+    case AirCourse::Kind::Hold:
+        note_air_flight(0.0f, false, false);
+        hold_altitude(dt, ctx.terrain, course.altitude);
+        break;
     case AirCourse::Kind::HoverLow: hover_low(dt, ctx); break;
     case AirCourse::Kind::Settle: settle_step(course.at, course.heading, dt, ctx.terrain); break;
+    case AirCourse::Kind::Dock: dock_step(course, dt, ctx); break;
     case AirCourse::Kind::None: break;
     }
     return true;
@@ -1392,6 +1396,7 @@ bool Unit::end_gone_loading(SimContext& ctx) {
 
 bool Unit::end_gone_tasks(SimContext& ctx) {
     static constexpr u64 kGoneTaskStateMask =
+        (u64{1} << static_cast<u8>(UnitState::AssistingCommander)) |
         (u64{1} << static_cast<u8>(UnitState::Ferrying)) |
         (u64{1} << static_cast<u8>(UnitState::WaitForFerry)) |
         (u64{1} << static_cast<u8>(UnitState::AssistMoving)) |
@@ -1576,6 +1581,18 @@ bool Unit::end_gone_tasks(SimContext& ctx) {
             return false;
         }
     }
+    if (has_unit_state(UnitState::AssistingCommander) && !pod_assist_order()) {
+        static const CategoryName kStaging{"PODSTAGINGPLATFORM"};
+        const Entity* creator = ctx.registry.find(creator_id());
+        end_pod_assist(creator && creator->is_unit() &&
+                               static_cast<const Unit*>(creator)->has_category(kStaging)
+                           ? creator_id()
+                           : EntityId(),
+                       ctx);
+        if (order_step_ended()) {
+            return false;
+        }
+    }
     return true;
 }
 
@@ -1647,6 +1664,7 @@ void Unit::tick_commands(f64 dt, SimContext& ctx) {
     // Single-branch idle fast path: structures and idle combat units with empty queues and no
     // active order/transport/builder/manual-fire state exit in O(1).
     static constexpr u64 kIdleGoneStateMask =
+        (u64{1} << static_cast<u8>(UnitState::AssistingCommander)) |
         (u64{1} << static_cast<u8>(UnitState::Ferrying)) |
         (u64{1} << static_cast<u8>(UnitState::WaitForFerry)) |
         (u64{1} << static_cast<u8>(UnitState::AssistMoving)) |
@@ -1693,7 +1711,7 @@ void Unit::tick_commands(f64 dt, SimContext& ctx) {
         });
     }
 
-    if (transport_id_) {
+    if (transport_id_ && !has_unit_state(UnitState::AssistingCommander)) {
         Entity* platform = registry.find(transport_id_);
         if (platform && !platform->destroyed() && platform->is_unit() &&
             static_cast<Unit*>(platform)->is_staging_platform() &&
@@ -1707,8 +1725,11 @@ void Unit::tick_commands(f64 dt, SimContext& ctx) {
     // A landed aircraft given an order goes back to the air before it
     // carries the order out (Moho's motion target set, layer Air); so does an
     // experimental one made on the ground, with no order.
+    const bool docks =
+        !command_queue_.empty() && command_queue_.front().type == CommandType::AssistCommander &&
+        command_queue_.front().begun && command_queue_.front().pod_phase != PodPhase::Preparing;
     if (can_fly() && !is_being_built() && (!command_queue_.empty() || lifts_off_) &&
-        !parent_entity_id() &&
+        !parent_entity_id() && !transport_id_ && !docks &&
         (layer_.kind() == UnitLayer::Land || layer_.kind() == UnitLayer::Water)) {
         take_off(ctx);
         if (order_step_ended()) {
@@ -1797,6 +1818,9 @@ void Unit::update(f64 dt, SimContext& ctx, bool known_stationary) {
             manage_resources(ctx.sim ? ctx.sim->get_army(army()) : nullptr);
         } else {
             holds_storage_ = false;
+        }
+        if (command_queue_.empty() && ctx.sim && is_pod()) {
+            ctx.sim->issue_pod_assist(*this);
         }
         validate_rally_orders(ctx);
     }
@@ -2306,7 +2330,7 @@ void Unit::take_attached_step(f64 dt, SimContext& ctx) {
         } else if (!tick_fuel(dt, ctx, nullptr)) {
             return;
         }
-        if (!in_registry()) {
+        if (!in_registry() || !take_holder_layer(ctx)) {
             return;
         }
     }
@@ -2443,6 +2467,13 @@ bool Unit::motion_tick(f64 dt, SimContext& ctx) {
             stand_on_ground(ctx.terrain, pending_position(), pending_orientation(), false);
         }
     } else {
+        if (air_flight_) {
+            air_flight_->horz_far = false;
+            air_flight_->horz_combat = false;
+            air_flight_->flew = false;
+            air_flight_->comes_down = false;
+            air_flight_->comes_down_final = false;
+        }
         flown = step_course(dt, ctx);
         if (!in_registry()) {
             return false;
@@ -2516,13 +2547,8 @@ bool Unit::motion_tick(f64 dt, SimContext& ctx) {
         fly_unflown_tick(dt, ctx);
     }
 
-    if (is_air_unit() && vert_event_ == VertEvent::Hover &&
-        current_altitude_ > transport_hover_height_) {
-        set_unit_state("MovingUp", true);
-        set_vert_event("Up", L);
-        if (!in_registry()) {
-            return false;
-        }
+    if (air_flight_ && air_flight_->flew && !raise_air_vert_event(L)) {
+        return false;
     }
     // CUnitMotion::MoveTo commits a flier's every CalcMoveAir, flown or landed, normalizing its
     // orientation.
@@ -4782,6 +4808,9 @@ void Unit::attach_to_transport(Unit* transport, EntityRegistry& registry,
     set_transport_id(transport->entity_id());
     transport->add_cargo(entity_id());
     set_unit_state("Attached", true);
+    if (!notify_attached(L)) {
+        return;
+    }
     abort_move();
     ground_speed_ = 0; // aboard, it no longer drives
     // Boarding pops the unit onto its bone; the renderer jumps it.
@@ -4812,6 +4841,36 @@ void Unit::attach_to_transport(Unit* transport, EntityRegistry& registry,
         }
         lua_pop(L, 1); // transport_tbl
     }
+}
+
+bool Unit::notify_attached(lua_State* L) {
+    if (!is_mobile()) {
+        return true;
+    }
+    raise_motion_horz(MotionHorz::Stopped, L);
+    if (!in_registry()) {
+        return false;
+    }
+    set_vert_event("Bottom", L);
+    return in_registry();
+}
+
+bool Unit::take_holder_layer(SimContext& ctx) {
+    if (!is_mobile() || is_being_built()) {
+        return true;
+    }
+    const EntityId holder_id = transport_id_ ? transport_id_ : parent_entity_id();
+    const Entity* e = holder_id ? ctx.registry.find(holder_id) : nullptr;
+    if (!e || e->destroyed() || !e->is_unit()) {
+        return true;
+    }
+    const auto& holder = static_cast<const Unit&>(*e);
+    const EntityId focus = holder.focus_id() ? holder.focus_id() : holder.focus_entity_id();
+    if (focus == entity_id() || holder.layer_ == layer_) {
+        return true;
+    }
+    set_layer_with_callback(holder.layer(), ctx.L);
+    return in_registry();
 }
 
 bool Unit::footprint_fits(const map::PathfindingGrid& grid) const {
@@ -4866,6 +4925,13 @@ void Unit::detach_cargo(std::vector<EntityId> ids, EntityRegistry& registry, lua
         if (falls) {
             cargo->let_go(orientation(), false, terrain, L);
         } else {
+            // CUnitMotion::NotifyDetached
+            if (!skip_ballistic && cargo->is_mobile() && cargo->layer() != "Air") {
+                cargo->set_layer_with_callback("Air", L);
+                if (!cargo->in_registry()) {
+                    continue;
+                }
+            }
             cargo->set_orientation(
                 euler_to_quat(quat_yaw(cargo->pending_orientation()), 0.0f, 0.0f));
             if (staging && cargo->is_air_unit()) {
@@ -4927,22 +4993,27 @@ const char* motion_horz_name(Unit::MotionHorz motion) {
 /// and passes it to every weapon (FiringRandomnessWhileMoving, packing to
 /// move).
 void Unit::update_motion_horz(lua_State* L, bool crossing, const Vector3& from) {
-    MotionHorz next = motion_horz_;
+    MotionHorz next = MotionHorz::Stopped;
     if (can_fly() && (immobile_ || is_stunned())) {
-        next = MotionHorz::Stopped;
-    } else if (is_air_unit()) {
-        const bool moving = current_airspeed_ > 0.01f;
-        const bool at_top = current_airspeed_ >= 0.99f * max_airspeed_;
-        switch (motion_horz_) {
-        case MotionHorz::Stopped:
-            if (moving) next = MotionHorz::Cruise;
-            break;
-        case MotionHorz::Cruise:
-        case MotionHorz::TopSpeed:
-            if (!moving) next = MotionHorz::Stopping;
-            else next = at_top ? MotionHorz::TopSpeed : MotionHorz::Cruise;
-            break;
-        case MotionHorz::Stopping: next = moving ? MotionHorz::Cruise : MotionHorz::Stopped; break;
+        raise_motion_horz(next, L);
+        return;
+    }
+    if (is_air_unit()) {
+        // CalcMoveAir: the planar speed of the unit's last step against its top speed.
+        const f32 ground =
+            std::sqrt(tick_velocity_.x * tick_velocity_.x + tick_velocity_.z * tick_velocity_.z);
+        const EntityRegistry* reg = registry();
+        f32 top = max_airspeed_ * speed_mult_ / (reg ? transport_load_factor(*reg) : 1.0f);
+        if (!command_queue_.empty() && command_queue_.front().speed_cap > 0.0f) {
+            top = std::min(top, command_queue_.front().speed_cap);
+        }
+        const AirFlightCold* af = air_flight_.get();
+        if (af && af->horz_far) {
+            next = ground > top * 0.080000006f ? MotionHorz::TopSpeed : MotionHorz::Cruise;
+        } else if (!(af && af->horz_combat)) {
+            next = top * 0x1.47ae16p-8f > ground ? MotionHorz::Stopped : MotionHorz::Stopping;
+        } else {
+            next = MotionHorz::Cruise;
         }
     } else if (common_move_ != CommonMove::None) {
         next = common_motion_horz(from);
@@ -5765,8 +5836,6 @@ void Unit::take_off(SimContext& ctx) {
     }
     current_altitude_ = 0;
     set_unit_state("MovingDown", false);
-    set_unit_state("MovingUp", true);
-    set_vert_event("Up", ctx.L);
 }
 
 bool Unit::circles_its_work() const {
@@ -5819,15 +5888,6 @@ bool Unit::tick_idle_landing(f64 dt, SimContext& ctx, bool flown) {
     }
     SimState& sim = *ctx.sim;
     lua_State* L = ctx.L;
-    // Up at its height after a take-off: level flight.
-    if (is_air_unit() && (has_unit_state("MovingUp") || vert_event_ == VertEvent::Up) &&
-        current_altitude_ >= elevation_target_ - 0.1f) {
-        set_unit_state("MovingUp", false);
-        set_vert_event("Top", L);
-        if (!in_registry()) {
-            return false;
-        }
-    }
     const bool touched_down = air_flight_ && air_flight_->idle_landing.descending &&
                               layer_ == air_flight_->idle_landing.layer;
     if (!is_air_unit() && !touched_down) {
@@ -5912,10 +5972,6 @@ bool Unit::tick_idle_landing(f64 dt, SimContext& ctx, bool flown) {
     const f32 dz = aim.z - pos.z;
     if (dx * dx + dz * dz > start_turn_distance_ * start_turn_distance_) {
         set_unit_state("MovingDown", false);
-        set_vert_event("Top", L);
-        if (!in_registry()) {
-            return false;
-        }
         AirMove move;
         move.target = aim;
         move.elevation = elevation_target_;
@@ -5923,10 +5979,6 @@ bool Unit::tick_idle_landing(f64 dt, SimContext& ctx, bool flown) {
         return true;
     }
     set_unit_state("MovingDown", true);
-    set_vert_event("Down", L);
-    if (!in_registry()) {
-        return false;
-    }
     const bool over = dx * dx + dz * dz < 0.25f;
     if (over && (touched_down || pos.y - air_floor(ctx.terrain, pos.x, pos.z) < 0.1f)) {
         free_landing_reservation(sim);
@@ -5982,6 +6034,28 @@ void Unit::rest_air_body() {
     if (air_flight_) air_flight_->air_dv = {};
     air_spin_ = {};
     lift_velocity_ = 0.0f;
+}
+
+bool Unit::raise_air_vert_event(lua_State* L) {
+    const AirFlightCold& af = *air_flight_;
+    if (!af.comes_down) {
+        set_unit_state(UnitState::MovingUp, false);
+        if (af.horz_far) {
+            set_unit_state(UnitState::MovingDown, false);
+        }
+    }
+    if (!af.comes_down_final && !af.horz_combat &&
+        (vert_event_ == VertEvent::Bottom || vert_event_ == VertEvent::Hover)) {
+        set_unit_state(UnitState::MovingUp, true);
+    }
+    if (has_unit_state(UnitState::MovingDown)) {
+        set_vert_event("Down", L);
+    } else if (has_unit_state(UnitState::MovingUp)) {
+        set_vert_event("Up", L);
+    } else if (vert_event_ != VertEvent::Hover) {
+        set_vert_event("Top", L);
+    }
+    return in_registry();
 }
 
 void Unit::set_vert_event(const char* event, lua_State* L) {

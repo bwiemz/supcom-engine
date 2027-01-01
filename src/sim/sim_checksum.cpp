@@ -480,6 +480,10 @@ void mix_command(Fnv& orders, const UnitCommand& cmd, bool need_unpack) {
         orders.mix(static_cast<u64>(cmd.dock_phase));
         orders.mix(static_cast<u64>(static_cast<u32>(cmd.dock_wait)));
     }
+    if (cmd.pod_phase != PodPhase::Waiting) {
+        orders.mix(0x504f4441u); // "PODA"
+        orders.mix(static_cast<u64>(cmd.pod_phase));
+    }
     // An order a NeedUnpack unit has begun (its pack-up done), only
     // then: other units' orders hash as before.
     if (cmd.begun && need_unpack) orders.mix(0x4245474eu); // "BEGN"

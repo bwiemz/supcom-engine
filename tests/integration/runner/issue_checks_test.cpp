@@ -83,6 +83,11 @@ void test_issue_checks(TestContext& ctx) {
             local x, z = p[1] + dx, p[3] + dz
             return CreateUnitHPR(bp, army or 'ARMY_1', x, GetSurfaceHeight(x, z), z, 0, 0, 0)
         end
+        function __ic_pod(dx, dz)
+            local u = __ic_make('uea0001', dx, dz)
+            u:SetCreator(__ic_acu)
+            return u
+        end
         function __ic_n(u)
             return table.getn(u:GetCommandQueue() or {})
         end
@@ -135,8 +140,7 @@ void test_issue_checks(TestContext& ctx) {
                   {"__ic_orders(__ic_make('uel0201', 40, 10))", "move=1 guard=1"},
                   {"__ic_orders(__ic_make('uel0105', 44, 10))",
                    "move=1 guard=1 reclaim=1 repair=1 capture=1"},
-                  {"__ic_orders(__ic_make('uea0001', 48, 10))",
-                   "move=1 guard=1 reclaim=1 repair=1 capture=1"},
+                  {"__ic_orders(__ic_pod(48, 10))", "move=1 guard=1 reclaim=1 repair=1 capture=1"},
               });
 
     if (!run(ctx, "off the map", R"(

@@ -1161,31 +1161,43 @@ TEST_CASE("A Move to the point an aircraft already flies to is a new move: it fa
     CHECK(std::abs(u.air_facing().z - facing.z) < 1e-5f);
 }
 
-TEST_CASE("A second Move to one point as an aircraft climbs ends its MovingUp, as a Move to "
-          "another does; it still hears Top at its height",
+TEST_CASE("A landed aircraft given a Move is Up on the tick it lifts off and Top from the next, "
+          "a second Move or none",
           "[air_landing][repeated_move]") {
     const int again = GENERATE(0, 1, 2);
     INFO((again == 0 ? "no second move" : again == 1 ? "the same point" : "another point"));
     World w;
     Unit& u = *w.make("plane", 30.0f, 40.0f);
     tick_until([&] { w.sim.tick(); }, "it lands", 300, [&] { return !u.is_air_unit(); });
+    REQUIRE(u.vert_event() == "Bottom");
     World::move(u, 100.0f, 40.0f);
     w.sim.tick();
     CHECK(u.has_unit_state("MovingUp"));
-    w.sim.tick();
-    w.sim.tick();
-    REQUIRE(u.has_unit_state("MovingUp"));
+    CHECK(u.vert_event() == "Up");
     if (again > 0) {
         World::move(u, 100.0f, again == 1 ? 40.0f : 90.0f);
     }
     w.sim.tick();
-    CHECK(u.has_unit_state("MovingUp") == (again == 0));
-    CHECK_FALSE(u.has_unit_state("MovingDown"));
-    CHECK(u.vert_event() == "Up");
-    tick_until([&] { w.sim.tick(); }, "it is at its height", 200,
-               [&] { return u.vert_event() == "Top"; });
-    CHECK(u.current_altitude() > 9.0f);
     CHECK_FALSE(u.has_unit_state("MovingUp"));
+    CHECK_FALSE(u.has_unit_state("MovingDown"));
+    CHECK(u.vert_event() == "Top");
+    CHECK(u.current_altitude() < 9.0f);
+}
+
+TEST_CASE(
+    "An idle aircraft coming down is Down, and Top again once a Move takes it before it lands",
+    "[air_landing]") {
+    World w;
+    Unit& u = *w.make("plane", 30.0f, 40.0f);
+    tick_until([&] { w.sim.tick(); }, "it starts down", 300,
+               [&] { return u.has_unit_state("MovingDown"); });
+    CHECK(u.vert_event() == "Down");
+    w.sim.tick();
+    REQUIRE(u.is_air_unit());
+    World::move(u, 100.0f, 40.0f);
+    w.sim.tick();
+    CHECK_FALSE(u.has_unit_state("MovingDown"));
+    CHECK(u.vert_event() == "Top");
 }
 
 TEST_CASE("A Move as an aircraft comes down frees the place it had reserved, and its MovingDown",
@@ -2111,4 +2123,25 @@ TEST_CASE("A unit walking to its transport goes where its order is dragged, and 
                    [&] { return a.command_queue().empty(); });
         CHECK_FALSE(a.transport_id());
     }
+}
+
+TEST_CASE("A carried unit takes its carrier's layer each tick, unless the carrier works on it; "
+          "it is Stopped and Bottom as it is attached",
+          "[air_landing][transport]") {
+    const bool focused = GENERATE(false, true);
+    CAPTURE(focused);
+    World w;
+    Unit& ferry = *w.make("ferry", 40.0f, 40.0f);
+    Unit& tank = *w.make("tank", 44.0f, 40.0f);
+    REQUIRE(ferry.layer() == "Air");
+    REQUIRE(tank.layer() == "Land");
+    if (focused) {
+        ferry.set_focus_entity_id(tank.entity_id());
+    }
+    tank.attach_to_transport(&ferry, w.sim.entity_registry(), w.state.raw());
+    CHECK(tank.vert_event() == "Bottom");
+    CHECK(tank.motion_horz() == Unit::MotionHorz::Stopped);
+    CHECK(tank.layer() == "Land");
+    w.sim.tick();
+    CHECK(tank.layer() == (focused ? "Land" : "Air"));
 }
