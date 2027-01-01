@@ -174,6 +174,7 @@ struct Carried : World {
         REQUIRE(lifter.position().y > 16.0f);
         REQUIRE(tank.position().y == lifter.position().y);
         REQUIRE(lifter.velocity().x > 1.0f);
+        REQUIRE(tank.layer() == "Air");
         told();
     }
 };
@@ -210,7 +211,7 @@ TEST_CASE("A tank let go of in flight falls at the speed it was carried", "[rele
     CHECK_FALSE(w.tank.transport_id());
     CHECK_FALSE(w.tank.has_unit_state("Attached"));
     CHECK(w.tank.motion_state() == Unit::MotionState::Ballistic);
-    CHECK(w.told() == "state Ballistic Attached, layer Air Land, detached");
+    CHECK(w.told() == "state Ballistic Attached, detached");
     CHECK(w.tank.pending_position().y == from.y);
 
     // Down by gravity, 4.9 a second squared, and on as its transport flew
@@ -263,7 +264,7 @@ TEST_CASE("Units that hang from others fall when they are let go of, or skip tha
     {
         Hung w(6.0f);
         REQUIRE(w.run("answer = tank:DetachFrom()").empty());
-        CHECK(w.told() == "state Ballistic Attached, layer Air Land");
+        CHECK(w.told() == "state Ballistic Attached");
         CHECK(w.land(w.tank) > 5);
         CHECK(w.tank.position().y == Approx(10.0f).margin(1e-3));
         CHECK_FALSE(w.tank.is_dying());
@@ -277,6 +278,10 @@ TEST_CASE("Units that hang from others fall when they are let go of, or skip tha
     for (const char* skip : {"tank:DetachFrom(true)", "crane:DetachAll(-1, true)"}) {
         CAPTURE(skip);
         Hung w(6.0f);
+        w.crane.set_layer("Land");
+        w.sim.tick();
+        REQUIRE(w.tank.layer() == "Land");
+        w.told();
         REQUIRE(w.run(skip).empty());
         CHECK_FALSE(w.tank.is_crashing());
         w.sim.tick();
@@ -308,8 +313,8 @@ TEST_CASE("A tank dropped where it can't stand is killed by its landing", "[rele
         CHECK(w.tank.is_dying());
         CHECK(w.tank.motion_state() == Unit::MotionState::Crashed);
         CHECK(w.tank.position().y == Approx(15.0f).margin(1e-3));
-        CHECK(w.told() == "state Ballistic Attached, layer Air Seabed, layer Water Air, "
-                          "impact Water, state Crashed Ballistic");
+        CHECK(w.told() == "state Ballistic Attached, layer Water Air, impact Water, "
+                          "state Crashed Ballistic");
     }
     // Off the playable area
     {
@@ -340,8 +345,8 @@ TEST_CASE("A tank killed aboard falls dead from its transport", "[release]") {
     CHECK(w.tank.is_crashing());
     CHECK(w.land(w.tank) > 5);
     CHECK(w.tank.motion_state() == Unit::MotionState::Crashed);
-    CHECK(w.told() == "state Ballistic Attached, layer Air Land, detached, layer Land Air, "
-                      "impact Terrain, state Crashed Ballistic");
+    CHECK(w.told() == "state Ballistic Attached, detached, layer Land Air, impact Terrain, "
+                      "state Crashed Ballistic");
     CHECK_FALSE(w.tank.destroyed());
 }
 

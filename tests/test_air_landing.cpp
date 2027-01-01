@@ -2124,3 +2124,24 @@ TEST_CASE("A unit walking to its transport goes where its order is dragged, and 
         CHECK_FALSE(a.transport_id());
     }
 }
+
+TEST_CASE("A carried unit takes its carrier's layer each tick, unless the carrier works on it; "
+          "it is Stopped and Bottom as it is attached",
+          "[air_landing][transport]") {
+    const bool focused = GENERATE(false, true);
+    CAPTURE(focused);
+    World w;
+    Unit& ferry = *w.make("ferry", 40.0f, 40.0f);
+    Unit& tank = *w.make("tank", 44.0f, 40.0f);
+    REQUIRE(ferry.layer() == "Air");
+    REQUIRE(tank.layer() == "Land");
+    if (focused) {
+        ferry.set_focus_entity_id(tank.entity_id());
+    }
+    tank.attach_to_transport(&ferry, w.sim.entity_registry(), w.state.raw());
+    CHECK(tank.vert_event() == "Bottom");
+    CHECK(tank.motion_horz() == Unit::MotionHorz::Stopped);
+    CHECK(tank.layer() == "Land");
+    w.sim.tick();
+    CHECK(tank.layer() == (focused ? "Land" : "Air"));
+}

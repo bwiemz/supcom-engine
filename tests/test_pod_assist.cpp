@@ -398,3 +398,23 @@ TEST_CASE("A game saved while a pod repairs its enhancing host loads and goes on
         REQUIRE(b.sim.compute_sync_checksum() == a.sim.compute_sync_checksum());
     }
 }
+
+TEST_CASE("A docked pod takes its host's layer in its motion tick, and Air again as it leaves",
+          "[pod_assist]") {
+    World w;
+    Unit& host = w.host(100.0f, 100.0f);
+    Unit& pod = w.pod(host, w.bone(host, 1));
+    w.sim.tick();
+    w.sim.tick();
+    REQUIRE(pod.transport_id() == host.entity_id());
+    CHECK(pod.vert_event() == "Bottom");
+    CHECK(pod.layer() == "Land");
+    w.sim.tick();
+    UnitCommand move;
+    move.type = CommandType::Move;
+    move.target_pos = {100.0f, 10.0f, 120.0f};
+    pod.push_command(move, true);
+    w.sim.tick();
+    REQUIRE(pod.transport_id() == osc::sim::EntityId());
+    CHECK(pod.layer() == "Air");
+}

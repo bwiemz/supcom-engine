@@ -2691,6 +2691,8 @@ public:
     bool has_transport_ai() const;
 
     void attach_to_transport(Unit* transport, EntityRegistry& registry, lua_State* L);
+    /// CUnitMotion::NotifyAttached.
+    bool notify_attached(lua_State* L);
     /// Moho's CalculateAttachedTransform by our slot's bones, or by -1 on both
     /// when stored.
     void hang_from(const Unit& transport);
@@ -3215,6 +3217,8 @@ private:
     }
 
     void take_attached_step(f64 dt, SimContext& ctx);
+    /// CUnitMotion::MotionTick's Attached state.
+    bool take_holder_layer(SimContext& ctx);
     void stay_aboard(f64 dt, SimContext& ctx);
     /// Run orders from the head of the queue until one holds (unit_orders.cpp).
     bool tick_orders(f64 dt, SimContext& ctx, f32 econ_eff);

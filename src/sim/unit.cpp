@@ -2330,7 +2330,7 @@ void Unit::take_attached_step(f64 dt, SimContext& ctx) {
         } else if (!tick_fuel(dt, ctx, nullptr)) {
             return;
         }
-        if (!in_registry()) {
+        if (!in_registry() || !take_holder_layer(ctx)) {
             return;
         }
     }
@@ -4808,6 +4808,9 @@ void Unit::attach_to_transport(Unit* transport, EntityRegistry& registry,
     set_transport_id(transport->entity_id());
     transport->add_cargo(entity_id());
     set_unit_state("Attached", true);
+    if (!notify_attached(L)) {
+        return;
+    }
     abort_move();
     ground_speed_ = 0; // aboard, it no longer drives
     // Boarding pops the unit onto its bone; the renderer jumps it.
@@ -4838,6 +4841,36 @@ void Unit::attach_to_transport(Unit* transport, EntityRegistry& registry,
         }
         lua_pop(L, 1); // transport_tbl
     }
+}
+
+bool Unit::notify_attached(lua_State* L) {
+    if (!is_mobile()) {
+        return true;
+    }
+    raise_motion_horz(MotionHorz::Stopped, L);
+    if (!in_registry()) {
+        return false;
+    }
+    set_vert_event("Bottom", L);
+    return in_registry();
+}
+
+bool Unit::take_holder_layer(SimContext& ctx) {
+    if (!is_mobile() || is_being_built()) {
+        return true;
+    }
+    const EntityId holder_id = transport_id_ ? transport_id_ : parent_entity_id();
+    const Entity* e = holder_id ? ctx.registry.find(holder_id) : nullptr;
+    if (!e || e->destroyed() || !e->is_unit()) {
+        return true;
+    }
+    const auto& holder = static_cast<const Unit&>(*e);
+    const EntityId focus = holder.focus_id() ? holder.focus_id() : holder.focus_entity_id();
+    if (focus == entity_id() || holder.layer_ == layer_) {
+        return true;
+    }
+    set_layer_with_callback(holder.layer(), ctx.L);
+    return in_registry();
 }
 
 bool Unit::footprint_fits(const map::PathfindingGrid& grid) const {
@@ -4892,6 +4925,13 @@ void Unit::detach_cargo(std::vector<EntityId> ids, EntityRegistry& registry, lua
         if (falls) {
             cargo->let_go(orientation(), false, terrain, L);
         } else {
+            // CUnitMotion::NotifyDetached
+            if (!skip_ballistic && cargo->is_mobile() && cargo->layer() != "Air") {
+                cargo->set_layer_with_callback("Air", L);
+                if (!cargo->in_registry()) {
+                    continue;
+                }
+            }
             cargo->set_orientation(
                 euler_to_quat(quat_yaw(cargo->pending_orientation()), 0.0f, 0.0f));
             if (staging && cargo->is_air_unit()) {
