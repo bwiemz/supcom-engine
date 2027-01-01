@@ -380,11 +380,6 @@ void Unit::dock_step(const AirCourse& course, f64 dt, SimContext& ctx) {
         set_unit_state(UnitState::MovingDown, false);
     }
     fly_air_move(*this, move, &sim, ctx.terrain, static_cast<f32>(dt));
-    if (has_unit_state(UnitState::MovingDown)) {
-        set_vert_event("Down", ctx.L);
-    } else if (vert_event_ != VertEvent::Hover) {
-        set_vert_event("Top", ctx.L);
-    }
 }
 
 } // namespace osc::sim

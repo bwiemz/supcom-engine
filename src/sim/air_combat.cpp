@@ -602,7 +602,8 @@ bool fly_air_move(Unit& unit, const AirMove& move, SimState* sim, const map::Ter
     const AirCombatRules& r = unit.air_combat_rules();
     const f32 top = unit.max_airspeed() * unit.speed_mult();
     const AirWant w = air_want(unit, move, sim, terrain, dt);
-    unit.note_air_flight(w.dist, move.top_speed, false);
+    unit.note_air_flight(w.dist, move.top_speed, false, move.landing,
+                         move.elevation == 0.0f || move.held);
     const Vector3& want = w.want;
     const Vector3& raw = w.raw;
     const f32 dist = w.dist;

@@ -1248,7 +1248,10 @@ bool Unit::step_course(f64 dt, SimContext& ctx) {
     case AirCourse::Kind::Winged:
         fly_winged_to(*this, course.at, *ctx.sim, ctx.terrain, fdt);
         break;
-    case AirCourse::Kind::Hold: hold_altitude(dt, ctx.terrain, course.altitude); break;
+    case AirCourse::Kind::Hold:
+        note_air_flight(0.0f, false, false);
+        hold_altitude(dt, ctx.terrain, course.altitude);
+        break;
     case AirCourse::Kind::HoverLow: hover_low(dt, ctx); break;
     case AirCourse::Kind::Settle: settle_step(course.at, course.heading, dt, ctx.terrain); break;
     case AirCourse::Kind::Dock: dock_step(course, dt, ctx); break;
@@ -2467,6 +2470,9 @@ bool Unit::motion_tick(f64 dt, SimContext& ctx) {
         if (air_flight_) {
             air_flight_->horz_far = false;
             air_flight_->horz_combat = false;
+            air_flight_->flew = false;
+            air_flight_->comes_down = false;
+            air_flight_->comes_down_final = false;
         }
         flown = step_course(dt, ctx);
         if (!in_registry()) {
@@ -2541,13 +2547,8 @@ bool Unit::motion_tick(f64 dt, SimContext& ctx) {
         fly_unflown_tick(dt, ctx);
     }
 
-    if (is_air_unit() && vert_event_ == VertEvent::Hover &&
-        current_altitude_ > transport_hover_height_) {
-        set_unit_state("MovingUp", true);
-        set_vert_event("Up", L);
-        if (!in_registry()) {
-            return false;
-        }
+    if (air_flight_ && air_flight_->flew && !raise_air_vert_event(L)) {
+        return false;
     }
     // CUnitMotion::MoveTo commits a flier's every CalcMoveAir, flown or landed, normalizing its
     // orientation.
@@ -5795,8 +5796,6 @@ void Unit::take_off(SimContext& ctx) {
     }
     current_altitude_ = 0;
     set_unit_state("MovingDown", false);
-    set_unit_state("MovingUp", true);
-    set_vert_event("Up", ctx.L);
 }
 
 bool Unit::circles_its_work() const {
@@ -5849,15 +5848,6 @@ bool Unit::tick_idle_landing(f64 dt, SimContext& ctx, bool flown) {
     }
     SimState& sim = *ctx.sim;
     lua_State* L = ctx.L;
-    // Up at its height after a take-off: level flight.
-    if (is_air_unit() && (has_unit_state("MovingUp") || vert_event_ == VertEvent::Up) &&
-        current_altitude_ >= elevation_target_ - 0.1f) {
-        set_unit_state("MovingUp", false);
-        set_vert_event("Top", L);
-        if (!in_registry()) {
-            return false;
-        }
-    }
     const bool touched_down = air_flight_ && air_flight_->idle_landing.descending &&
                               layer_ == air_flight_->idle_landing.layer;
     if (!is_air_unit() && !touched_down) {
@@ -5942,10 +5932,6 @@ bool Unit::tick_idle_landing(f64 dt, SimContext& ctx, bool flown) {
     const f32 dz = aim.z - pos.z;
     if (dx * dx + dz * dz > start_turn_distance_ * start_turn_distance_) {
         set_unit_state("MovingDown", false);
-        set_vert_event("Top", L);
-        if (!in_registry()) {
-            return false;
-        }
         AirMove move;
         move.target = aim;
         move.elevation = elevation_target_;
@@ -5953,10 +5939,6 @@ bool Unit::tick_idle_landing(f64 dt, SimContext& ctx, bool flown) {
         return true;
     }
     set_unit_state("MovingDown", true);
-    set_vert_event("Down", L);
-    if (!in_registry()) {
-        return false;
-    }
     const bool over = dx * dx + dz * dz < 0.25f;
     if (over && (touched_down || pos.y - air_floor(ctx.terrain, pos.x, pos.z) < 0.1f)) {
         free_landing_reservation(sim);
@@ -6012,6 +5994,28 @@ void Unit::rest_air_body() {
     if (air_flight_) air_flight_->air_dv = {};
     air_spin_ = {};
     lift_velocity_ = 0.0f;
+}
+
+bool Unit::raise_air_vert_event(lua_State* L) {
+    const AirFlightCold& af = *air_flight_;
+    if (!af.comes_down) {
+        set_unit_state(UnitState::MovingUp, false);
+        if (af.horz_far) {
+            set_unit_state(UnitState::MovingDown, false);
+        }
+    }
+    if (!af.comes_down_final && !af.horz_combat &&
+        (vert_event_ == VertEvent::Bottom || vert_event_ == VertEvent::Hover)) {
+        set_unit_state(UnitState::MovingUp, true);
+    }
+    if (has_unit_state(UnitState::MovingDown)) {
+        set_vert_event("Down", L);
+    } else if (has_unit_state(UnitState::MovingUp)) {
+        set_vert_event("Up", L);
+    } else if (vert_event_ != VertEvent::Hover) {
+        set_vert_event("Top", L);
+    }
+    return in_registry();
 }
 
 void Unit::set_vert_event(const char* event, lua_State* L) {

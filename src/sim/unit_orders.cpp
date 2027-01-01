@@ -5162,11 +5162,8 @@ bool Unit::hover_low(f64 dt, SimContext& ctx) {
     }
     if (current_altitude_ > transport_hover_height_) {
         set_unit_state(UnitState::MovingDown, true);
-        set_vert_event("Down", ctx.L);
-        if (order_step_ended()) {
-            return false;
-        }
     }
+    note_air_flight(0.0f, false, false, true, true);
     hold_altitude(dt, ctx.terrain, transport_hover_height_);
     if (current_altitude_ != transport_hover_height_) {
         return false;

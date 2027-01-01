@@ -2521,10 +2521,14 @@ public:
     }
     /// What CalcMoveAir's horizontal motion event looks at, of the flight this tick: the planar
     /// distance to its motion target, whether it holds its top speed, and its combat tactics.
-    void note_air_flight(f32 dist, bool top_speed, bool combat) {
+    void note_air_flight(f32 dist, bool top_speed, bool combat, bool landing = false,
+                         bool landing_final = false) {
         AirFlightCold& af = ensure_air_flight();
         af.horz_far = dist > start_turn_distance_ || top_speed;
         af.horz_combat = combat;
+        af.flew = true;
+        af.comes_down = landing;
+        af.comes_down_final = landing && landing_final;
     }
     AirCombatState& air_combat() { return ensure_air_flight().air_combat; }
     const AirCombatState& air_combat() const {
@@ -3695,6 +3699,8 @@ private:
     bool bone_affected_by_deferred_pose(i32 bone) const;
     void note_motion_type_changed();
     void update_motion_horz(lua_State* L, bool crossing, const Vector3& from);
+    /// The end of CUnitMotion::CalcMoveAir.
+    bool raise_air_vert_event(lua_State* L);
     void raise_motion_horz(MotionHorz next, lua_State* L);
     MotionHorz common_motion_horz(const Vector3& at) const;
     void update_motion_turn(lua_State* L);
@@ -3867,6 +3873,9 @@ private:
         /// in combat tactics (CalcMoveAir's tests for its horizontal motion event).
         bool horz_far = false;
         bool horz_combat = false;
+        bool flew = false;
+        bool comes_down = false;
+        bool comes_down_final = false;
     };
     /// Cold shore-crossing, hover-wobble, and dive/recoil tilt state.
     struct MotionFxCold {
