@@ -88,9 +88,6 @@ public:
     /// True while a move is in progress or pending a path -- i.e. the goal
     /// has not been reached. Use this, not is_moving(), to detect arrival.
     bool busy() const { return status_ != Status::Idle; }
-    /// A move it follows, or with Moho pathing one that waits for its path: CAiNavigatorLand's
-    /// status other than Idle.
-    bool under_way() const { return is_moving() || moho_active(); }
     /// The move ended, there or given up (Moho's AINAVEVENT_Succeeded or Failed): in its unit's
     /// last motion step, or with Moho pathing in this tick's army phase.
     bool ended() const { return ended_; }
