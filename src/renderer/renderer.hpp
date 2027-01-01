@@ -247,6 +247,7 @@ public:
 
     /// The window's wheel: the UI's, with the modifier keys held now.
     void on_scroll(f64 x_offset, f64 y_offset);
+    void on_cursor_pos(f64 x, f64 y);
 
     /// Check if a GLFW key is currently pressed.
     bool is_key_pressed(int glfw_key) const;
@@ -1287,6 +1288,7 @@ private:
     };
     std::optional<MouseScrub> scrub_;
     std::optional<bool> scrub_change_;
+    i32 held_mods() const;
     /// func_ProcessMouseScrubbing: this frame's motion of a pinned pointer
     /// into `in`, and the pointer back to its pin.
     void take_scrub(CameraInput& in);

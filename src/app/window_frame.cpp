@@ -813,7 +813,7 @@ void App::Window::run_flows() {
 void App::Window::drive_scripted_mouse() {
     auto& input = renderer.ui_dispatch();
     MouseSink sink;
-    sink.cursor = [&](f64 x, f64 y) { input.on_cursor_pos(x, y); };
+    sink.cursor = [&](f64 x, f64 y, i32 mods) { input.on_cursor_pos(x, y, mods); };
     sink.button = [&](i32 button, i32 action, i32 mods) {
         input.on_mouse_button(button, action, mods);
     };

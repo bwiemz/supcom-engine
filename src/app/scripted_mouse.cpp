@@ -147,7 +147,7 @@ bool ScriptedMouse::deliver(const MouseStep& step, const MouseSink& sink) {
         pointer_.x = at[0];
         pointer_.y = at[1];
         if (sink.cursor) {
-            sink.cursor(at[0], at[1]);
+            sink.cursor(at[0], at[1], pointer_.mods);
         }
         return true;
     }

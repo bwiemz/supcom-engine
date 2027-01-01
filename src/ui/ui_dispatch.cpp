@@ -49,8 +49,8 @@ void UIDispatch::on_key(i32 key, i32 action, i32 mods) {
     e.type = (action == GLFW_RELEASE) ? UIEventType::KEY_UP
                                        : UIEventType::KEY_DOWN;
     e.key_code = key;
-    e.mouse_x = mouse_x_;
-    e.mouse_y = mouse_y_;
+    e.mouse_x = -1;
+    e.mouse_y = -1;
     e.modifiers = mods;
     e.is_repeat = (action == GLFW_REPEAT);
     pending_events_.push_back(e);
@@ -101,13 +101,14 @@ void UIDispatch::on_mouse_button(i32 button, i32 action, i32 mods, f64 now) {
     pending_events_.push_back(e);
 }
 
-void UIDispatch::on_cursor_pos(f64 x, f64 y) {
+void UIDispatch::on_cursor_pos(f64 x, f64 y, i32 mods) {
     mouse_x_ = x;
     mouse_y_ = y;
     // Coalesce consecutive mouse moves with identical button state so high-rate
     // mice don't repeat full UI hit-testing multiple times in a single frame.
     if (!pending_events_.empty() && pending_events_.back().type == UIEventType::MOUSE_MOTION &&
-        pending_events_.back().buttons == buttons_down_) {
+        pending_events_.back().buttons == buttons_down_ &&
+        pending_events_.back().modifiers == mods) {
         pending_events_.back().mouse_x = x;
         pending_events_.back().mouse_y = y;
         return;
@@ -116,6 +117,7 @@ void UIDispatch::on_cursor_pos(f64 x, f64 y) {
     e.type = UIEventType::MOUSE_MOTION;
     e.mouse_x = x;
     e.mouse_y = y;
+    e.modifiers = mods;
     e.buttons = buttons_down_;
     pending_events_.push_back(e);
 }
@@ -140,8 +142,8 @@ void UIDispatch::on_char(u32 codepoint) {
     UIEvent e;
     e.type = UIEventType::CHAR;
     e.char_code = codepoint;
-    e.mouse_x = mouse_x_;
-    e.mouse_y = mouse_y_;
+    e.mouse_x = -1;
+    e.mouse_y = -1;
     pending_events_.push_back(e);
 }
 
@@ -225,6 +227,12 @@ static void push_event_table(lua_State* L, const UIEvent& ev) {
     lua_pushstring(L, "WheelDelta");
     lua_pushnumber(L, wheel ? UIDispatch::kWheelDelta : 0);
     lua_rawset(L, -3);
+
+    if (ev.source && ev.source->lua_table_ref() >= 0) {
+        lua_pushstring(L, "Control");
+        lua_rawgeti(L, LUA_REGISTRYINDEX, ev.source->lua_table_ref());
+        lua_rawset(L, -3);
+    }
 
     if (ev.type == UIEventType::CHAR) {
         lua_pushstring(L, "CharCode");
@@ -411,42 +419,98 @@ bool UIDispatch::fire_handle_event(lua_State* L, UIControl* ctrl, const UIEvent&
 }
 
 void UIDispatch::post_event(lua_State* L, UIControl* ctrl, const UIEvent& ev) {
-    const bool wheel = ev.type == UIEventType::MOUSE_WHEEL;
     while (ctrl) {
         UIControl* const parent = ctrl->parent();
-        if (wheel && ctrl->control_type() == UIControl::ControlType::Scrollbar) {
-            if (ctrl->scroll_axis() == "Vert") {
-                scroll_by(L, *ctrl, ev.wheel_rotation <= 0 ? 1.0f : -1.0f, false);
-            }
-            return;
-        }
-        if (fire_handle_event(L, ctrl, ev)) {
-            return;
-        }
-        if (wheel && !ctrl->destroyed() && take_wheel(L, *ctrl, ev)) {
+        if (handle_event(L, *ctrl, ev)) {
             return;
         }
         ctrl = parent;
     }
 }
 
-bool UIDispatch::take_wheel(lua_State* L, UIControl& ctrl, const UIEvent& ev) {
-    auto* view = dynamic_cast<WorldView*>(&ctrl);
-    if (!view && ctrl.control_type() != UIControl::ControlType::ItemList) {
+bool UIDispatch::handle_event(lua_State* L, UIControl& ctrl, const UIEvent& ev) {
+    if (ctrl.control_type() == UIControl::ControlType::Scrollbar) {
+        return scrollbar_event(L, ctrl, ev);
+    }
+    if (fire_handle_event(L, &ctrl, ev)) {
+        return true;
+    }
+    if (ctrl.destroyed()) {
         return false;
     }
-    lua_rawgeti(L, LUA_REGISTRYINDEX, ctrl.lua_table_ref());
-    const UILayout layout = read_ui_rect_layout(L, lua_gettop(L));
-    lua_pop(L, 1);
-    if (!view) {
-        scroll_item_list(ctrl, layout.height, ev.wheel_rotation <= 0 ? 1 : -1);
-    } else if (!view->is_input_locked()) {
+    if (ctrl.control_type() == UIControl::ControlType::ItemList) {
+        return item_list_event(L, ctrl, ev);
+    }
+    auto* view = dynamic_cast<WorldView*>(&ctrl);
+    if (!view || ev.type != UIEventType::MOUSE_WHEEL) {
+        return false;
+    }
+    if (!view->is_input_locked()) {
+        lua_rawgeti(L, LUA_REGISTRYINDEX, ctrl.lua_table_ref());
+        const UILayout layout = read_ui_rect_layout(L, lua_gettop(L));
+        lua_pop(L, 1);
         view->zoom_scale(control_rect(layout.left, layout.top, layout.right, layout.bottom,
                                       layout.width, layout.height),
                          static_cast<f32>(ev.mouse_x), static_cast<f32>(ev.mouse_y),
                          static_cast<f32>(ev.wheel_rotation), static_cast<f32>(kWheelDelta));
     }
     return true;
+}
+
+bool UIDispatch::scrollbar_event(lua_State* L, UIControl& bar, const UIEvent& ev) {
+    if (is_press(ev.type) && ev.key_code == GLFW_MOUSE_BUTTON_LEFT) {
+        press_scrollbar(L, &bar, ev);
+        return true;
+    }
+    if (ev.type != UIEventType::MOUSE_WHEEL) {
+        return false;
+    }
+    if (bar.scroll_axis() == "Vert") {
+        scroll_by(L, bar, ev.wheel_rotation <= 0 ? 1.0f : -1.0f, false);
+    }
+    return true;
+}
+
+bool UIDispatch::item_list_event(lua_State* L, UIControl& list, const UIEvent& ev) {
+    switch (ev.type) {
+    case UIEventType::MOUSE_MOTION: {
+        if (!list.show_mouseover()) {
+            return false;
+        }
+        const i32 row = item_list_row(L, list, ev);
+        if (row != list.hover_item()) {
+            list.set_hover_item(row);
+            const f64 at = row;
+            run_script(L, &list, "OnMouseoverItem", &at);
+        }
+        return true;
+    }
+    case UIEventType::MOUSE_EXIT:
+        if (list.hover_item() != -1) {
+            list.set_hover_item(-1);
+            const f64 none = -1;
+            run_script(L, &list, "OnMouseoverItem", &none);
+        }
+        return true;
+    case UIEventType::BUTTON_PRESS:
+    case UIEventType::BUTTON_DCLICK: {
+        const i32 row = item_list_row(L, list, ev);
+        if (row >= 0) {
+            const f64 at = row;
+            run_script(L, &list, ev.type == UIEventType::BUTTON_PRESS ? "OnClick" : "OnDoubleClick",
+                       &at, &ev);
+        }
+        return true;
+    }
+    case UIEventType::MOUSE_WHEEL: {
+        lua_rawgeti(L, LUA_REGISTRYINDEX, list.lua_table_ref());
+        const f32 height = read_lazyvar(L, lua_gettop(L), "Height");
+        lua_pop(L, 1);
+        scroll_item_list(list, height, ev.wheel_rotation <= 0 ? 1 : -1);
+        return true;
+    }
+    default: return false;
+    }
 }
 
 namespace {
@@ -570,6 +634,7 @@ void UIDispatch::set_hover(lua_State* L, UIControl* target, const UIEvent& at) {
     if (hover_control_) {
         UIEvent exit_ev = at;
         exit_ev.type = UIEventType::MOUSE_EXIT;
+        exit_ev.source = hover_control_;
         post_event(L, hover_control_, exit_ev);
     }
     // Re-validate target after exit callback (may have destroyed it)
@@ -577,6 +642,7 @@ void UIDispatch::set_hover(lua_State* L, UIControl* target, const UIEvent& at) {
     if (target) {
         UIEvent enter_ev = at;
         enter_ev.type = UIEventType::MOUSE_ENTER;
+        enter_ev.source = target;
         post_event(L, target, enter_ev);
     }
     hover_control_ = target;
@@ -592,7 +658,7 @@ void UIDispatch::dispatch_events(lua_State* L, UIControlRegistry& registry) {
     events.swap(pending_events_);
 
     const u32 flushes = flushes_;
-    for (const auto& ev : events) {
+    for (UIEvent ev : events) {
         // A handler's FlushEvents drops the batch's rest too, as Moho's empties
         // the window's queue
         if (flushes_ != flushes) break;
@@ -616,6 +682,7 @@ void UIDispatch::dispatch_events(lua_State* L, UIControlRegistry& registry) {
             if (target && target->destroyed()) {
                 target = nullptr;
             }
+            ev.source = target;
         }
 
         // Check for active dragger — intercepts mouse events
@@ -711,22 +778,21 @@ void UIDispatch::dispatch_events(lua_State* L, UIControlRegistry& registry) {
                 swallow_next_char_ = false;
             }
             if (auto* focus = registry.keyboard_focus()) {
+                ev.source = focus;
                 if (!edit_event(L, registry, focus, ev) && !fire_handle_event(L, focus, ev) &&
                     !focus->destroyed()) {
                     item_list_key(L, focus, ev);
                 }
-            } else if (auto* capture = registry.input_capture()) fire_handle_event(L, capture, ev);
-            else if (ev.type == UIEventType::KEY_DOWN) {
+            } else if (auto* capture = registry.input_capture()) {
+                ev.source = capture;
+                fire_handle_event(L, capture, ev);
+            } else if (ev.type == UIEventType::KEY_DOWN) {
                 handle_key(L, ev);
                 if (registry.keyboard_focus() != nullptr) {
                     swallow_next_char_ = true;
                 }
             }
             continue;
-        }
-
-        if (ev.type == UIEventType::MOUSE_MOTION) {
-            hover_item_list(L, target, ev);
         }
 
         // A press on another control than the focused one: the focused one is
@@ -782,33 +848,6 @@ void UIDispatch::dispatch_events(lua_State* L, UIControlRegistry& registry) {
                 run_script(L, target, "AcquireFocus");
             }
             continue;
-        }
-
-        // A scrollbar takes a left press its script leaves
-        if (is_press(ev.type) && ev.key_code == GLFW_MOUSE_BUTTON_LEFT && target &&
-            !target->destroyed() && target->control_type() == UIControl::ControlType::Scrollbar) {
-            if (!fire_handle_event(L, target, ev) && !target->destroyed()) {
-                press_scrollbar(L, target, ev);
-            }
-            continue;
-        }
-
-        // An ItemList takes a left press on a row its script leaves: its
-        // OnClick(row, event), or OnDoubleClick for a double-click's, the
-        // press going no further (Moho's CMauiItemList). A Combo's list
-        // picks its item so, the Combo under it not toggling its list back.
-        if (is_press(ev.type) && ev.key_code == GLFW_MOUSE_BUTTON_LEFT && target &&
-            !target->destroyed() && target->control_type() == UIControl::ControlType::ItemList) {
-            const i32 row = item_list_row(L, *target, ev);
-            if (row >= 0) {
-                if (!fire_handle_event(L, target, ev) && !target->destroyed()) {
-                    const f64 at = row;
-                    run_script(L, target,
-                               ev.type == UIEventType::BUTTON_PRESS ? "OnClick" : "OnDoubleClick",
-                               &at, &ev);
-                }
-                continue;
-            }
         }
 
         post_event(L, target, ev);
@@ -934,30 +973,6 @@ bool UIDispatch::item_list_key(lua_State* L, UIControl* list, const UIEvent& ev)
     const f64 row = list->selection();
     run_script(L, list, "OnKeySelect", &row);
     return true;
-}
-
-void UIDispatch::hover_item_list(lua_State* L, UIControl* target, const UIEvent& ev) {
-    UIControl* const list = target && !target->destroyed() &&
-                                    target->control_type() == UIControl::ControlType::ItemList &&
-                                    target->show_mouseover()
-                                ? target
-                                : nullptr;
-    const i32 row = list ? item_list_row(L, *list, ev) : -1;
-    if (list == mouseover_list_ && row == mouseover_row_) {
-        return;
-    }
-    if (mouseover_list_ && mouseover_list_ != list && mouseover_row_ >= 0) {
-        mouseover_list_->set_hover_item(-1);
-        const f64 none = -1;
-        run_script(L, mouseover_list_, "OnMouseoverItem", &none);
-    }
-    if (list && (list == mouseover_list_ || row >= 0)) {
-        list->set_hover_item(row);
-        const f64 at = row;
-        run_script(L, list, "OnMouseoverItem", &at);
-    }
-    mouseover_list_ = list;
-    mouseover_row_ = row;
 }
 
 void UIDispatch::update_controls(lua_State* L, UIControlRegistry& registry,
@@ -1241,10 +1256,6 @@ void UIDispatch::movie_frame(lua_State* L, UIControl* ctrl, f64 dt) {
 void UIDispatch::prune_destroyed() {
     if (hover_control_ && hover_control_->destroyed()) hover_control_ = nullptr;
     if (thumb_drag_ && thumb_drag_->destroyed()) thumb_drag_ = nullptr;
-    if (mouseover_list_ && mouseover_list_->destroyed()) {
-        mouseover_list_ = nullptr;
-        mouseover_row_ = -1;
-    }
 }
 
 } // namespace osc::ui

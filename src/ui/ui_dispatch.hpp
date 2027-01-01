@@ -51,6 +51,7 @@ struct UIEvent {
     /// a press holds its button, a release no longer does. A key event
     /// has none.
     u8 buttons = 0;
+    UIControl* source = nullptr; ///< mSource
 };
 
 constexpr u8 kMouseLeft = 1;
@@ -79,7 +80,7 @@ public:
     void on_mouse_button(i32 button, i32 action, i32 mods, f64 now = -1.0);
     static constexpr f64 kDoubleClickSeconds = 0.5;
     static constexpr f64 kDoubleClickPixels = 2.0;
-    void on_cursor_pos(f64 x, f64 y);
+    void on_cursor_pos(f64 x, f64 y, i32 mods = 0);
     /// GLFW's offsets, 1.0 a notch. macOS turns a mouse wheel's scroll
     /// sideways while Shift is held.
     void on_scroll(f64 x_offset, f64 y_offset, i32 mods);
@@ -104,8 +105,6 @@ public:
     void forget_controls() {
         hover_control_ = nullptr;
         thumb_drag_ = nullptr;
-        mouseover_list_ = nullptr;
-        mouseover_row_ = -1;
         alpha_masks_.clear();
     }
     /// Clear cached raw pointers to any controls marked destroyed (call before
@@ -136,13 +135,12 @@ private:
     /// Fire HandleEvent on a control. Returns true if event was consumed.
     bool fire_handle_event(lua_State* L, UIControl* ctrl, const UIEvent& ev);
     /// HandleEvent up from a control until one consumes it (CMauiControl::PostEvent).
-    /// A scrollbar takes the wheel without its script (CMauiScrollbar::HandleEvent
-    /// runs none), scrolling its scrollable a line if it is vertical.
     void post_event(lua_State* L, UIControl* ctrl, const UIEvent& ev);
-    /// A wheel turn a control's script leaves, as its HandleEvent in Moho
-    /// takes it: an ItemList scrolls a line, a world view zooms. Whether it
-    /// took it.
-    bool take_wheel(lua_State* L, UIControl& ctrl, const UIEvent& ev);
+    bool handle_event(lua_State* L, UIControl& ctrl, const UIEvent& ev);
+    /// CMauiScrollbar::HandleEvent
+    bool scrollbar_event(lua_State* L, UIControl& bar, const UIEvent& ev);
+    /// CMauiItemList::HandleEvent
+    bool item_list_event(lua_State* L, UIControl& list, const UIEvent& ev);
     /// The root frame's control, or null.
     UIControl* root_frame(lua_State* L);
     /// The control under the mouse at (x, y): under the top input capture,
@@ -185,9 +183,6 @@ private:
     void press_scrollbar(lua_State* L, UIControl* bar, const UIEvent& ev);
     /// The dragged thumb follows the mouse until its button is let go
     void drag_thumb(lua_State* L, const UIEvent& ev);
-    /// The mouse over an ItemList's row (Moho's CMauiItemList): its
-    /// OnMouseoverItem(row) when the row changes, -1 once off its rows
-    void hover_item_list(lua_State* L, UIControl* target, const UIEvent& ev);
 
     std::vector<UIEvent> pending_events_;
     u32 flushes_ = 0; ///< drop_pending_events calls: one in a handler ends its batch
@@ -203,8 +198,6 @@ private:
     UIControl* hover_control_ = nullptr;
     UIControl* thumb_drag_ = nullptr; ///< the scrollbar whose thumb is dragged
     f32 thumb_grab_ = 0;              ///< where along its thumb it was taken
-    UIControl* mouseover_list_ = nullptr; ///< the ItemList told of a row under the mouse
-    i32 mouseover_row_ = -1;              ///< that row
     /// True right after an unfocused KEY_DOWN acquired keyboard focus (e.g. `~`
     /// opening the console), so GLFW's paired CHAR for that same key press is
     /// not immediately delivered to the newly focused Edit control.
