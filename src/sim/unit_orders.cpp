@@ -3858,30 +3858,24 @@ std::optional<OrderStep> Unit::guard_look(UnitCommand& cmd, const Unit* guarded,
         (weapon->ignore_if_disabled && !weapon->enabled)) {
         return std::nullopt;
     }
-    Entity* enemy = nullptr;
+    EntityId enemy_id;
     if (const SpeculativeOrderPlan* plan = speculative_order_plan();
         plan && plan->entry && plan->world_epoch &&
         *plan->world_epoch == plan->snapshot_world_epoch && plan->entry->unit == this &&
         plan->entry->has_enemy_scan && !plan->entry->is_patrol &&
         plan->entry->command_id == cmd.command_id &&
         owner_weapon_epoch() == plan->entry->owner_epoch &&
-        weapon->target_entity_id == plan->entry->assumed_current_target &&
+        weapon->target_key() == plan->entry->assumed_current_target &&
         weapon->query_digest() == plan->entry->weapon_digest) {
-        enemy = plan->entry->best_id ? ctx.registry.find(plan->entry->best_id) : nullptr;
+        enemy_id = plan->entry->best_id;
     } else {
-        const u32 enemy_mask = ctx.sim->enemy_army_mask(own_army);
-        const auto keep = [&](const Entity& e) {
-            return weapon->passes_enemy_filters(*this, static_cast<const Unit&>(e), ctx.sim,
-                                                ctx.registry);
-        };
-        thread_local std::vector<Entity*> candidates;
-        ctx.registry.units_in_radius_for_armies_into(position().x, position().z, guard_scan_radius_,
-                                                     enemy_mask, /*include_overflow=*/true,
-                                                     candidates, keep);
-        enemy = weapon->find_best_enemy_filtered(*this, candidates, guard_scan_radius_, false,
-                                                 ctx.sim, ctx.registry);
+        enemy_id = guard_enemy(*weapon, *ctx.sim, ctx.registry);
     }
-    if (!enemy) return std::nullopt;
+    const ReconBlip* blip = enemy_id ? ctx.sim->find_blip(enemy_id) : nullptr;
+    const Entity* enemy = enemy_id && !blip ? ctx.registry.find(enemy_id) : nullptr;
+    if (!enemy && !blip) {
+        return std::nullopt;
+    }
     if (guard_takes_place(guarded)) {
         leave_guard_place(cmd, ctx.sim);
     }
@@ -3889,8 +3883,11 @@ std::optional<OrderStep> Unit::guard_look(UnitCommand& cmd, const Unit* guarded,
     // leashed to what it guards.
     UnitCommand attack;
     attack.type = CommandType::Attack;
-    attack.target_id = enemy->entity_id();
-    attack.target_pos = enemy->position();
+    attack.target_id = enemy_id;
+    attack.target_pos = blip ? blip->position : enemy->position();
+    if (blip) {
+        ctx.sim->aim_at_blip(attack);
+    }
     ctx.sim->pick_target_point(attack);
     attack.leash_anchor_id = guarded ? guarded->entity_id() : EntityId();
     attack.leash_anchor_pos = ref;

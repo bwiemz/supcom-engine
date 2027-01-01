@@ -37,6 +37,13 @@ struct LiveWeaponTrack {
     ~LiveWeaponTrack();
 };
 
+struct EnemyPick {
+    Entity* unit = nullptr;
+    const ReconBlip* blip = nullptr;
+    explicit operator bool() const { return unit || blip; }
+    EntityId key() const;
+};
+
 class Weapon : private LiveWeaponTrack {
 public:
     /// Whether `ptr` points to a currently alive C++ Weapon instance.
@@ -353,6 +360,13 @@ public:
     Entity* find_best_enemy_filtered(const Unit& owner, const std::vector<Entity*>& candidates,
                                      f32 range, bool use_3d, const SimState* sim,
                                      const EntityRegistry& registry) const;
+    /// Moho's FindBestEnemy over Unit::mBlipsInRange.
+    EnemyPick find_best_enemy_or_blip(const Unit& owner, const std::vector<Entity*>& candidates,
+                                      const std::vector<const ReconBlip*>& blips, f32 range,
+                                      bool use_3d, const SimState* sim,
+                                      const EntityRegistry& registry) const;
+    /// CanWeaponAttackEntityTarget for a recon blip.
+    bool can_attack_blip(const ReconBlip& blip, const Unit& source) const;
     /// All pure per-candidate enemy filters hoisted ahead of sorting (may_target, do_not_target,
     /// blacklist, cloak/omni targetability, can_attack, passes_over). Set `ignore_blacklist` when
     /// simulating a unit whose blacklist will clear on move before update_targeting runs.
@@ -574,12 +588,13 @@ private:
     /// Moho's GetVelocity of its target's entity: the blip's own when it holds one.
     Vector3 target_velocity(const Entity& target) const;
     /// Internal find_best_enemy implementation; `filters_checked` skips pure filters already
-    /// hoisted into the spatial-grid predicate (`update_targeting`), and `current_id` overrides
-    /// `target_entity_id` for read-only speculative evaluation.
-    Entity* find_best_enemy_impl(const Unit& owner, const std::vector<Entity*>& candidates,
-                                 f32 range, bool use_3d, const SimState* sim,
-                                 const EntityRegistry& registry, bool may_target_checked,
-                                 bool filters_checked, EntityId current_id) const;
+    /// hoisted into the spatial-grid predicate (`update_targeting`), and `current_key` overrides
+    /// `target_key()` for read-only speculative evaluation.
+    EnemyPick find_best_enemy_impl(const Unit& owner, const std::vector<Entity*>& candidates,
+                                   const std::vector<const ReconBlip*>& blips, f32 range,
+                                   bool use_3d, const SimState* sim, const EntityRegistry& registry,
+                                   bool may_target_checked, bool filters_checked,
+                                   EntityId current_key) const;
     /// Cached muzzle bone lookup (SimThread-only; guarded by owner.bone_data()).
     i32 resolve_muzzle_bone(const Unit& owner) const;
 

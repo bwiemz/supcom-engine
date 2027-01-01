@@ -2466,6 +2466,18 @@ Vector3 SimState::blip_target_point(const ReconBlip& blip, i32 target_point) con
             blip.position.z + anchor.z};
 }
 
+void SimState::jamming_blips(const Unit& unit, u32 army, std::vector<const ReconBlip*>& out) const {
+    if (army >= ReconBlip::kArmies || !jams(unit)) {
+        return;
+    }
+    for (const EntityId id : unit.recon_blips()) {
+        const ReconBlip* blip = find_blip(id);
+        if (blip && blip->used_by(army) && (blip->flags[army] & kReconKnownFake) == 0) {
+            out.push_back(blip);
+        }
+    }
+}
+
 void SimState::aim_at_blip(UnitCommand& command) const {
     const ReconBlip* blip = find_blip(command.target_id);
     if (!blip) {

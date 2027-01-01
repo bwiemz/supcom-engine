@@ -4394,6 +4394,85 @@ TEST_CASE("An attack on a jammer's fake closes in on the fake, and its weapons h
     }
 }
 
+namespace {
+
+struct JammedWorld {
+    Recon w{2};
+    Unit* a = nullptr;
+    Unit* jammer = nullptr;
+    Weapon* gun = nullptr;
+    osc::sim::EntityId fake;
+    f32 to_jammer = 0.0f;
+
+    JammedWorld(bool gathers, bool guard, bool auto_attack) {
+        w.eye("eye", 0, 40.0f, 100.0f, "Radar", 150.0f);
+        jammer = &w.make("j", "tank", 2, 120.0f, 100.0f);
+        jammer->set_jammer(1, 9.0f, 10.0f);
+        jammer->add_intel("Jammer", 0.0f);
+        jammer->enable_intel("Jammer");
+        tick_until([&] { w.sim.tick(); }, "army 1 holds the fake", 20,
+                   [&] { return w.sim.held_fakes(0).size() == 1; });
+        fake = w.sim.held_fakes(0).front().blip;
+        const osc::sim::Vector3 at = w.sim.find_blip(fake)->position;
+        const f32 dx = at.x - jammer->position().x;
+        const f32 dz = at.z - jammer->position().z;
+        const f32 off = std::sqrt(dx * dx + dz * dz);
+        REQUIRE(off > 0.5f);
+        to_jammer = off + 19.5f;
+        a = &w.make("a", "tank", 1, at.x + dx / off * 19.5f, at.z + dz / off * 19.5f);
+        a->add_command_cap("RULEUCC_Attack");
+        a->add_command_cap("RULEUCC_Guard");
+        a->set_guard_scan_radius(gathers ? to_jammer + 1.0f : to_jammer - 0.25f);
+        gun = &w.arm(*a, nullptr);
+        gun->max_range = 20.0f;
+        gun->tracking_radius = 1.0f;
+        gun->damage = 0.0f;
+        gun->auto_initiate_attack_command = auto_attack;
+        if (guard) {
+            UnitCommand cmd;
+            cmd.type = CommandType::Guard;
+            cmd.target_pos = a->position();
+            w.sim.schedule_command(0, {a->entity_id()}, cmd, true);
+        }
+    }
+};
+
+} // namespace
+
+TEST_CASE("A weapon's search takes a jammer's fake its army doesn't know to be fake, the jammer "
+          "within its unit's GuardScanRadius; FAF's exe only under an order of a kind 0x30 holds",
+          "[tick-phases][recon][blip][weapons]") {
+    const bool gathers = GENERATE(true, false);
+    const bool faf = GENERATE(false, true);
+    CAPTURE(gathers, faf);
+    JammedWorld j(gathers, false, false);
+    j.w.sim.set_faf_exe(faf);
+    for (int i = 0; i < 5; ++i) {
+        j.w.sim.tick();
+    }
+    if (gathers && !faf) {
+        CHECK(j.gun->target_blip == j.fake);
+        CHECK(j.gun->target_entity_id == j.jammer->entity_id());
+    } else {
+        CHECK_FALSE(j.gun->target_blip);
+        CHECK_FALSE(j.gun->target_entity_id);
+    }
+}
+
+TEST_CASE("A guard and a weapon that starts its own attacks attack a jammer's fake they find",
+          "[tick-phases][recon][blip][weapons]") {
+    const bool guard = GENERATE(true, false);
+    CAPTURE(guard);
+    JammedWorld j(true, guard, !guard);
+    tick_until([&] { j.w.sim.tick(); }, "it attacks the fake", 40,
+               [&] {
+                   const auto& queue = j.a->command_queue();
+                   return std::any_of(queue.begin(), queue.end(), [&](const UnitCommand& c) {
+                       return c.type == CommandType::Attack && c.blip == j.fake;
+                   });
+               });
+}
+
 TEST_CASE("A launch in its weapon's band with a missile fires in the order's first tick, whatever "
           "its aim and fire clock, and ends by its unit's Busy",
           "[tick-phases][launch]") {

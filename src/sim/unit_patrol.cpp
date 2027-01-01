@@ -216,26 +216,17 @@ bool Unit::speculate_order_scan(const EntityRegistry& registry, const SimState& 
     out.is_patrol = is_patrol;
 
     if (can_enemy_scan) {
-        const u32 enemy_mask = sim.enemy_army_mask(own_army);
-        const f32 radius = guard_scan_radius();
-        Entity* best = nullptr;
+        EntityId best;
         if (is_patrol) {
-            best = best_near_enemy(cmd, *weapon, sim, registry);
+            const Entity* found = best_near_enemy(cmd, *weapon, sim, registry);
+            best = found ? found->entity_id() : EntityId();
         } else {
-            thread_local std::vector<Entity*> candidates;
-            const auto keep = [&](const Entity& e) {
-                return weapon->passes_enemy_filters(*this, static_cast<const Unit&>(e), &sim,
-                                                    registry);
-            };
-            registry.units_in_radius_for_armies_into(position().x, position().z, radius, enemy_mask,
-                                                     /*include_overflow=*/true, candidates, keep);
-            best =
-                weapon->find_best_enemy_filtered(*this, candidates, radius, false, &sim, registry);
+            best = guard_enemy(*weapon, sim, registry);
         }
         out.has_enemy_scan = true;
         out.weapon_digest = weapon->query_digest();
-        out.assumed_current_target = weapon->target_entity_id;
-        out.best_id = best ? best->entity_id() : EntityId{};
+        out.assumed_current_target = weapon->target_key();
+        out.best_id = best;
     }
 
     if (can_work_scan && !out.best_id) {
@@ -349,6 +340,56 @@ void Unit::gather_near_enemies(const SimState& sim, const EntityRegistry& regist
     }
 }
 
+void Unit::jamming_blips_about(const SimState& sim, const EntityRegistry& registry,
+                               std::vector<const ReconBlip*>& out) const {
+    const i32 own_army = army();
+    if (own_army < 0 || static_cast<size_t>(own_army) >= sim.army_count()) {
+        return;
+    }
+    f32 radius = 0.0f;
+    if (!registry.faf_exe() ||
+        (!command_queue_.empty() && (moho_command_number(command_queue_.front()) & 0x30) != 0)) {
+        radius = guard_scan_radius_;
+    }
+    if (!is_being_built()) {
+        for (const auto& w : weapons_) {
+            if (w->enabled && !w->manual_fire) {
+                radius = std::max({radius, w->max_range, w->max_range * w->tracking_radius});
+            }
+        }
+    }
+    const auto viewer = static_cast<u32>(own_army);
+    thread_local std::vector<Entity*> jammers;
+    registry.units_in_radius_for_armies_into(
+        position().x, position().z, radius, sim.enemy_army_mask(own_army),
+        /*include_overflow=*/true, jammers, [&](const Entity& e) {
+            const auto& enemy = static_cast<const Unit&>(e);
+            return !enemy.is_dying() && sim.jams(enemy) && sim.weapons_know(enemy, viewer) &&
+                   !sim.outside_no_rush(own_army, enemy.position());
+        });
+    for (const Entity* e : jammers) {
+        sim.jamming_blips(static_cast<const Unit&>(*e), viewer, out);
+    }
+}
+
+EntityId Unit::guard_enemy(const Weapon& weapon, const SimState& sim,
+                           const EntityRegistry& registry) const {
+    const auto keep = [&](const Entity& e) {
+        return weapon.passes_enemy_filters(*this, static_cast<const Unit&>(e), &sim, registry);
+    };
+    thread_local std::vector<Entity*> candidates;
+    registry.units_in_radius_for_armies_into(position().x, position().z, guard_scan_radius_,
+                                             sim.enemy_army_mask(army()),
+                                             /*include_overflow=*/true, candidates, keep);
+    thread_local std::vector<const ReconBlip*> jammed;
+    jammed.clear();
+    jamming_blips_about(sim, registry, jammed);
+    return weapon
+        .find_best_enemy_or_blip(*this, candidates, jammed, guard_scan_radius_, false, &sim,
+                                 registry)
+        .key();
+}
+
 Entity* Unit::best_near_enemy(const UnitCommand& cmd, const Weapon& weapon, const SimState& sim,
                               const EntityRegistry& registry) const {
     if (!near_enemies_) {
@@ -395,7 +436,7 @@ Entity* Unit::find_patrol_target(const UnitCommand& cmd, SimContext& ctx) {
         plan->entry->has_enemy_scan && plan->entry->is_patrol &&
         plan->entry->command_id == cmd.command_id &&
         owner_weapon_epoch() == plan->entry->owner_epoch &&
-        weapon->target_entity_id == plan->entry->assumed_current_target &&
+        weapon->target_key() == plan->entry->assumed_current_target &&
         weapon->query_digest() == plan->entry->weapon_digest) {
         return plan->entry->best_id ? ctx.registry.find(plan->entry->best_id) : nullptr;
     }

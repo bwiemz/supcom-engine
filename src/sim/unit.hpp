@@ -1707,6 +1707,12 @@ public:
         return {near_enemies_->looked_at, static_cast<u32>(near_enemies_->ids.size())};
     }
     void gather_near_enemies(const SimState& sim, const EntityRegistry& registry);
+    /// Unit::UpdateBlipsInRange's jamming blips.
+    void jamming_blips_about(const SimState& sim, const EntityRegistry& registry,
+                             std::vector<const ReconBlip*>& out) const;
+    /// CUnitGuardTask::GetBestEnemy.
+    EntityId guard_enemy(const Weapon& weapon, const SimState& sim,
+                         const EntityRegistry& registry) const;
     /// Whether Moho's FindBestEnemy skips `enemy` whatever the weapon.
     bool passes_over(const Unit& enemy, const SimState* sim, const EntityRegistry& registry) const;
     /// A weapon with AutoInitiateAttackCommand picked `target`: the unit
