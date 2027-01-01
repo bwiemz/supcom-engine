@@ -463,6 +463,36 @@ TEST_CASE("A jammer's fake the player can't tell from real is under the cursor, 
     CHECK(w.check("assert(GetUnitById(fake) == nil, 'its own army holds no fake of it')"));
 }
 
+TEST_CASE("A jammer's fake off the playable area is not under the cursor", "[ui][blip][jammer]") {
+    const bool off = GENERATE(false, true);
+    CAPTURE(off);
+    BlipWorld w;
+    Unit& jammer = w.add(2, "uel0201", 100.0f, 170.0f);
+    jammer.set_motion_type("RULEUMT_Land");
+    jammer.set_jammer(3, 5.0f, 15.0f);
+    jammer.init_intel("Jammer", 20.0f);
+    jammer.enable_intel("Jammer");
+    w.own->init_intel("Radar", 90.0f);
+    w.own->enable_intel("Radar");
+    std::optional<osc::sim::SimState::HeldFake> fake;
+    for (int i = 0; i < 12 && !fake; ++i) {
+        w.sim.tick();
+        for (const auto& f : w.sim.held_fakes(0)) {
+            if (f.sensed && !f.known_fake) {
+                fake = f;
+                break;
+            }
+        }
+    }
+    REQUIRE(fake);
+    if (off) {
+        w.sim.set_playable_rect(fake->position.x + 10.0f, fake->position.z + 10.0f,
+                                fake->position.x + 60.0f, fake->position.z + 60.0f);
+    }
+
+    CHECK((w.input.unit_under(w.sim, fake->position.x, fake->position.z) == fake->blip) == !off);
+}
+
 TEST_CASE("GetRolloverInfo's focus is the target the player's unit took last, of the weapon that "
           "names it",
           "[ui][blip][rollover][weapons]") {

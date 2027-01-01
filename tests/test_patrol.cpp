@@ -3285,3 +3285,59 @@ TEST_CASE("A patrol's fight ends as its patrol point is moved, and the patrol go
         CHECK(head.target_pos.z == 100.0f);
     }
 }
+
+TEST_CASE("The cursor skips a unit in a carrier and another army's held or off the playable area",
+          "[selection]") {
+    const int army = GENERATE(0, 1);
+    const std::string held =
+        GENERATE(as<std::string>{}, "", "TRANSPORTATION", "CARRIER", "parent", "off");
+    CAPTURE(army, held);
+    LuaGuard g;
+    SimState sim(g.L, nullptr);
+    flat(sim);
+    two_armies(sim);
+    Unit* unit = still(sim, army, 40.0f, 40.0f);
+    Unit* holder = still(sim, army, 100.0f, 100.0f);
+    if (held == "TRANSPORTATION" || held == "CARRIER") {
+        holder->add_category(held);
+        unit->set_transport_id(holder->entity_id());
+    } else if (held == "parent") {
+        unit->set_parent(holder->entity_id(), 0);
+    } else if (held == "off") {
+        sim.set_playable_rect(0.0f, 0.0f, 30.0f, 30.0f);
+    }
+    osc::renderer::InputHandler input;
+    input.set_player_army(0);
+
+    const bool picked = input.unit_under(sim, 40.0f, 40.0f) == unit->entity_id();
+    CHECK(picked == (held != "CARRIER" && (army == 0 || held.empty())));
+}
+
+TEST_CASE("A right click reclaims no unit aboard a transport or attached to an entity",
+          "[reclaim]") {
+    const std::string held = GENERATE(as<std::string>{}, "", "transport", "parent");
+    CAPTURE(held);
+    LuaGuard g;
+    SimState sim(g.L, nullptr);
+    flat(sim);
+    two_armies(sim);
+    Unit* eng = engineer(sim, 10.0f, 10.0f);
+    eng->add_command_cap("RULEUCC_Move");
+    eng->add_command_cap("RULEUCC_Reclaim");
+    Unit* target = still(sim, 0, 40.0f, 10.0f);
+    target->add_category("RECLAIMFRIENDLY");
+    target->add_category("RECLAIMABLE");
+    Unit* holder = still(sim, 0, 100.0f, 100.0f);
+    if (held == "transport") {
+        target->set_transport_id(holder->entity_id());
+    } else if (held == "parent") {
+        target->set_parent(holder->entity_id(), 0);
+    }
+    osc::renderer::InputHandler input;
+    input.set_player_army(0);
+    input.set_selected({eng->entity_id()});
+
+    const auto orders = input.right_click_orders(sim, 40.0f, 10.0f);
+    REQUIRE(orders.size() == 1);
+    CHECK((orders.front().first.type == CommandType::Reclaim) == held.empty());
+}
