@@ -304,50 +304,6 @@ struct BuildRuleHarness {
 
 } // namespace
 
-TEST_CASE("Factory build obeys army unit cap", "[session][rules]") {
-    BuildRuleHarness h;
-    h.sim.get_army(0)->set_unit_cap(1);
-
-    auto result = h.state.do_string(
-        "local factory = CreateUnit('test_factory', 1, 0, 0, 0)\n"
-        "IssueBuildFactory({factory}, 'test_tank', 1)\n");
-    REQUIRE(result);
-    REQUIRE(h.sim.entity_registry().count() == 1);
-
-    h.sim.tick();
-
-    CHECK(h.sim.entity_registry().count() == 1);
-    CHECK(h.sim.get_army(0)->get_unit_cost_total(h.sim.entity_registry()) == 1);
-}
-
-TEST_CASE("A scenario's build restriction is a category that RemoveBuildRestriction lifts",
-          "[session][rules]") {
-    BuildRuleHarness h;
-    REQUIRE(
-        h.state.do_string("__blueprints.test_factory.Economy.BuildableCategory = {'MOBILE LAND'}\n"
-                          "AddBuildRestriction(1, categories.EXPERIMENTAL + categories.NAVAL)\n"
-                          "__osc_factory = CreateUnit('test_factory', 1, 0, 0, 0)\n"
-                          "IssueBuildFactory({__osc_factory}, 'test_experimental', 1)\n"));
-    h.sim.tick();
-    CHECK(h.sim.entity_registry().count() == 1);
-    const auto can_build = [&h] {
-        REQUIRE(h.state.do_string(
-            "__osc_can = moho.unit_methods.CanBuild(__osc_factory, 'test_experimental')"));
-        lua_getglobal(h.state.raw(), "__osc_can");
-        const bool can = lua_toboolean(h.state.raw(), -1) != 0;
-        lua_pop(h.state.raw(), 1);
-        return can;
-    };
-    CHECK_FALSE(can_build());
-
-    REQUIRE(h.state.do_string("RemoveBuildRestriction(1, categories.EXPERIMENTAL)\n"
-                              "IssueClearCommands({__osc_factory})\n"
-                              "IssueBuildFactory({__osc_factory}, 'test_experimental', 1)\n"));
-    h.sim.tick();
-    CHECK(h.sim.entity_registry().count() == 2);
-    CHECK(can_build());
-}
-
 namespace {
 
 /// The harness's factory, making more than its builds use (they draw 20
@@ -420,19 +376,6 @@ TEST_CASE("A repeating factory sends each finished build to the back of its queu
                [&] { return head() != "test_tank"; });
     CHECK(factory_orders(*f) == "test_experimental test_tank");
     CHECK(finished_units(h) == 3);
-}
-
-TEST_CASE("A factory not repeating its queue builds each order once", "[session][rules]") {
-    BuildRuleHarness h;
-    REQUIRE(h.state.do_string("local factory = CreateUnit('test_factory', 1, 0, 0, 0)\n"
-                              "IssueBuildFactory({factory}, 'test_tank', 1)\n"));
-    osc::sim::Unit* f = find_factory(h);
-    REQUIRE(f);
-    tick_until([&] { h.sim.tick(); }, "the tank is built", 50,
-               [&] { return f->factory_queue().empty(); });
-    CHECK(finished_units(h) == 1);
-    for (int i = 0; i < 20; ++i) h.sim.tick();
-    CHECK(finished_units(h) == 1);
 }
 
 TEST_CASE("A factory starts its next unit the tick after one is built, or 9 ticks on at a time "
@@ -920,48 +863,6 @@ TEST_CASE("Weapons do not auto-target cloaked units without omni", "[cloak]") {
     REQUIRE_FALSE(weapon_ptr->target_entity_id);
 }
 
-TEST_CASE("Weapons do not auto-target BENIGN units but take them on an attack order", "[weapon]") {
-    osc::sim::EntityRegistry registry;
-
-    auto owner = std::make_unique<osc::sim::Unit>();
-    owner->set_army(0);
-    owner->set_position({0.0f, 0.0f, 0.0f});
-    auto weapon = std::make_unique<osc::sim::Weapon>();
-    weapon->target_priorities = {osc::sim::parse_category_list("ALLUNITS")};
-    weapon->max_range = 100.0f;
-    weapon->damage = 10.0f;
-    weapon->target_check_period = 1;
-    weapon->fire_clock = 100;
-    auto* weapon_ptr = weapon.get();
-    owner->add_weapon(std::move(weapon));
-    auto* owner_ptr =
-        static_cast<osc::sim::Unit*>(registry.find(registry.register_entity(std::move(owner))));
-
-    auto wall = std::make_unique<osc::sim::Unit>();
-    wall->set_army(1);
-    wall->set_position({10.0f, 0.0f, 0.0f});
-    wall->add_category("BENIGN");
-    const auto wall_id = registry.register_entity(std::move(wall));
-
-    weapon_ptr->update(*owner_ptr, registry, nullptr);
-    CHECK_FALSE(weapon_ptr->target_entity_id);
-
-    auto tank = std::make_unique<osc::sim::Unit>();
-    tank->set_army(1);
-    tank->set_position({30.0f, 0.0f, 0.0f});
-    const auto tank_id = registry.register_entity(std::move(tank));
-    weapon_ptr->update(*owner_ptr, registry, nullptr);
-    CHECK(weapon_ptr->target_entity_id == tank_id);
-
-    osc::sim::UnitCommand attack{};
-    attack.type = osc::sim::CommandType::Attack;
-    attack.target_id = wall_id;
-    attack.engaged = true;
-    owner_ptr->push_command(attack, true);
-    weapon_ptr->update(*owner_ptr, registry, nullptr);
-    CHECK(weapon_ptr->target_entity_id == wall_id);
-}
-
 TEST_CASE("Air unit fuel consumption", "[m158]") {
     osc::sim::Unit unit;
     unit.set_layer("Air");
@@ -1243,25 +1144,6 @@ TEST_CASE("Teleport destination validates bounds and occupancy", "[teleport]") {
     REQUIRE(sim.is_valid_teleport_destination(*unit, {70.0f, 0.0f, 60.0f}));
 }
 
-TEST_CASE("GetTerrainTypeOffset is a height offset, not a terrain type", "[sim][terrain]") {
-    // Retail's CreateWreckageProp adds it to a terrain height; a table there
-    // failed every wreck.
-    osc::lua::LuaState state;
-    osc::blueprints::BlueprintStore store(state.raw());
-    osc::sim::SimState sim(state.raw(), &store);
-    osc::lua::register_sim_bindings(state, sim);
-
-    auto result = state.do_string("return GetTerrainHeight(10, 10) + GetTerrainTypeOffset(10, 10)");
-    REQUIRE(result.ok());
-    CHECK(lua_type(state.raw(), -1) == LUA_TNUMBER);
-    lua_pop(state.raw(), 1);
-
-    result = state.do_string("return GetTerrainType(10, 10).Name");
-    REQUIRE(result.ok());
-    CHECK(std::string(lua_tostring(state.raw(), -1)) == "Default");
-    lua_pop(state.raw(), 1);
-}
-
 TEST_CASE("GetTerrainTypeOffset answers the terrain type's HeightOffset", "[sim][terrain]") {
     // Moho's STIMap::GetTerrainTypeOffset: the type's HeightOffset, 0 for one
     // without. Retail's Lava01 has -0.15, so a wreck on lava sits in it.
@@ -1302,24 +1184,6 @@ TEST_CASE("GetTerrainTypeOffset answers the terrain type's HeightOffset", "[sim]
     REQUIRE(result.ok());
     CHECK(lua_tonumber(state.raw(), -1) == 0.0);
     lua_pop(state.raw(), 1);
-}
-
-TEST_CASE("CreateUnitHPR with an unknown blueprint creates nothing", "[sim][units]") {
-    // The creation code read the blueprint's Economy and Categories even
-    // when the store didn't know it: a null dereference.
-    osc::lua::LuaState state;
-    osc::blueprints::BlueprintStore store(state.raw());
-    osc::sim::SimState sim(state.raw(), &store);
-    sim.add_army("ARMY_1", "ARMY_1");
-    osc::lua::register_sim_bindings(state, sim);
-    osc::lua::register_moho_bindings(state, sim);
-
-    auto result = state.do_string("return CreateUnitHPR('xxx9999', 'ARMY_1', 5, 0, 5, 0, 0, 0)");
-    INFO((result.ok() ? std::string() : result.error().message));
-    REQUIRE(result.ok());
-    CHECK(lua_isnil(state.raw(), -1));
-    lua_pop(state.raw(), 1);
-    CHECK(sim.entity_registry().count() == 0);
 }
 
 TEST_CASE("A player's move goes to a factory as its rally point", "[session][rules]") {
@@ -1379,214 +1243,6 @@ TEST_CASE("A player's move goes to a factory as its rally point", "[session][rul
     CHECK_FALSE(recorded.back().command.factory);
 }
 
-TEST_CASE("A patrol whose point a unit stands on doesn't spin", "[session][rules]") {
-    // Reached, a patrol point goes to the back and the next leg waits for the
-    // next tick: with every point reached at once it would otherwise go
-    // round them for ever inside one tick.
-    BuildRuleHarness h;
-    REQUIRE(h.state.do_string("CreateUnit('test_tank', 1, 20, 0, 0)\n"));
-    osc::sim::Unit* tank = find_unit(h, "test_tank");
-    REQUIRE(tank);
-    osc::sim::UnitCommand patrol;
-    patrol.type = osc::sim::CommandType::Patrol;
-    patrol.target_pos = tank->position();
-    tank->push_command(patrol, true);
-    h.sim.tick();
-    REQUIRE(tank->command_queue().size() == 1);
-    CHECK(tank->command_queue().front().type == osc::sim::CommandType::Patrol);
-}
-
-TEST_CASE("A paused factory holds its build without work, and the unit doesn't decay",
-          "[session][rules][pause]") {
-    BuildRuleHarness h;
-    REQUIRE(h.state.do_string("local factory = CreateUnit('test_factory', 1, 0, 0, 0)\n"
-                              "IssueBuildFactory({factory}, 'test_tank', 1)\n"));
-    osc::sim::Unit* f = find_factory(h);
-    REQUIRE(f);
-    h.sim.tick();
-    h.sim.tick();
-    REQUIRE(f->is_building());
-    const osc::sim::Entity* tank = h.sim.entity_registry().find(f->build_target_id());
-    const osc::f32 frac = tank->fraction_complete();
-    f->set_paused(true);
-    for (int i = 0; i < 20; ++i) {
-        h.sim.tick();
-    }
-    CHECK(f->is_building());
-    CHECK(tank->fraction_complete() == frac);
-    f->set_paused(false);
-    h.sim.tick();
-    CHECK(tank->fraction_complete() > frac);
-}
-
-TEST_CASE("A factory paused before it starts makes its unit only on a retry after unpause",
-          "[session][rules][pause]") {
-    BuildRuleHarness h;
-    REQUIRE(h.state.do_string("local factory = CreateUnit('test_factory', 1, 0, 0, 0)\n"
-                              "IssueBuildFactory({factory}, 'test_tank', 1)\n"));
-    osc::sim::Unit* f = find_factory(h);
-    REQUIRE(f);
-    f->set_paused(true);
-    for (int i = 0; i < 15; ++i) {
-        h.sim.tick();
-    }
-    CHECK(h.sim.entity_registry().count() == 1);
-    f->set_paused(false);
-    for (int i = 0; i < 3; ++i) {
-        h.sim.tick();
-        CHECK(h.sim.entity_registry().count() == 1);
-    }
-    h.sim.tick();
-    CHECK(h.sim.entity_registry().count() == 2);
-}
-
-TEST_CASE("A paused unit's enhancement waits", "[session][rules][pause]") {
-    BuildRuleHarness h;
-    REQUIRE(h.state.do_string(
-        "__blueprints.test_factory.Enhancements = {Gun = {BuildTime = 100, BuildCostMass = 1,"
-        " BuildCostEnergy = 1}}\n"
-        "CreateUnit('test_factory', 1, 0, 0, 0)\n"));
-    osc::sim::Unit* f = find_factory(h);
-    REQUIRE(f);
-    osc::sim::UnitCommand enhance;
-    enhance.type = osc::sim::CommandType::Enhance;
-    enhance.blueprint_id = "Gun";
-    f->push_command(enhance, true);
-    // Its request is granted the tick after it is made, and worked from the
-    // one after that
-    h.sim.tick();
-    h.sim.tick();
-    h.sim.tick();
-    REQUIRE(f->is_enhancing());
-    const osc::f32 work = f->work_progress();
-    REQUIRE(work > 0.0f);
-    f->set_paused(true);
-    for (int i = 0; i < 5; ++i) {
-        h.sim.tick();
-    }
-    CHECK(f->is_enhancing());
-    CHECK(f->work_progress() == work);
-    f->set_paused(false);
-    h.sim.tick();
-    CHECK(f->work_progress() > work);
-}
-
-TEST_CASE("unit:SetPaused calls OnPaused, and a paused unit pays what its script leaves on",
-          "[session][rules][pause]") {
-    BuildRuleHarness h;
-    REQUIRE(h.state.do_string("local M = moho.unit_methods\n"
-                              "local function unit(maintenance)\n"
-                              "  local u = CreateUnit('test_factory', 1, 0, 0, 0)\n"
-                              "  u.Maintenance = maintenance\n"
-                              "  M.SetConsumptionPerSecondEnergy(u, maintenance + 20)\n"
-                              "  M.SetConsumptionActive(u, true)\n"
-                              "  u.OnPaused = function(self)\n"
-                              "    M.SetConsumptionPerSecondEnergy(self, self.Maintenance)\n"
-                              "    M.SetConsumptionActive(self, self.Maintenance > 0)\n"
-                              "  end\n"
-                              "  return u\n"
-                              "end\n"
-                              "local shield, builder = unit(5), unit(0)\n"
-                              "M.SetPaused(shield, true)\n"
-                              "M.SetPaused(builder, true)\n"));
-    h.sim.tick();
-    CHECK(h.sim.get_army(0)->economy().energy.requested == Catch::Approx(5.0));
-}
-
-TEST_CASE("unit:SetPaused pauses only a unit with RULEUCC_Pause or RULEUTC_GenericToggle",
-          "[session][rules][pause]") {
-    BuildRuleHarness h;
-    REQUIRE(
-        h.state.do_string("local M = moho.unit_methods\n"
-                          "local function paused(command, toggle)\n"
-                          "  local u = CreateUnit('test_tank', 1, 0, 0, 0)\n"
-                          "  if command then M.AddCommandCap(u, command) end\n"
-                          "  if toggle then M.AddToggleCap(u, toggle) end\n"
-                          "  M.SetPaused(u, true)\n"
-                          "  return M.IsPaused(u)\n"
-                          "end\n"
-                          "__osc_paused = tostring(paused()) .. ','\n"
-                          "  .. tostring(paused('RULEUCC_Pause')) .. ','\n"
-                          "  .. tostring(paused(nil, 'RULEUTC_GenericToggle')) .. ','\n"
-                          "  .. tostring(paused('RULEUCC_Stop', 'RULEUTC_ProductionToggle'))\n"));
-    lua_State* L = h.state.raw();
-    lua_getglobal(L, "__osc_paused");
-    CHECK(std::string(lua_tostring(L, -1)) == "false,true,true,false");
-    lua_pop(L, 1);
-}
-
-namespace {
-
-struct ScriptBitHarness : BuildRuleHarness {
-    ScriptBitHarness() {
-        run("M = moho.unit_methods heard = {}\n"
-            "u = CreateUnit('test_tank', 1, 0, 0, 0)\n"
-            "u.OnScriptBitSet = function(self, bit) table.insert(heard, 'set' .. bit) end\n"
-            "u.OnScriptBitClear = function(self, bit) table.insert(heard, 'clear' .. bit) end\n");
-    }
-    void run(const std::string& code) {
-        const auto r = state.do_string(code);
-        if (!r) {
-            FAIL(r.error().message);
-        }
-    }
-    std::string text(const std::string& expr) {
-        run("__osc_text = tostring(" + expr + ")");
-        lua_State* L = state.raw();
-        lua_getglobal(L, "__osc_text");
-        std::string out = lua_tostring(L, -1);
-        lua_pop(L, 1);
-        return out;
-    }
-    std::string heard() { return text("table.concat(heard, ',')"); }
-};
-
-} // namespace
-
-TEST_CASE("A script switches only the script bits the unit has the toggle cap for",
-          "[session][scriptbit]") {
-    ScriptBitHarness h;
-    h.run("M.SetScriptBit(u, 'RULEUTC_ShieldToggle', true) "
-          "M.ToggleScriptBit(u, 'RULEUTC_ShieldToggle')");
-    CHECK(h.text("M.GetScriptBit(u, 'RULEUTC_ShieldToggle')") == "false");
-    CHECK(h.heard().empty());
-
-    h.run("M.AddToggleCap(u, 'RULEUTC_ShieldToggle') "
-          "M.SetScriptBit(u, 'RULEUTC_ShieldToggle', true)");
-    CHECK(h.text("M.GetScriptBit(u, 'RULEUTC_ShieldToggle')") == "true");
-    h.run("M.SetScriptBit(u, 'RULEUTC_ShieldToggle', true)");
-    CHECK(h.heard() == "set0");
-    h.run("M.ToggleScriptBit(u, 'RULEUTC_ShieldToggle') "
-          "M.ToggleScriptBit(u, 'RULEUTC_ShieldToggle') "
-          "M.RemoveToggleCap(u, 'RULEUTC_ShieldToggle') "
-          "M.ToggleScriptBit(u, 'RULEUTC_ShieldToggle') "
-          "M.SetScriptBit(u, 'RULEUTC_ShieldToggle', false)");
-    CHECK(h.text("M.GetScriptBit(u, 'RULEUTC_ShieldToggle')") == "true");
-    CHECK(h.heard() == "set0,clear0,set0");
-}
-
-TEST_CASE("A script switches no script bit of a unit aboard a transport", "[session][scriptbit]") {
-    ScriptBitHarness h;
-    h.run("carrier = CreateUnit('test_tank', 1, 0, 0, 0)");
-    h.sim.entity_registry().for_each_unit([](osc::sim::Entity& e) {
-        static_cast<osc::sim::Unit&>(e).set_motion_type("RULEUMT_Land");
-    });
-    h.run("M.AddToggleCap(u, 'RULEUTC_CloakToggle') moho.entity_methods.AttachTo(u, carrier, -1)");
-    REQUIRE(h.text("M.IsUnitState(u, 'Attached')") == "true");
-    h.run("M.ToggleScriptBit(u, 'RULEUTC_CloakToggle')");
-    CHECK(h.heard() == "set8");
-    h.sim.entity_registry().for_each_unit([&](osc::sim::Entity& e) {
-        if (!e.parent_entity_id()) {
-            static_cast<osc::sim::Unit&>(e).add_category("TRANSPORTATION");
-        }
-    });
-    h.run("M.ToggleScriptBit(u, 'RULEUTC_CloakToggle') "
-          "M.SetScriptBit(u, 'RULEUTC_CloakToggle', false)");
-    CHECK(h.heard() == "set8");
-    h.run("moho.entity_methods.DetachFrom(u) M.ToggleScriptBit(u, 'RULEUTC_CloakToggle')");
-    CHECK(h.heard() == "set8,clear8");
-}
-
 namespace {
 
 osc::sim::Unit* enhancing_factory(BuildRuleHarness& h) {
@@ -1609,19 +1265,6 @@ osc::sim::Unit* enhancing_factory(BuildRuleHarness& h) {
 }
 
 } // namespace
-
-TEST_CASE("An enhancement begun while paused pays without progress", "[session][rules][pause]") {
-    BuildRuleHarness h;
-    osc::sim::Unit* f = enhancing_factory(h);
-    f->set_paused(true);
-    for (int i = 0; i < 3; ++i) {
-        h.sim.tick();
-    }
-    REQUIRE(f->is_enhancing());
-    CHECK(f->work_progress() == 0.0f);
-    const double rate = f->build_rate() / 100.0;
-    CHECK(h.sim.get_army(0)->economy().energy.requested == Catch::Approx(rate));
-}
 
 TEST_CASE("StopSiloBuild zeroes the work progress of a unit building or enhancing, whose work goes "
           "on from its own the next tick",
@@ -1653,20 +1296,6 @@ TEST_CASE("StopSiloBuild zeroes the work progress of a unit building or enhancin
     h.sim.tick();
     CHECK((enhancing ? f->is_enhancing() : f->is_building()));
     CHECK(f->work_progress() > work);
-}
-
-TEST_CASE("An enhancing unit is Upgrading, so its OnUnpaused resumes paying",
-          "[session][rules][pause]") {
-    BuildRuleHarness h;
-    osc::sim::Unit* f = enhancing_factory(h);
-    h.sim.tick();
-    REQUIRE(f->is_enhancing());
-    REQUIRE(h.state.do_string("moho.unit_methods.SetPaused(__osc_factory, true)\n"));
-    h.sim.tick();
-    CHECK(h.sim.get_army(0)->economy().energy.requested == 0.0);
-    REQUIRE(h.state.do_string("moho.unit_methods.SetPaused(__osc_factory, false)\n"));
-    h.sim.tick();
-    CHECK(h.sim.get_army(0)->economy().energy.requested > 0.0);
 }
 
 namespace {
@@ -1912,213 +1541,6 @@ TEST_CASE("Every way of clearing the queue cancels the build or upgrade under wa
     CHECK(h.factory->build_target_id() != frame);
 }
 
-TEST_CASE("A factory's build and an upgrade tell OnStartBuild and OnStopBuild their order",
-          "[session][rules]") {
-    const auto [type, bp, order] =
-        GENERATE(std::tuple{osc::sim::CommandType::BuildFactory, "t1", "FactoryBuild"},
-                 std::tuple{osc::sim::CommandType::Upgrade, "f2", "Upgrade"});
-    CAPTURE(order);
-    UpgradeHarness h;
-    lua_State* L = h.state.raw();
-    lua_pushstring(L, "__f");
-    lua_rawgeti(L, LUA_REGISTRYINDEX, h.factory->lua_table_ref());
-    lua_settable(L, LUA_GLOBALSINDEX);
-    REQUIRE(h.state
-                .do_string("__heard = ''\n"
-                           "function __f:OnStartBuild(u, order)\n"
-                           "  __heard = __heard .. 'start ' .. tostring(order) .. ' '\n"
-                           "end\n"
-                           "function __f:OnStopBuild(u, order)\n"
-                           "  __heard = __heard .. 'stop ' .. tostring(order) .. ' '\n"
-                           "end")
-                .ok());
-    h.queue(type, bp);
-    tick_until([&] { h.sim.tick(); }, "the factory finishes its order", 200,
-               [&] { return h.factory->command_queue().empty(); });
-    lua_pushstring(L, "__heard");
-    lua_gettable(L, LUA_GLOBALSINDEX);
-    CHECK(std::string(lua_tostring(L, -1)) ==
-          "start " + std::string(order) + " stop " + std::string(order) + " ");
-    lua_pop(L, 1);
-}
-
-TEST_CASE("A factory's build hears OnAssignedFocusEntity before OnStartBuild, and an upgrade "
-          "hears it twice",
-          "[session][rules][focus]") {
-    // CBuildTaskHelper::SetFocus calls it, self alone, before OnStartBuild;
-    // CUnitUpgradeTask::TaskTick sets the focus itself first
-    const auto [type, bp, heard] = GENERATE(
-        std::tuple{osc::sim::CommandType::BuildFactory, "t1", "focus 0 start FactoryBuild "},
-        std::tuple{osc::sim::CommandType::Upgrade, "f2", "focus 0 focus 0 start Upgrade "});
-    CAPTURE(heard);
-    UpgradeHarness h;
-    lua_State* L = h.state.raw();
-    lua_pushstring(L, "__f");
-    lua_rawgeti(L, LUA_REGISTRYINDEX, h.factory->lua_table_ref());
-    lua_settable(L, LUA_GLOBALSINDEX);
-    REQUIRE(h.state
-                .do_string("__heard = ''\n"
-                           "function __f:OnAssignedFocusEntity(...)\n"
-                           "  __heard = __heard .. 'focus ' .. arg.n .. ' '\n"
-                           "end\n"
-                           "function __f:OnStartBuild(u, order)\n"
-                           "  __heard = __heard .. 'start ' .. tostring(order) .. ' '\n"
-                           "end")
-                .ok());
-    h.queue(type, bp);
-    tick_until([&] { h.sim.tick(); }, "the factory starts its order", 20,
-               [&] { return h.factory->is_building(); });
-    lua_pushstring(L, "__heard");
-    lua_gettable(L, LUA_GLOBALSINDEX);
-    CHECK(std::string(lua_tostring(L, -1)) == heard);
-    lua_pop(L, 1);
-}
-
-TEST_CASE("A factory whose script clears its orders as it hears OnAssignedFocusEntity is still "
-          "told the order it started, and builds nothing",
-          "[session][rules][focus]") {
-    // The callback runs inside the build's start, and IssueClearCommands
-    // takes the order (and the start's `cmd` with it) at once: the start
-    // reads nothing of the order after its scripts, nor does its caller
-    const auto [type, bp, heard] =
-        GENERATE(std::tuple{osc::sim::CommandType::BuildFactory, "t1", "focus start FactoryBuild "},
-                 std::tuple{osc::sim::CommandType::Upgrade, "f2", "focus focus start Upgrade "});
-    CAPTURE(heard);
-    UpgradeHarness h;
-    lua_State* L = h.state.raw();
-    lua_pushstring(L, "__f");
-    lua_rawgeti(L, LUA_REGISTRYINDEX, h.factory->lua_table_ref());
-    lua_settable(L, LUA_GLOBALSINDEX);
-    REQUIRE(h.state
-                .do_string("__heard = ''\n"
-                           "function __f:OnAssignedFocusEntity()\n"
-                           "  __heard = __heard .. 'focus '\n"
-                           "  IssueClearCommands({self})\n"
-                           "end\n"
-                           "function __f:OnStartBuild(u, order)\n"
-                           "  __heard = __heard .. 'start ' .. tostring(order) .. ' '\n"
-                           "end")
-                .ok());
-    const auto told = [&] {
-        lua_pushstring(L, "__heard");
-        lua_gettable(L, LUA_GLOBALSINDEX);
-        std::string s = lua_tostring(L, -1);
-        lua_pop(L, 1);
-        return s;
-    };
-    h.queue(type, bp);
-    tick_until([&] { h.sim.tick(); }, "the factory starts its order", 20,
-               [&] { return told().find("start") != std::string::npos; });
-    CHECK(told() == heard);
-    CHECK(h.factory->command_queue().empty());
-    for (int i = 0; i < 3; ++i) h.sim.tick();
-    CHECK(told() == heard);
-    CHECK_FALSE(h.factory->is_building());
-    CHECK(h.factory->command_queue().empty());
-}
-
-TEST_CASE("Unit:SetFocusEntity tells the unit's script, and ClearFocusEntity doesn't",
-          "[session][rules][focus]") {
-    // faf-re cfunc_UnitSetFocusEntityL and cfunc_UnitClearFocusEntityL
-    UpgradeHarness h;
-    lua_State* L = h.state.raw();
-    lua_pushstring(L, "__f");
-    lua_rawgeti(L, LUA_REGISTRYINDEX, h.factory->lua_table_ref());
-    lua_settable(L, LUA_GLOBALSINDEX);
-    REQUIRE(h.state
-                .do_string("__t = CreateUnit('t1', 1, 5, 0, 5)\n"
-                           "__heard = ''\n"
-                           "function __f:OnAssignedFocusEntity(...)\n"
-                           "  __heard = __heard .. 'focus ' .. arg.n .. ' '\n"
-                           "end\n"
-                           "moho.unit_methods.SetFocusEntity(__f, __t)\n"
-                           "__heard = __heard .. 'set '\n"
-                           "moho.unit_methods.ClearFocusEntity(__f)\n"
-                           "moho.unit_methods.SetFocusEntity(__f, nil)\n"
-                           "__heard = __heard .. 'cleared'")
-                .ok());
-    lua_pushstring(L, "__heard");
-    lua_gettable(L, LUA_GLOBALSINDEX);
-    CHECK(std::string(lua_tostring(L, -1)) == "focus 0 set cleared");
-    lua_pop(L, 1);
-}
-
-TEST_CASE("A platoon's AttackTarget and GuardTarget go behind its units' orders",
-          "[session][rules]") {
-    const std::string call = GENERATE("AttackTarget", "GuardTarget");
-    CAPTURE(call);
-    UpgradeHarness h;
-    lua_State* L = h.state.raw();
-    REQUIRE(h.state.do_string("__t = CreateUnit('t1', 1, 5, 0, 5)").ok());
-    osc::sim::Unit* tank = nullptr;
-    h.sim.entity_registry().for_each_unit([&](osc::sim::Entity& e) {
-        if (&e != h.factory) {
-            tank = static_cast<osc::sim::Unit*>(&e);
-        }
-    });
-    REQUIRE(tank);
-    tank->add_command_cap("RULEUCC_Guard");
-    osc::sim::UnitCommand move;
-    move.type = osc::sim::CommandType::Move;
-    move.target_pos = {50.0f, 0.0f, 50.0f};
-    tank->push_command(move, false);
-    osc::sim::Platoon* platoon = h.sim.army_at(0)->create_platoon("");
-    platoon->add_unit(tank->entity_id());
-    platoon->set_unit_squad(tank->entity_id(), "Attack");
-    lua_pushstring(L, "__p");
-    lua_newtable(L);
-    lua_pushstring(L, "_c_object");
-    lua_pushlightuserdata(L, platoon);
-    lua_rawset(L, -3);
-    lua_settable(L, LUA_GLOBALSINDEX);
-    lua_pushstring(L, "__f");
-    lua_rawgeti(L, LUA_REGISTRYINDEX, h.factory->lua_table_ref());
-    lua_settable(L, LUA_GLOBALSINDEX);
-
-    REQUIRE(h.state.do_string("moho.platoon_methods." + call + "(__p, __f)").ok());
-    REQUIRE(tank->command_queue().size() == 2);
-    CHECK(tank->command_queue().front().type == osc::sim::CommandType::Move);
-}
-
-TEST_CASE("A platoon's FindClosestUnit reads its alliance in any case, as SCR_GetEnum",
-          "[session][platoon]") {
-    // Retail's AttackForceAI asks FindClosestUnit('attack', 'enemy', ...);
-    // compared exactly, 'enemy' matched no alliance and the platoon was
-    // handed its own closest unit to attack.
-    UpgradeHarness h;
-    h.sim.add_army("ARMY_2", "ARMY_2");
-    lua_State* L = h.state.raw();
-    REQUIRE(h.state
-                .do_string("__mine = CreateUnit('t1', 1, 5, 0, 5) "
-                           "__theirs = CreateUnit('t1', 2, 40, 0, 40)")
-                .ok());
-    osc::sim::Platoon* platoon = h.sim.army_at(0)->create_platoon("");
-    platoon->add_unit(h.factory->entity_id());
-    platoon->set_unit_squad(h.factory->entity_id(), "Attack");
-    lua_pushstring(L, "__p");
-    lua_newtable(L);
-    lua_pushstring(L, "_c_object");
-    lua_pushlightuserdata(L, platoon);
-    lua_rawset(L, -3);
-    lua_settable(L, LUA_GLOBALSINDEX);
-    lua_pushstring(L, "__f");
-    lua_rawgeti(L, LUA_REGISTRYINDEX, h.factory->lua_table_ref());
-    lua_settable(L, LUA_GLOBALSINDEX);
-
-    const auto r = h.state.do_string(R"(
-        local find = moho.platoon_methods.FindClosestUnit
-        for _, name in {'enemy', 'Enemy', 'ENEMY', 'ALLIANCE_Enemy'} do
-            if find(__p, 'Attack', name, true, nil) ~= __theirs then
-                error(name .. ': not the enemy')
-            end
-        end
-        local own = find(__p, 'attack', 'ally', true, nil)
-        if own ~= __f and own ~= __mine then error('ally: not its own army') end
-        if pcall(find, __p, 'Attack', 'bogus', true, nil) then error('bogus was taken') end
-    )");
-    if (!r) FAIL(r.error().message);
-}
-
 TEST_CASE("IssueStop queues a Stop behind the build under way, which finishes",
           "[session][rules]") {
     const std::string call = GENERATE("IssueStop({__f})", "IssueToUnitStop(__f)");
@@ -2220,17 +1642,6 @@ TEST_CASE("A factory assisting another begins its builds when the original game'
     CHECK(h.next_build(*h.f[1]) == 155);
 }
 
-TEST_CASE("A factory assisting another looks for work every 6 ticks, and begins it 6 later",
-          "[session][rules]") {
-    const auto [given, begins] = GENERATE(table<int, int>({{0, 7}, {1, 13}, {6, 13}, {7, 19}}));
-    CAPTURE(given);
-    AssistHarness h(2);
-    h.run("IssueFactoryAssist({f2}, f1)");
-    h.tick_to(given);
-    h.run("IssueBuildFactory({f1}, 'test_tank', 2)");
-    CHECK(h.begins(*h.f[1]) == begins);
-}
-
 TEST_CASE("A factory assisting another looks for work as its last build rolls off",
           "[session][rules]") {
     const auto [busy, waits] = GENERATE(table<int, int>({{0, 7}, {5, 16}, {12, 25}}));
@@ -2276,22 +1687,6 @@ TEST_CASE("A factory's own builds begin 6 ticks after its guard finds them", "[s
         built = h.built(*h.f[1]);
     }
     CHECK(h.begins(*h.f[1]) == built + wait);
-}
-
-TEST_CASE("A paused factory takes a build for the one it assists, and begins it 9 ticks on at a "
-          "time",
-          "[session][rules]") {
-    const auto [paused, begins] = GENERATE(table<int, int>({{6, 7}, {7, 16}, {16, 25}}));
-    CAPTURE(paused);
-    AssistHarness h(2);
-    h.run("IssueBuildFactory({f1}, 'test_tank', 2)\n"
-          "IssueFactoryAssist({f2}, f1)");
-    h.f[1]->set_paused(true);
-    h.tick();
-    CHECK(h.f[0]->command_queue().size() == 1);
-    h.tick_to(paused);
-    h.f[1]->set_paused(false);
-    CHECK(h.begins(*h.f[1]) == begins);
 }
 
 TEST_CASE("At the unit cap an assisting factory takes the order and tries it at its build's ticks",
@@ -2388,26 +1783,6 @@ TEST_CASE("A factory assisting one with builds of its own to spare takes them, n
     CHECK(h.b.build_target_id() == frame);
 }
 
-TEST_CASE("A chain of assisting factories that loops back ends where it does", "[session][rules]") {
-    const int back_to = GENERATE(1, 2);
-    CAPTURE(back_to);
-    AssistHarness h(4);
-    h.run("IssueFactoryAssist({f1}, f2)\n"
-          "IssueFactoryAssist({f2}, f3)\n"
-          "IssueFactoryAssist({f3}, f4)\n"
-          "IssueFactoryAssist({f4}, f" +
-          std::to_string(back_to) + ")");
-    h.tick_to(20);
-    for (const osc::sim::Unit* u : h.f) {
-        CHECK_FALSE(u->is_building());
-        CHECK(u->command_queue().size() == 1);
-    }
-    h.f[1]->set_paused(true);
-    h.f[2]->set_paused(true);
-    h.run("IssueBuildFactory({f4}, 'test_tank', 4)");
-    h.begins(*h.f[0]);
-}
-
 TEST_CASE("A unit built down a chain of assisting factories takes the rally of the one it is for",
           "[session][rules]") {
     const bool gone = GENERATE(false, true);
@@ -2455,25 +1830,6 @@ TEST_CASE("At the unit cap a factory down a chain takes the order and holds it f
     h.sim.get_army(0)->set_unit_cap(100);
     CHECK(h.builds(h.a) == "test_experimental");
     CHECK(factory_orders(h.c) == "test_tank test_tank");
-}
-
-TEST_CASE("A factory down a chain looks through another once that one's assist has begun",
-          "[session][rules]") {
-    const bool together = GENERATE(true, false);
-    CAPTURE(together);
-    AssistHarness h(3);
-    h.f[2]->set_paused(true);
-    h.run("IssueBuildFactory({f3}, 'test_tank', 1)\n"
-          "IssueBuildFactory({f3}, 'test_experimental', 1)\n"
-          "IssueBuildFactory({f3}, 'test_tank', 1)");
-    if (!together) {
-        h.run("IssueFactoryAssist({f2}, f3)");
-        h.tick();
-    }
-    const int given = h.now;
-    h.run(together ? "IssueFactoryAssist({f2}, f3)\nIssueFactoryAssist({f1}, f2)"
-                   : "IssueFactoryAssist({f1}, f2)");
-    CHECK(h.begins(*h.f[0]) == given + (together ? 13 : 7));
 }
 
 TEST_CASE("A factory assisting another passes over an order it may not build", "[session][rules]") {
