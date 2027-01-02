@@ -45,6 +45,12 @@ Unit* live_unit(EntityRegistry& registry, EntityId id) {
     return static_cast<Unit*>(e);
 }
 
+bool carries_live_cargo(const Unit& transport, EntityRegistry& registry) {
+    const auto& cargo = transport.cargo_ids();
+    return std::any_of(cargo.begin(), cargo.end(),
+                       [&](EntityId id) { return live_unit(registry, id) != nullptr; });
+}
+
 /// A number in unit blueprint `bp_id`'s Economy table, or `fallback`.
 f32 blueprint_economy_number(lua_State* L, const std::string& bp_id, const char* field,
                              f32 fallback) {
@@ -856,6 +862,11 @@ bool Unit::tick_orders(f64 dt, SimContext& ctx, f32 econ_eff) {
             }
             if (command_queue_.front().type == CommandType::TransportReverseLoad &&
                 !reverse_load_makes_task(command_queue_.front(), ctx.registry)) {
+                command_queue_.pop_front();
+                continue;
+            }
+            if (command_queue_.front().type == CommandType::TransportUnload &&
+                !unload_makes_task(command_queue_.front(), ctx.registry)) {
                 command_queue_.pop_front();
                 continue;
             }
@@ -4767,6 +4778,39 @@ bool Unit::runs_call(const UnitCommand& head) const {
     }
 }
 
+bool Unit::unload_makes_task(UnitCommand& cmd, EntityRegistry& registry) {
+    if (cmd.launch_wait >= 0 || launches_on_unload()) {
+        return true;
+    }
+    if (!carries_live_cargo(*this, registry)) {
+        return false;
+    }
+    if (cmd.unload_ids.empty()) {
+        return true;
+    }
+    std::vector<EntityId> own;
+    bool carried = false;
+    for (const EntityId id : cmd.unload_ids) {
+        const Unit* u = live_unit(registry, id);
+        if (!u || u->is_dying() || !u->transport_id()) {
+            continue;
+        }
+        carried = true;
+        if (u->transport_id() == entity_id()) {
+            own.push_back(id);
+        }
+    }
+    if (!carried) {
+        cmd.unload_ids.clear();
+        return true;
+    }
+    cmd.unload_ids = std::move(own);
+    if (cmd.unload_ids.empty() && is_mobile()) {
+        abort_move();
+    }
+    return !cmd.unload_ids.empty();
+}
+
 bool Unit::reverse_load_makes_task(const UnitCommand& cmd, EntityRegistry& registry) const {
     static const CategoryName kCarrier{"CARRIER"};
     if (cmd.target_id != entity_id()) {
@@ -5372,13 +5416,13 @@ OrderStep Unit::order_call_transport(UnitCommand& cmd, SimContext& ctx) {
 OrderStep Unit::order_transport_unload(UnitCommand& cmd, SimContext& ctx) {
     // A carrier launches what it keeps in storage instead (M206q).
     if (cmd.launch_wait >= 0 || launches_on_unload()) return order_carrier_launch(cmd, ctx);
-    if (is_staging_platform() && cargo_aboard(cmd.unload_ids)) {
+    if (is_staging_platform()) {
         return order_staging_release(cmd, ctx);
     }
     // Transport drops its cargo at target position: the order's
-    // (IssueTransportUnloadSpecific) or all of it. With none of it aboard,
-    // the order ends. Scripts ran, which may have cleared the queue (and cmd
-    // with it): the order goes only if it is still the head.
+    // (IssueTransportUnloadSpecific) or all of it. Scripts ran, which may have
+    // cleared the queue (and cmd with it): the order goes only if it is still
+    // the head.
     const u32 order_id = cmd.command_id;
     const std::vector<EntityId> ids = cmd.unload_ids;
     switch (unload_at(cmd.target_pos, ids, ctx)) {
@@ -5392,20 +5436,7 @@ OrderStep Unit::order_transport_unload(UnitCommand& cmd, SimContext& ctx) {
     return OrderStep::Next;
 }
 
-bool Unit::cargo_aboard(const std::vector<EntityId>& ids) const {
-    const auto& cargo = cargo_ids();
-    if (ids.empty()) return !cargo.empty();
-    return std::any_of(ids.begin(), ids.end(), [&](EntityId id) {
-        return std::find(cargo.begin(), cargo.end(), id) != cargo.end();
-    });
-}
-
 Unit::UnloadStep Unit::unload_at(Vector3 at, const std::vector<EntityId>& ids, SimContext& ctx) {
-    if (!cargo_aboard(ids)) {
-        end_land_goal(ctx.sim, true);
-        set_unit_state(UnitState::TransportUnloading, false);
-        return UnloadStep::Done;
-    }
     set_unit_state(UnitState::TransportUnloading, true);
     if (is_air_unit()) {
         if (!reach_land_goal(at, ctx)) {
@@ -5918,10 +5949,9 @@ OrderStep Unit::order_ferry(UnitCommand& cmd, SimContext& ctx) {
         abort_move(); // ~CUnitFerryTask
         return OrderStep::Next;
     }
-    // A new route (Moho makes a new task for each order) starts from
-    // loading, even one given in the tick its last was cleared.
+    // CUnitFerryTask::CUnitFerryTask.
     if (beacon_id != ferry_for_) {
-        ferry_phase_ = FerryPhase::Load;
+        ferry_phase_ = carries_live_cargo(*this, registry) ? FerryPhase::Out : FerryPhase::Load;
         ferry_index_ = 0;
         ferry_leg_set_ = false;
         ferry_for_ = beacon_id;
@@ -6031,7 +6061,7 @@ OrderStep Unit::order_ferry(UnitCommand& cmd, SimContext& ctx) {
             ferry_phase_ = FerryPhase::Loading;
             return OrderStep::Hold;
         }
-        if (cargo_ids().empty()) {
+        if (!carries_live_cargo(*this, registry)) {
             if (is_air_unit() && layer_enum() == UnitLayer::Air) {
                 ferry_leg_set_ = true;
                 to_beacon();
@@ -6053,20 +6083,20 @@ OrderStep Unit::order_ferry(UnitCommand& cmd, SimContext& ctx) {
             }
             return OrderStep::Hold;
         }
-        ferry_phase_ = FerryPhase::Unload;
+        ferry_phase_ = carries_live_cargo(*this, registry) ? FerryPhase::Unload : FerryPhase::Back;
     }
     if (ferry_phase_ == FerryPhase::Unload) {
         const Vector3 drop = point(route - 1);
         if (is_air_unit()) {
             // Its unload (IssueUnloadAtRoutePoint) is a CUnitUnloadUnits.
-            if (!cargo_ids().empty() && !reach_land_goal(drop, ctx)) {
+            if (!reach_land_goal(drop, ctx)) {
                 return OrderStep::Hold;
             }
         } else {
             constexpr f32 unload_range = 5.0f;
             const f32 udx = drop.x - position().x;
             const f32 udz = drop.z - position().z;
-            if (udx * udx + udz * udz > unload_range * unload_range && !cargo_ids().empty()) {
+            if (udx * udx + udz * udz > unload_range * unload_range) {
                 ferry_fly(ctx, drop);
                 return OrderStep::Hold;
             }

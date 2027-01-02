@@ -3497,6 +3497,8 @@ private:
     /// Whether Moho's command dispatch (IAiCommandDispatchImpl) makes a task
     /// for this unit's share of a reverse load.
     bool reverse_load_makes_task(const UnitCommand& cmd, EntityRegistry& registry) const;
+    /// CUnitUnloadUnits::CUnitUnloadUnits.
+    bool unload_makes_task(UnitCommand& cmd, EntityRegistry& registry);
     /// A pickup's start (CUnitLoadUnits::DoTask): slots for `wanted`, the
     /// largest first, and the flight to their centre (or, on the ground,
     /// the wait where it is). `announce_full`: the army's brain hears
@@ -3550,11 +3552,9 @@ private:
                           const SimState& sim) const;
     /// A transport flies to the point and drops all its cargo.
     OrderStep order_transport_unload(UnitCommand& cmd, SimContext& ctx);
-    /// Whether any of `ids` (none: any cargo at all) is aboard.
-    bool cargo_aboard(const std::vector<EntityId>& ids) const;
     /// A transport's drop at `at` (CUnitUnloadUnits): it flies within 5 of
-    /// it, then unload_step sets `ids` (or all of it) down. Done at once
-    /// with none of them aboard.
+    /// it, then unload_step sets `ids` (or all of it) down, whatever of it is
+    /// lost on the way.
     enum class UnloadStep : u8 { Holding, Done, Gone };
     UnloadStep unload_at(Vector3 at, const std::vector<EntityId>& ids, SimContext& ctx);
     /// An AssistMove (unit_assist_move.cpp; Moho's IAiCommandDispatchImpl
