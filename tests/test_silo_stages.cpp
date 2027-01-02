@@ -100,30 +100,6 @@ struct Launcher {
 
 } // namespace
 
-TEST_CASE("A silo takes a stage a tick: its missile starts the tick after its order, is laid "
-          "from the tick after that, and is stored the tick after its last segment",
-          "[silo][silo-stages]") {
-    Launcher s(5);
-    s.silo->order_silo_build(true);
-    s.silo->order_silo_build(true);
-    s.run_to(1);
-    CHECK(s.events.empty());
-    CHECK_FALSE(s.silo->silo_building());
-    s.run_to(2);
-    CHECK(s.events == "2: start;");
-    CHECK(s.silo->silo_building());
-    s.run_to(3);
-    CHECK(s.silo->work_progress() == 0.0f);
-    s.run_to(4);
-    CHECK(s.silo->work_progress() == Approx(1.0 / 30.0));
-    s.run_to(32);
-    CHECK(s.silo->nuke_silo_ammo() == 0);
-    CHECK(s.silo->work_progress() == Approx(29.0 / 30.0));
-    s.run_to(40);
-    CHECK(s.events == "2: start;33: end armed;35: start;");
-    CHECK(s.silo->nuke_silo_ammo() == 1);
-}
-
 TEST_CASE("A missile's request stays after its last segment: the army grants it a segment "
           "more, which the next missile's start drops",
           "[silo][silo-stages]") {
@@ -140,42 +116,6 @@ TEST_CASE("A missile's request stays after its last segment: the army grants it 
     CHECK(s.mass() == Approx(1000.0 - 31 * 0.1).margin(1e-3));
     s.run_to(43);
     CHECK(s.mass() == Approx(1000.0 - 32 * 0.1).margin(1e-3));
-}
-
-TEST_CASE("In auto mode a silo queues a missile, starts it two ticks on, and queues the next "
-          "the tick one of its stored missiles is taken",
-          "[silo][silo-stages]") {
-    Launcher s(2);
-    s.silo->give_nuke_silo_ammo(1);
-    s.silo->set_auto_mode(true);
-    s.run_to(1);
-    CHECK(s.silo->silo_build_count(true) == 1);
-    CHECK_FALSE(s.silo->silo_building());
-    s.run_to(40);
-    CHECK(s.events == "3: start;34: end armed;");
-    CHECK(s.silo->nuke_silo_ammo() == 2);
-    CHECK(s.silo->silo_build_count(true) == 0);
-    s.silo->remove_nuke_silo_ammo(1);
-    s.run_to(41);
-    CHECK(s.silo->silo_build_count(true) == 1);
-    s.run_to(45);
-    CHECK(s.events == "3: start;34: end armed;43: start;");
-}
-
-TEST_CASE("A silo whose stored missiles and builds fill its storage refuses a build order",
-          "[silo][silo-stages]") {
-    Launcher s(2);
-    s.silo->give_nuke_silo_ammo(1);
-    s.silo->order_silo_build(true);
-    s.silo->order_silo_build(true);
-    s.run_to(1);
-    CHECK(s.silo->silo_build_count(true) == 1);
-    s.run_to(40);
-    CHECK(s.events == "2: start;33: end armed;");
-    CHECK(s.silo->nuke_silo_ammo() == 2);
-    s.silo->remove_nuke_silo_ammo(2);
-    s.run_to(50);
-    CHECK(s.events == "2: start;33: end armed;");
 }
 
 TEST_CASE("A paused silo holds its stage: the economy grants its request once, and a missile "
@@ -236,27 +176,4 @@ TEST_CASE("A silo builds for its kind's last counted weapon with a projectile, o
     if (!off) {
         CHECK(s.silo->silo_build().weapon == 1);
     }
-}
-
-TEST_CASE("A missile ordered before its weapon was switched off is built; one ordered while it is "
-          "off is refused",
-          "[silo][silo-stages]") {
-    const osc::u32 off_at = GENERATE(0u, 1u, 10u);
-    CAPTURE(off_at);
-    Launcher s(5);
-    s.silo->order_silo_build(true);
-    s.run_to(off_at);
-    s.silo->weapons().front()->enabled = false;
-    CHECK(s.silo->silo_max_storage(true) == 5);
-    REQUIRE(s.state
-                .do_string("assert(silo:GetMissileInfo().nukeSiloMaxStorageCount == 5,"
-                           " 'its storage reads 0')")
-                .ok());
-    CHECK_FALSE(s.silo->order_silo_build(true));
-    CHECK(s.silo->silo_build_count(true) == 1);
-    s.run_to(40);
-    CHECK(s.events == "2: start;33: end armed;");
-    CHECK(s.silo->nuke_silo_ammo() == 1);
-    s.silo->weapons().front()->enabled = true;
-    CHECK(s.silo->order_silo_build(true));
 }

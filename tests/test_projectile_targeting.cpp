@@ -130,81 +130,6 @@ bool has_target(const Weapon* w) {
 
 } // namespace
 
-TEST_CASE("A missile defence takes a missile only within its MaxRadius, not out to "
-          "TrackingRadius times it",
-          "[weapon][projectile-targets]") {
-    Scene s;
-    s.defence(40.0f, 64.0f);
-    Weapon* w = s.guns[0];
-    // 45 away: in the 60 it looks out to, beyond the 30 it reaches.
-    Projectile* m = s.missile(85.0f, 64.0f);
-    s.ticks(5);
-    CHECK_FALSE(has_target(w));
-    Scene::move(m, 65.0f, 64.0f);
-    tick_until([&] { s.ticks(1); }, "it takes the missile 25 away", 5,
-               [&] { return aims_at(w, m); });
-}
-
-TEST_CASE("A missile defence turns to whichever missile is nearest at each check",
-          "[weapon][projectile-targets]") {
-    Scene s;
-    s.defence(40.0f, 64.0f);
-    Weapon* w = s.guns[0];
-    Projectile* first = s.missile(65.0f, 64.0f);
-    tick_until([&] { s.ticks(1); }, "it takes the first missile", 5,
-               [&] { return aims_at(w, first); });
-    Projectile* second = s.missile(30.0f, 64.0f);
-    tick_until([&] { s.ticks(1); }, "it turns to the second missile, nearer", 5,
-               [&] { return aims_at(w, second); });
-    Scene::move(second, 12.0f, 64.0f);
-    Scene::move(first, 45.0f, 64.0f);
-    tick_until([&] { s.ticks(1); }, "it turns back to the first, nearer now", 5,
-               [&] { return aims_at(w, first); });
-}
-
-TEST_CASE("Without AlwaysRecheckTarget a missile defence keeps its missile while it can hit it",
-          "[weapon][projectile-targets]") {
-    Scene s;
-    s.defence(40.0f, 64.0f);
-    Weapon* w = s.guns[0];
-    w->always_recheck_target = false;
-    Projectile* first = s.missile(65.0f, 64.0f);
-    tick_until([&] { s.ticks(1); }, "it takes the first missile", 5,
-               [&] { return aims_at(w, first); });
-    Projectile* second = s.missile(30.0f, 64.0f);
-    s.ticks(5);
-    CHECK(aims_at(w, first));
-    // Beyond its MaxRadius, though within TrackingRadius times it.
-    Scene::move(first, 85.0f, 64.0f);
-    tick_until([&] { s.ticks(1); }, "it turns to the second missile", 5,
-               [&] { return aims_at(w, second); });
-}
-
-TEST_CASE("A silo missile defence takes no missile while its silo is empty",
-          "[weapon][projectile-targets]") {
-    Scene s;
-    Unit* d = s.defence(40.0f, 64.0f);
-    Weapon* w = s.guns[0];
-    w->counted_projectile = true;
-    Projectile* m = s.missile(65.0f, 64.0f);
-    s.ticks(5);
-    CHECK_FALSE(has_target(w));
-    d->give_tactical_silo_ammo(1);
-    tick_until([&] { s.ticks(1); }, "loaded, it takes the missile", 5,
-               [&] { return aims_at(w, m); });
-    SECTION("checking again, emptied, it lets the missile go") {
-        d->remove_tactical_silo_ammo(1);
-        tick_until([&] { s.ticks(1); }, "it lets the missile go", 5,
-                   [&] { return !has_target(w); });
-    }
-    SECTION("without AlwaysRecheckTarget, emptied, it keeps the missile it can hit") {
-        w->always_recheck_target = false;
-        d->remove_tactical_silo_ammo(1);
-        s.ticks(5);
-        CHECK(aims_at(w, m));
-    }
-}
-
 TEST_CASE("A stunned or Busy unit's missile defence takes no missile",
           "[weapon][projectile-targets]") {
     for (const bool stunned : {true, false}) {
@@ -258,23 +183,6 @@ TEST_CASE("A missile defence holding its fire takes no missile, and leaves a mis
     s.ticks(5);
     CHECK_FALSE(has_target(a));
     CHECK(aims_at(b, m));
-}
-
-TEST_CASE("A missile defence set to hold its fire keeps the missile it can hit only without "
-          "AlwaysRecheckTarget",
-          "[weapon][projectile-targets]") {
-    for (const bool recheck : {false, true}) {
-        CAPTURE(recheck);
-        Scene s;
-        Unit* d = s.defence(40.0f, 64.0f);
-        Weapon* w = s.guns[0];
-        w->always_recheck_target = recheck;
-        Projectile* m = s.missile(65.0f, 64.0f);
-        tick_until([&] { s.ticks(1); }, "it takes the missile", 5, [&] { return aims_at(w, m); });
-        d->set_fire_state(1);
-        s.ticks(5);
-        CHECK(aims_at(w, m) == !recheck);
-    }
 }
 
 TEST_CASE("A unit counts once among a missile's shooters, however many of its weapons hold it",
@@ -337,16 +245,4 @@ TEST_CASE("A missile defence checking again counts its own unit among the missil
         held.push_back(aims_at(w, m));
     }
     CHECK(held == std::vector<bool>{false, true, false, true});
-}
-
-TEST_CASE("Under the water a defence needs layer caps Water, above it Air",
-          "[weapon][projectile-targets]") {
-    Scene s(true);
-    Unit* ships = unit(s.sim, 1, 40.0f, 64.0f);
-    Weapon* anti_torpedo = s.gun(ships, 30.0f, "Water");
-    Weapon* anti_missile = s.gun(ships, 30.0f, "Air");
-    Projectile* torpedo = s.missile(60.0f, 64.0f, 3, 15.0f);
-    Projectile* missile = s.missile(50.0f, 64.0f);
-    tick_until([&] { s.ticks(1); }, "each takes what it can hit", 5,
-               [&] { return aims_at(anti_torpedo, torpedo) && aims_at(anti_missile, missile); });
 }

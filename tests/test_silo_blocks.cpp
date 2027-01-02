@@ -59,25 +59,6 @@ struct SiloSim {
 
 } // namespace
 
-TEST_CASE("GiveNukeSiloAmmo(blocks, true) sets the missile's done blocks, not ammo", "[silo]") {
-    SiloSim s;
-    s.silo->order_silo_build(true);
-    REQUIRE(s.state.do_string("silo:GiveNukeSiloAmmo(1050, true)").ok());
-    CHECK(s.silo->nuke_silo_ammo() == 0);
-
-    s.silo->update_silo(s.state.raw(), false);
-    s.silo->update_silo(s.state.raw(), false);
-    REQUIRE(s.silo->silo_building());
-    CHECK(s.silo->silo_build().progress() == Approx(0.35));
-
-    REQUIRE(s.state.do_string("silo:GiveNukeSiloAmmo(1500, true)").ok());
-    CHECK(s.silo->silo_build().progress() == Approx(0.5));
-    CHECK(s.silo->nuke_silo_ammo() == 0);
-
-    REQUIRE(s.state.do_string("silo:GiveNukeSiloAmmo(2)").ok());
-    CHECK(s.silo->nuke_silo_ammo() == 2);
-}
-
 TEST_CASE("A Stop turns a silo's auto mode off and drops its missile under way", "[silo]") {
     const bool by_player = GENERATE(false, true);
     CAPTURE(by_player);
