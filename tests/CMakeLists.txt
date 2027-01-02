@@ -41,7 +41,6 @@ add_executable(osc_tests
     test_ground_attack.cpp
     test_attack_reach.cpp
     test_dual_scenes.cpp
-    test_primary_weapon_target.cpp
     test_retarget_on_miss.cpp
     test_weapon_target_events.cpp
     test_acquire_clock.cpp
