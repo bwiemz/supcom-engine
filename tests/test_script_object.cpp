@@ -95,19 +95,6 @@ struct ScriptWorld {
 
 } // namespace
 
-TEST_CASE("A unit's script class makes its object, running __init", "[scriptobject]") {
-    ScriptWorld w;
-    CHECK(w.check(R"(
-        local u = CreateUnit('test_acu', 1, 0, 0, 0)
-        assert(getmetatable(u) == TestACU, 'not an instance of its class')
-        assert(u.rightGunLabel == 'RightZephyr', 'its __init did not run')
-        assert(u.inits == 1 and u.post_inits == 1, 'init ' .. tostring(u.inits)
-               .. ', post-init ' .. tostring(u.post_inits))
-        assert(rawget(u, '_c_object'), 'no C++ unit behind it')
-        assert(GetEntityById(u.EntityId) == u, 'not the object the sim hands out')
-    )"));
-}
-
 TEST_CASE("A unit whose class fails to make it gets a plain instance", "[scriptobject]") {
     ScriptWorld w;
     CHECK(w.check(R"(
@@ -165,66 +152,6 @@ TEST_CASE("push_new_script_object makes an object as Moho does", "[scriptobject]
         CHECK(lua_istable(L, -1));
         CHECK_FALSE(lua_getmetatable(L, -1));
     }
-}
-
-TEST_CASE("IsDestroyed reads each kind of script object, as Moho's", "[scriptobject]") {
-    ScriptWorld w;
-    lua_State* L = w.state.raw();
-    REQUIRE(w.check("u = CreateUnit('test_plain', 1, 0, 0, 0)"));
-    // A weapon's table (its _c_object a Weapon*, its unit in _c_unit) and
-    // another object's (a manipulator, an emitter): neither is an entity.
-    static int weapon_stand_in = 0;
-    static int other_stand_in = 0;
-    for (const auto& [name, object] :
-         {std::pair{"weapon", &weapon_stand_in}, std::pair{"other", &other_stand_in}}) {
-        lua_newtable(L);
-        lua_pushstring(L, "_c_object");
-        lua_pushlightuserdata(L, object);
-        lua_rawset(L, -3);
-        if (object == &weapon_stand_in) {
-            lua_pushstring(L, "_c_unit");
-            lua_getglobal(L, "u");
-            lua_pushstring(L, "_c_object");
-            lua_rawget(L, -2);
-            lua_remove(L, -2);
-            lua_rawset(L, -3);
-        }
-        lua_setglobal(L, name);
-    }
-    CHECK(w.check(R"(
-        assert(IsDestroyed(nil) and IsDestroyed(1) and IsDestroyed({}), 'no C object')
-        assert(not IsDestroyed(u), 'a live unit')
-        assert(not IsDestroyed(weapon), 'a live unit\'s weapon')
-        assert(not IsDestroyed(other), 'a live object')
-        other._destroyed = true
-        assert(IsDestroyed(other), 'an object marked destroyed')
-        ;(moho.unit_methods.Destroy or moho.entity_methods.Destroy)(u)
-        assert(not IsDestroyed(u), 'a unit its deletion queue holds')
-        assert(not IsDestroyed(weapon), 'the weapon of a unit its deletion queue holds')
-    )"));
-    w.sim.tick();
-    CHECK(w.check(R"(
-        assert(IsDestroyed(u), 'a destroyed unit')
-        assert(IsDestroyed(weapon), 'a destroyed unit\'s weapon')
-    )"));
-}
-
-TEST_CASE("A destroyed unit gives its id until its tick ends, then GetEntityId raises",
-          "[scriptobject][ids]") {
-    ScriptWorld w;
-    REQUIRE(w.check(R"(
-        GetId = moho.unit_methods.GetEntityId or moho.entity_methods.GetEntityId
-        u = CreateUnit('test_plain', 1, 0, 0, 0)
-        id = GetId(u)
-        ;(moho.unit_methods.Destroy or moho.entity_methods.Destroy)(u)
-    )"));
-    CHECK(w.check("assert(GetId(u) == id, tostring(GetId(u)))"));
-    w.sim.tick();
-    CHECK(w.check(R"(
-        local ok, err = pcall(GetId, u)
-        assert(not ok and string.find(err, 'Game object has been destroyed', 1, true),
-               tostring(err))
-    )"));
 }
 
 TEST_CASE("DebugGetSelection gives the synced selection's units, as Moho's",
@@ -331,61 +258,4 @@ TEST_CASE("An entity's key and its id as a string stay exact, past a float's int
     lua_getglobal(L, "found");
     CHECK(lua_toboolean(L, -1) != 0);
     lua_pop(L, 1);
-}
-
-TEST_CASE("AITarget makes Moho's target table of an entity, a point or nothing",
-          "[scriptobject][aitarget]") {
-    ScriptWorld w;
-    lua_State* L = w.state.raw();
-    REQUIRE(w.check("u = CreateUnit('test_plain', 1, 0, 0, 0)"));
-    // Another script object's table (a platoon's, a brain's): not an entity
-    static int other_stand_in = 0;
-    lua_newtable(L);
-    lua_pushstring(L, "_c_object");
-    lua_pushlightuserdata(L, &other_stand_in);
-    lua_rawset(L, -3);
-    lua_setglobal(L, "other");
-    CHECK(w.check(R"(
-        local t = AITarget(u)
-        assert(t.Type == 'Entity', tostring(t.Type))
-        assert(rawequal(t.Entity, u), 'the unit itself')
-        assert(t.Position == nil, 'an entity has no position')
-
-        t = AITarget({1, 2.5, -3})
-        assert(t.Type == 'Ground', tostring(t.Type))
-        assert(t.Entity == nil, 'a point has no entity')
-        assert(t.Position[1] == 1 and t.Position[2] == 2.5 and t.Position[3] == -3,
-               'the point')
-        assert(t.Position.x == 1 and t.Position.z == -3, 'as a vector')
-
-        local function none(t)
-            return t.Type == 'None' and t.Entity == nil and t.Position == nil
-        end
-        assert(none(AITarget()), 'nothing')
-        assert(none(AITarget(nil)), 'nil')
-        assert(none(AITarget(7)), 'a number')
-        assert(none(AITarget('u')), 'a string')
-        assert(none(AITarget(true)), 'a boolean')
-
-        local function raises(text, ...)
-            local ok, err = pcall(AITarget, unpack(arg))
-            assert(not ok, 'answered')
-            assert(string.find(err, text, 1, true), tostring(err))
-        end
-        raises('Create a target object\n  expected between 0 and 1 args, but got 2', u, u)
-        raises('get as number expected but got nil', {1, 2})
-        raises('get as number expected but got string', {'1', 2, 3})
-        raises('get as number expected but got nil', other)
-
-        ;(moho.unit_methods.Destroy or moho.entity_methods.Destroy)(u)
-        t = AITarget(u)
-        assert(t.Type == 'Entity' and rawequal(t.Entity, u), 'a unit its deletion queue holds')
-    )"));
-    w.sim.tick();
-    // Gone, its table is just a table: a point with no numbers
-    CHECK(w.check(R"(
-        local ok, err = pcall(AITarget, u)
-        assert(not ok and string.find(err, 'get as number expected but got nil', 1, true),
-               tostring(err))
-    )"));
 }

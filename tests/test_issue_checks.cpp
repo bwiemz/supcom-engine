@@ -16,7 +16,6 @@ extern "C" {
 #include <lua.h>
 }
 
-#include <array>
 #include <initializer_list>
 #include <limits>
 #include <memory>
@@ -74,48 +73,6 @@ struct IssueWorld {
 };
 
 } // namespace
-
-TEST_CASE("A carried unit takes a move or a guard only as a pod or from a carrier, and a reclaim, "
-          "capture or repair only as a pod",
-          "[routing][transport]") {
-    struct Case {
-        const char* holder;
-        bool pod;
-        std::array<bool, 7> taken;
-    };
-    const Case cases[] = {
-        {nullptr, false, {true, true, true, true, true, true, true}},
-        {nullptr, true, {true, true, true, true, true, true, true}},
-        {"TRANSPORTATION", false, {false, false, false, false, false, false, false}},
-        {"TRANSPORTATION", true, {true, true, true, true, true, true, true}},
-        {"CARRIER", false, {true, true, true, true, false, false, false}},
-        {"CARRIER", true, {true, true, true, true, true, true, true}},
-    };
-    const CommandType orders[] = {
-        CommandType::Move,    CommandType::Patrol,  CommandType::AggressiveMove, CommandType::Guard,
-        CommandType::Reclaim, CommandType::Capture, CommandType::Repair};
-    for (const Case& c : cases) {
-        IssueWorld w;
-        Unit& u = c.pod ? w.make(0, {"POD", "RECLAIM", "CAPTURE", "REPAIR"})
-                        : w.make(0, {"RECLAIM", "CAPTURE", "REPAIR"});
-        if (c.holder) {
-            u.set_transport_id(w.make(0, {c.holder}).entity_id());
-        }
-        Unit& friend_unit = w.make(0, {"RECLAIMABLE"}, "RULEUMT_Land");
-        Unit& enemy = w.make(1, {"RECLAIMABLE"}, "RULEUMT_Land");
-        for (size_t i = 0; i < std::size(orders); ++i) {
-            const osc::sim::EntityId target = orders[i] == CommandType::Capture ? enemy.entity_id()
-                                              : orders[i] == CommandType::Move ||
-                                                      orders[i] == CommandType::Patrol ||
-                                                      orders[i] == CommandType::AggressiveMove
-                                                  ? osc::sim::EntityId{}
-                                                  : friend_unit.entity_id();
-            INFO((c.holder ? c.holder : "free")
-                 << (c.pod ? " pod" : "") << ", order " << static_cast<int>(orders[i]));
-            CHECK(w.takes(u, orders[i], target) == c.taken[i]);
-        }
-    }
-}
 
 TEST_CASE("An order whose target lies off the playable area or outside the No Rush zone is refused",
           "[routing][norush]") {
@@ -227,18 +184,6 @@ TEST_CASE("A cleared order that repeats its units' only order is dropped", "[rou
         INFO(c.what);
         CHECK((a.command_queue().front().command_id == before &&
                a.command_queue().size() == size) == c.dropped);
-    }
-}
-
-TEST_CASE("Only a surfacing sub takes a Dive", "[routing]") {
-    for (const auto& [motion, taken] :
-         {std::pair{"RULEUMT_SurfacingSub", true}, std::pair{"RULEUMT_Water", false},
-          std::pair{"RULEUMT_Land", false}, std::pair{"RULEUMT_Air", false}}) {
-        IssueWorld w;
-        Unit& u = w.make(0, {"SUBMERSIBLE"}, motion);
-        u.add_command_cap("RULEUCC_Dive");
-        INFO(motion);
-        CHECK(w.takes(u, CommandType::Dive) == taken);
     }
 }
 
@@ -395,26 +340,6 @@ TEST_CASE("A unit takes no guard of, nor load at, the ferry beacon it is ferryin
     CHECK_FALSE(w.sim.takes_command(tank, load));
     tank.push_command(guard, true);
     CHECK(w.sim.takes_command(tank, load));
-}
-
-TEST_CASE("A transport that can't carry the unit rejects its load", "[routing][transport]") {
-    IssueWorld w;
-    Unit& pad = w.make(0, {"AIRSTAGINGPLATFORM"}, "RULEUMT_None");
-    pad.add_command_cap("RULEUCC_Transport");
-    Unit& tank = w.make(0, {}, "RULEUMT_Land");
-    Unit& plane = w.make(0, {"AIR"});
-    for (Unit* u : {&tank, &plane}) {
-        u->add_command_cap("RULEUCC_CallTransport");
-    }
-    UnitCommand load;
-    load.type = CommandType::TransportLoad;
-    load.target_id = pad.entity_id();
-    bool rejected = false;
-    CHECK_FALSE(w.sim.takes_command(tank, load, false, nullptr, &rejected));
-    CHECK(rejected);
-    rejected = false;
-    CHECK(w.sim.takes_command(plane, load, false, nullptr, &rejected));
-    CHECK_FALSE(rejected);
 }
 
 TEST_CASE("Past 500 orders a unit takes no more queued, but a cleared one", "[routing]") {

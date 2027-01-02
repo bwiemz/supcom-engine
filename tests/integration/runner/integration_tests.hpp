@@ -11,7 +11,10 @@
 struct lua_State;
 
 namespace osc::sim { class FrameView; class SimState; }
-namespace osc::lua { class LuaState; }
+namespace osc::lua {
+class LuaState;
+struct InitConfig;
+} // namespace osc::lua
 namespace osc::vfs { class VirtualFileSystem; }
 namespace osc::blueprints { class BlueprintStore; }
 
@@ -167,6 +170,10 @@ void test_feedback_render(TestContext& ctx);
 void test_hull_facing(TestContext& ctx);
 /// --attack-reach-test, in attack_reach_test.cpp.
 void test_attack_reach(TestContext& ctx);
+/// --dual-test <dir> and --dual-lint <dir>, in dual_test.cpp.
+bool dual_test_init(lua::InitConfig& config, const std::string& dir);
+void test_dual(TestContext& ctx, const std::string& dir);
+std::vector<std::string> dual_lint(const std::string& dir);
 /// --footfall-test, in footfall_test.cpp.
 void test_footfall(TestContext& ctx);
 /// --trail-render-test (M214b), in trail_render_test.cpp.

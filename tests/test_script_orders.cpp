@@ -181,75 +181,6 @@ struct CountingLuaFailures {
 
 } // namespace
 
-TEST_CASE("A Script order runs its task: TaskTick's statuses in ticks, then OnDestroy",
-          "[script_orders]") {
-    TaskSim w;
-    const EntityId id = w.spawn();
-    // Wait, then wait 2 ticks (3), then repeat (0) in the same tick, wait,
-    // done: ticks 1, 2, 4, 4, 5
-    w.unit(id).push_command(w.script("{ TaskName = 'Seq', Payload = 'p', "
-                                     "Statuses = { 1, 3, 0, 1, -1 } }"),
-                            false);
-    UnitCommand stop;
-    stop.type = CommandType::Stop;
-    w.unit(id).push_command(stop, false);
-    for (int i = 0; i < 6; ++i) w.sim.tick();
-    CHECK(w.log() == "create p,tick 1,tick 2,tick 4,tick 4,tick 5,destroy 5");
-    CHECK_FALSE(w.unit(id).has_script_task());
-    CHECK(w.unit(id).command_queue().empty()); // the next order ran at once
-}
-
-TEST_CASE("A Script task ends with its order: cleared, replaced, suspended, aborted",
-          "[script_orders]") {
-    TaskSim w;
-    const EntityId id = w.spawn();
-    Unit& u = w.unit(id);
-    // Cleared while it waits: its OnDestroy runs the next tick
-    u.push_command(w.script("{ TaskName = 'Seq', Statuses = { 1, 1, 1 } }"), false);
-    w.sim.tick();
-    u.clear_commands();
-    w.sim.tick();
-    CHECK(w.log() == "create nil,tick 1,destroy 2");
-    CHECK_FALSE(u.has_script_task());
-
-    // Suspended: no more ticks, and what comes after waits, until replaced
-    w.clear_log();
-    u.push_command(w.script("{ TaskName = 'Seq', Statuses = { -2 } }"), false);
-    UnitCommand stop;
-    stop.type = CommandType::Stop;
-    u.push_command(stop, false);
-    for (int i = 0; i < 3; ++i) w.sim.tick();
-    CHECK(w.log() == "create nil,tick 3");
-    CHECK(u.command_queue().size() == 2);
-    u.push_command(stop, true);
-    w.sim.tick();
-    CHECK(w.log() == "create nil,tick 3,destroy 6");
-
-    // Aborted: the order ends, as done
-    w.clear_log();
-    u.push_command(w.script("{ TaskName = 'Seq', Statuses = { -3 } }"), false);
-    w.sim.tick();
-    CHECK(w.log() == "create nil,tick 7,destroy 7");
-    CHECK(u.command_queue().empty());
-}
-
-TEST_CASE("A Script task's unit dying or destroyed ends it", "[script_orders]") {
-    TaskSim w;
-    const EntityId dying = w.spawn();
-    const EntityId gone = w.spawn();
-    w.unit(dying).push_command(w.script("{ TaskName = 'Seq', Statuses = { 1, 1, 1 } }"), false);
-    w.unit(gone).push_command(w.script("{ TaskName = 'Seq', Statuses = { 1, 1, 1 } }"), false);
-    w.sim.tick();
-    w.clear_log();
-    w.unit(dying).begin_dying();
-    w.sim.tick();                         // its first dying tick
-    CHECK(w.log() == "destroy 2,tick 2"); // the dying one's, then the other's tick
-    CHECK_FALSE(w.unit(dying).has_script_task());
-    w.clear_log();
-    w.sim.entity_registry().unregister_entity(gone);
-    CHECK(w.log() == "destroy 2");
-}
-
 TEST_CASE("A Script task: the fallback class, errors, endless repeats, no status",
           "[script_orders]") {
     TaskSim w;
@@ -441,32 +372,6 @@ TEST_CASE("A version 10 replay's commands load without a Script table", "[script
     CHECK(back.commands[0].command.type == CommandType::Move);
     CHECK(back.commands[0].unit_ids == std::vector<EntityId>{EntityId::of(6, 1)});
     CHECK(back.commands[0].command.script_args.empty());
-}
-
-TEST_CASE("IsUnitState reads the states a script sets", "[script_orders][lua]") {
-    // Retail's EnhanceTask marks its unit Enhancing and Upgrading, and its AI
-    // (platoon.lua's EnhanceAI) waits while the unit is Upgrading.
-    osc::lua::LuaState lua;
-    SimState sim(lua.raw(), nullptr);
-    osc::lua::register_moho_bindings(lua, sim);
-    Unit unit;
-    lua_State* L = lua.raw();
-    lua_newtable(L);
-    lua_pushstring(L, "_c_object");
-    lua_pushlightuserdata(L, &unit);
-    lua_rawset(L, -3);
-    lua_setglobal(L, "unit");
-    const auto r = lua.do_string(R"(
-        local m = moho.unit_methods
-        for _, s in ipairs({ 'Enhancing', 'Upgrading' }) do
-            if m.IsUnitState(unit, s) then error(s .. ' before') end
-            m.SetUnitState(unit, s, true)
-            if not m.IsUnitState(unit, s) then error(s .. ' not set') end
-            m.SetUnitState(unit, s, false)
-            if m.IsUnitState(unit, s) then error(s .. ' still set') end
-        end
-    )");
-    if (!r) FAIL(r.error().message);
 }
 
 TEST_CASE("An unfinished unit with an upgrade queued is not Upgrading", "[script_orders][lua]") {

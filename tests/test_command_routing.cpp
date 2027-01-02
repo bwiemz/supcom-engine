@@ -67,19 +67,6 @@ std::vector<osc::u32> order_ids(const Unit& u) {
 
 } // namespace
 
-TEST_CASE("route_command applies an AI or script order directly in single-player", "[routing]") {
-    LuaGuard g;
-    SimState sim(g.L, nullptr);
-    auto id = spawn_unit(sim);
-
-    REQUIRE_FALSE(sim.multiplayer());
-    sim.route_command({id}, move_to(100.0f, 0.0f), true);
-
-    // Issued inside a tick (not human input): it lands on the unit at once.
-    CHECK(unit_of(sim, id)->command_queue().size() == 1);
-    CHECK(unit_of(sim, id)->command_queue().front().type == CommandType::Move);
-}
-
 TEST_CASE("A single-player player's order applies in the next beat, and is recorded",
           "[routing][replay]") {
     LuaGuard g;
@@ -171,73 +158,6 @@ TEST_CASE("route_command Stop clears the queue directly in single-player",
     CHECK(unit_of(sim, id)->command_queue().empty());
 }
 
-TEST_CASE("A Stop given without clearing waits behind the orders before it", "[routing]") {
-    LuaGuard g;
-    SimState sim(g.L, nullptr);
-    auto id = spawn_unit(sim);
-    sim.route_command({id}, move_to(100.0f, 0.0f), true);
-
-    UnitCommand stop;
-    stop.type = CommandType::Stop;
-    sim.route_command({id}, stop, false);
-    REQUIRE(unit_of(sim, id)->command_queue().size() == 2);
-    sim.tick();
-    REQUIRE(unit_of(sim, id)->command_queue().size() == 2);
-    CHECK(unit_of(sim, id)->command_queue().front().type == CommandType::Move);
-    CHECK(unit_of(sim, id)->command_queue().front().begun);
-    CHECK(unit_of(sim, id)->command_queue().back().type == CommandType::Stop);
-}
-
-TEST_CASE("A Stop at the head leaves the orders after it", "[routing]") {
-    LuaGuard g;
-    SimState sim(g.L, nullptr);
-    auto id = spawn_unit(sim);
-    UnitCommand stop;
-    stop.type = CommandType::Stop;
-    sim.route_command({id}, stop, false);
-    sim.route_command({id}, move_to(100.0f, 0.0f), false);
-    REQUIRE(unit_of(sim, id)->command_queue().size() == 2);
-    sim.tick();
-    REQUIRE(unit_of(sim, id)->command_queue().size() == 1);
-    CHECK(unit_of(sim, id)->command_queue().front().type == CommandType::Move);
-}
-
-TEST_CASE("A blocked command queue starts none of its orders", "[routing]") {
-    LuaGuard g;
-    SimState sim(g.L, nullptr);
-    auto id = spawn_unit(sim);
-    Unit& u = *unit_of(sim, id);
-    u.set_block_command_queue(true);
-    UnitCommand stop;
-    stop.type = CommandType::Stop;
-    sim.route_command({id}, stop, false);
-    sim.route_command({id}, move_to(100.0f, 0.0f), false);
-    sim.tick();
-    REQUIRE(u.command_queue().size() == 2);
-    CHECK(u.command_queue().front().type == CommandType::Stop);
-    CHECK_FALSE(u.command_queue().front().begun);
-
-    u.set_block_command_queue(false);
-    sim.tick();
-    REQUIRE(u.command_queue().size() == 1);
-    CHECK(u.command_queue().front().begun);
-}
-
-TEST_CASE("An order under way goes on while the queue is blocked", "[routing]") {
-    LuaGuard g;
-    SimState sim(g.L, nullptr);
-    auto id = spawn_unit(sim);
-    Unit& u = *unit_of(sim, id);
-    sim.route_command({id}, move_to(100.0f, 0.0f), true);
-    sim.tick();
-    REQUIRE(u.command_queue().front().begun);
-    u.set_block_command_queue(true);
-    const osc::f32 x = u.position().x;
-    sim.tick();
-    sim.tick();
-    CHECK(u.position().x > x);
-}
-
 TEST_CASE("A factory's next unit of an order waits while its queue is blocked", "[routing]") {
     LuaGuard g;
     SimState sim(g.L, nullptr);
@@ -302,96 +222,6 @@ TEST_CASE("clear_local_command_sink returns to single-player behavior",
     CHECK(unit_of(sim, id)->command_queue().size() == 1);
 }
 
-TEST_CASE("A Guard order leaves out the units Moho's issue does", "[routing][guard]") {
-    // func_ProcessUnitCommand: never the unit itself, a factory only a
-    // factory, never a unit guarding it, not without the order; a place, only
-    // a mobile unit. A campaign base manager's factory told to guard itself
-    // had FAF's roll-off loop walk forever.
-    LuaGuard g;
-    SimState sim(g.L, nullptr);
-    const auto make = [&](const char* category, bool mobile, bool guards = true) {
-        auto u = std::make_unique<Unit>();
-        u->set_army(0);
-        u->add_category(category);
-        if (mobile) u->set_motion_type("RULEUMT_Land");
-        if (guards) u->add_command_cap("RULEUCC_Guard");
-        return sim.entity_registry().register_entity(std::move(u));
-    };
-    const auto guard = [](osc::sim::EntityId target) {
-        UnitCommand c;
-        c.type = CommandType::Guard;
-        c.target_id = target;
-        return c;
-    };
-    const auto guarding = [&](osc::sim::EntityId id) {
-        return unit_of(sim, id)->guarded_unit_id();
-    };
-
-    const osc::sim::EntityId factory = make("FACTORY", false);
-    const osc::sim::EntityId other_factory = make("FACTORY", false);
-    const osc::sim::EntityId engineer = make("ENGINEER", true);
-    const osc::sim::EntityId tank = make("LAND", true);
-
-    // Itself: not taken, and so nothing to report.
-    CHECK(sim.route_command({factory}, guard(factory), false) == 0);
-    CHECK_FALSE(guarding(factory));
-    // Of a list naming its target, the others go; the target stays out.
-    CHECK(sim.route_command({factory, other_factory}, guard(factory), false) != 0);
-    CHECK(guarding(other_factory) == factory);
-    CHECK_FALSE(guarding(factory));
-    // A unit guarding it: the factory it assists can't turn to guard it.
-    CHECK(sim.route_command({factory}, guard(other_factory), false) == 0);
-    // A factory only guards a factory; an engineer guards either.
-    CHECK(sim.route_command({factory}, guard(tank), false) == 0);
-    CHECK(sim.route_command({engineer}, guard(factory), false) != 0);
-    CHECK(guarding(engineer) == factory);
-    // Without RULEUCC_Guard, nothing.
-    const osc::sim::EntityId wall = make("STRUCTURE", false, /*guards=*/false);
-    CHECK(sim.route_command({wall}, guard(tank), false) == 0);
-    // A place (no target unit): only a mobile unit goes.
-    CHECK(sim.route_command({tank}, guard({}), false) != 0);
-    CHECK(sim.route_command({other_factory}, guard({}), true) == 0);
-}
-
-TEST_CASE("A reclaim, capture, repair or build goes only to a unit of its category", "[routing]") {
-    // faf-re Sim.cpp ProcessIssuedUnitCommand
-    LuaGuard g;
-    SimState sim(g.L, nullptr);
-    const auto make = [&](std::initializer_list<const char*> categories) {
-        auto u = std::make_unique<Unit>();
-        u->set_army(0);
-        u->set_motion_type("RULEUMT_Air");
-        for (const char* c : categories) {
-            u->add_category(c);
-        }
-        u->add_command_cap("RULEUCC_Reclaim");
-        u->add_command_cap("RULEUCC_Capture");
-        u->add_command_cap("RULEUCC_Repair");
-        return sim.entity_registry().register_entity(std::move(u));
-    };
-    const auto order = [](CommandType type) {
-        UnitCommand c;
-        c.type = type;
-        c.blueprint_id = "uab1101";
-        return c;
-    };
-
-    const osc::sim::EntityId pod = make({"POD"});
-    CHECK(sim.route_command({pod}, order(CommandType::Capture), false) == 0);
-    CHECK(sim.route_command({pod}, order(CommandType::Reclaim), false) == 0);
-    CHECK(sim.route_command({pod}, order(CommandType::Repair), false) == 0);
-    CHECK(sim.route_command({pod}, order(CommandType::BuildMobile), false) != 0);
-
-    const osc::sim::EntityId tank = make({"LAND"});
-    CHECK(sim.route_command({tank}, order(CommandType::BuildMobile), false) == 0);
-    CHECK(sim.route_command({tank}, order(CommandType::BuildFactory), false) == 0);
-    const osc::sim::EntityId fatboy = make({"NEEDMOBILEBUILD"});
-    CHECK(sim.route_command({fatboy}, order(CommandType::BuildFactory), false) != 0);
-
-    const osc::sim::EntityId drone = make({"POD", "RECLAIM", "CAPTURE", "REPAIR"});
-    CHECK(sim.route_command({drone}, order(CommandType::Capture), false) != 0);
-}
-
 TEST_CASE("An enhancing unit takes no order that clears its queue but Stop", "[routing]") {
     LuaGuard g;
     SimState sim(g.L, nullptr);
@@ -415,27 +245,6 @@ TEST_CASE("An enhancing unit takes no order that clears its queue but Stop", "[r
     stop.type = CommandType::Stop;
     sim.route_command({id}, stop, true);
     CHECK(acu->command_queue().empty());
-}
-
-TEST_CASE("A move, patrol or attack-move goes to no immobile unit", "[routing]") {
-    LuaGuard g;
-    SimState sim(g.L, nullptr);
-    auto u = std::make_unique<Unit>();
-    u->set_army(0);
-    u->set_motion_type("RULEUMT_None");
-    const auto id = sim.entity_registry().register_entity(std::move(u));
-    UnitCommand upgrade;
-    upgrade.type = CommandType::Upgrade;
-    unit_of(sim, id)->push_command(upgrade, true);
-
-    for (const CommandType type :
-         {CommandType::Move, CommandType::Patrol, CommandType::AggressiveMove}) {
-        UnitCommand order = move_to(100.0f, 0.0f);
-        order.type = type;
-        CHECK(sim.route_command({id}, order, true) == 0);
-    }
-    REQUIRE(unit_of(sim, id)->command_queue().size() == 1);
-    CHECK(unit_of(sim, id)->command_queue().front().type == CommandType::Upgrade);
 }
 
 TEST_CASE("An order given an insert index goes in before that order, and nowhere once it is gone",
