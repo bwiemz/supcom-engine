@@ -258,7 +258,9 @@ void test_binding_tail(TestContext& ctx) {
         IssueBuildFactory({__osc_bt_factory}, 'uel0201', 1)
     )");
     tick_until(ctx, "the factory starts the tank", 40, "__osc_bt_factory:GetFocusUnit() ~= nil");
-    check("GetListOfUnits(category, needToBeIdle, requireBuilt = true)", R"(
+    check(
+        "GetListOfUnits lists unfinished and busy units whatever needToBeIdle and requireBuilt say",
+        R"(
         local brain = ArmyBrains[1]
         local function has(list, unit)
             for _, u in list do
@@ -268,23 +270,17 @@ void test_binding_tail(TestContext& ctx) {
         end
         local tank = __osc_bt_factory:GetFocusUnit()
         if not tank or not tank:IsBeingBuilt() then error('no tank being built') end
-        if has(brain:GetListOfUnits(categories.uel0201, false), tank) then
-            error('an unfinished unit is listed by default')
+        for _, flags in {{false}, {true}, {false, true}, {false, false}, {true, true}, {true, false}} do
+            local named = tostring(flags[1]) .. ', ' .. tostring(flags[2])
+            if not has(brain:GetListOfUnits(categories.uel0201, unpack(flags)), tank) then
+                error('the unfinished tank left out by (' .. named .. ')')
+            end
+            if not has(brain:GetListOfUnits(categories.ueb0101, unpack(flags)), __osc_bt_factory) then
+                error('the busy factory left out by (' .. named .. ')')
+            end
         end
-        if has(brain:GetListOfUnits(categories.uel0201, false, true), tank) then
-            error('an unfinished unit is listed as built')
-        end
-        if not has(brain:GetListOfUnits(categories.uel0201, false, false), tank) then
-            error('an unfinished unit is not listed when allowed')
-        end
-        if has(brain:GetListOfUnits(categories.ueb0101, true), __osc_bt_factory) then
-            error('a busy factory is listed as idle')
-        end
-        if not has(brain:GetListOfUnits(categories.ueb0101, false), __osc_bt_factory) then
-            error('a busy factory is not listed')
-        end
-        if not has(brain:GetListOfUnits(categories.uea0107, true), __osc_bt_idle) then
-            error('an idle transport is not listed as idle')
+        if pcall(brain.GetListOfUnits, brain, categories.uel0201) then
+            error('a category alone taken')
         end
     )");
 
@@ -313,6 +309,66 @@ void test_binding_tail(TestContext& ctx) {
             "the attack squad attack-moves, then moves");
     t.check(queued(transport) == 2, "the scout squad moves twice");
     t.check(!first_order(idle), "the unassigned transport still has no order");
+
+    (void)spawn_unit(ctx, "__osc_bt_killed", "uel0201", "ARMY_1", {sx - 30, sz + 20});
+    (void)spawn_unit(ctx, "__osc_bt_destroyed", "uel0201", "ARMY_1", {sx - 20, sz + 20});
+    const auto listed = [&](const char* unit) {
+        return lua_true(ctx.lua_state,
+                        fmt::format("(function() for _, u in ArmyBrains[1]:GetListOfUnits("
+                                    "categories.uel0201, false) do if u == {} then return true end "
+                                    "end return false end)()",
+                                    unit));
+    };
+    const auto counted = [&](int tanks) {
+        return lua_true(
+            ctx.lua_state,
+            fmt::format("ArmyBrains[1]:GetCurrentUnits(categories.uel0201) == {}", tanks));
+    };
+    t.check(counted(2), "GetCurrentUnits counts the finished tanks, not the one being built");
+    run_lua(ctx, "__osc_bt_killed:Kill() __osc_bt_destroyed:Destroy()");
+    t.check(listed("__osc_bt_killed") && listed("__osc_bt_destroyed"),
+            "GetListOfUnits lists a unit killed and one destroyed this tick");
+    t.check(counted(2), "GetCurrentUnits counts a unit killed and one destroyed this tick");
+    tick_for(ctx, 1);
+    t.check(listed("__osc_bt_killed") && !listed("__osc_bt_destroyed"),
+            "GetListOfUnits lists a dying unit, not one destroyed a tick ago");
+    t.check(counted(1), "GetCurrentUnits counts a dying unit, not one destroyed a tick ago");
+    t.check(!lua_true(ctx.lua_state, "pcall(ArmyBrains[1].GetCurrentUnits, ArmyBrains[1])"),
+            "GetCurrentUnits takes a category");
+
+    (void)spawn_unit(ctx, "__osc_bt_builder", "uel0105", "ARMY_3", {sx + 10, sz - 15});
+    (void)spawn_unit(ctx, "__osc_bt_quitter", "uel0105", "ARMY_3", {sx + 25, sz - 15});
+    check("ARMY_3's engineers begin a power generator each",
+          fmt::format(R"(
+        SetAlliance(1, 3, 'Neutral')
+        SetAlliance(2, 3, 'Neutral')
+        local brain = ArmyBrains[3]
+        brain:GiveStorage('MASS', 50000)
+        brain:GiveStorage('ENERGY', 500000)
+        brain:GiveResource('MASS', 50000)
+        brain:GiveResource('ENERGY', 500000)
+        IssueBuildMobile({{__osc_bt_builder}}, {{{0}, GetSurfaceHeight({0}, {2}), {2}}}, 'ueb1101', {{}})
+        IssueBuildMobile({{__osc_bt_quitter}}, {{{1}, GetSurfaceHeight({1}, {2}), {2}}}, 'ueb1101', {{}})
+    )",
+                      sx + 10, sx + 25, sz - 12));
+    tick_until(ctx, "both generators are a tenth built", 400, R"((function()
+        for _, e in {__osc_bt_builder, __osc_bt_quitter} do
+            local f = e:GetFocusUnit()
+            if not f or f:GetFractionComplete() < 0.1 then return false end
+        end
+        return true
+    end)())");
+    check("one engineer leaves its generator unfinished, and ARMY_3 is defeated", R"(
+        __osc_bt_frames = {__osc_bt_builder:GetFocusUnit(), __osc_bt_quitter:GetFocusUnit()}
+        __osc_bt_builder:SetBuildRate(1)
+        IssueClearCommands({__osc_bt_quitter})
+        ArmyBrains[3]:OnDefeat()
+    )");
+    tick_for(ctx, 190);
+    t.check(lua_true(ctx.lua_state, "not __osc_bt_frames[1].Dead and not __osc_bt_frames[2].Dead"),
+            "ARMY_3's unfinished generators stand through the 20 s after its defeat");
+    tick_until(ctx, "retail's OnDefeat then kills them with the rest of the army", 30,
+               "__osc_bt_frames[1].Dead and __osc_bt_frames[2].Dead");
 
     spdlog::info("=== BINDING TAIL TEST: {} passed, {} failed ===", t.pass, t.fail);
 }
