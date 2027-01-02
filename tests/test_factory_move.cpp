@@ -613,3 +613,30 @@ TEST_CASE("GetNumBuildOrders sums the counts of a unit's build orders, not a bui
         CHECK(w.holds("b:GetNumBuildOrders(all) == 0"));
     }
 }
+
+TEST_CASE("GetGoalPos is where a unit stands with no move, its move's goal, and an aircraft's last "
+          "goal",
+          "[factory_move]") {
+    World w;
+    Unit& walker = *w.make("walker", 20.5f, 50.5f, "w");
+    Unit& lifter = *w.make("lifter", 20.5f, 90.5f, "l");
+    const auto at = [&](const char* unit, const osc::sim::Vector3& v) {
+        const std::string pos = std::string(unit) + ":GetNavigator():GetGoalPos()";
+        return w.holds("math.abs(" + pos + "[1] - " + std::to_string(v.x) +
+                       ") < 1e-4 and math.abs(" + pos + "[3] - " + std::to_string(v.z) +
+                       ") < 1e-4");
+    };
+    CHECK(at("w", walker.position()));
+    walker.push_command(move_to(40.31f, 60.77f, false), true);
+    tick_until([&] { w.sim.tick(); }, "the walker sets out", 10,
+               [&] { return walker.navigator().busy(); });
+    w.sim.tick();
+    const osc::sim::Vector3 goal = walker.navigator().goal_pos(walker);
+    CHECK(std::fabs(goal.x - 40.31f) < 1.0f);
+    CHECK(std::fabs(goal.z - 60.77f) < 1.0f);
+    CHECK(at("w", goal));
+    REQUIRE(w.state.do_string("l:GetNavigator():SetGoal({40.31, 0, 90.77})").ok());
+    const osc::sim::Vector3 aim = lifter.navigator().goal_pos(lifter);
+    CHECK(std::fabs(aim.x - 40.31f) < 1.0f);
+    CHECK(at("l", aim));
+}
