@@ -10,6 +10,9 @@ add_executable(osc_tests
     test_bench.cpp
     test_render_bench.cpp
     test_lua_gc.cpp
+    test_lua_freeze.cpp
+    test_lua_parallel_gc.cpp
+    test_lua_vm_fast_paths.cpp
     test_lua_values.cpp
     test_stable_queue.cpp
     test_open_table.cpp
@@ -270,6 +273,8 @@ add_executable(osc_tests
     test_lan_discovery.cpp
     test_lobby_wire.cpp
     test_net_lobby.cpp
+    test_lobby_game.cpp
+    test_lobby_resume.cpp
     test_command_routing.cpp
     test_sim_command_ids.cpp
     test_command_sources.cpp
