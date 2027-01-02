@@ -98,12 +98,12 @@ for _, each in {'dtmh_hover', 'dtmh_walker'} do
                 local u = S:u('u')
                 local was = u.OnMotionHorzEventChange
                 u.OnMotionHorzEventChange = function(self, new, old)
-                    table.insert(S.heard, new)
+                    table.insert(S.said, new)
                     if was then
                         return was(self, new, old)
                     end
                 end
-                S.heard = {}
+                S.said = {}
             end},
             lingers('u'),
             {'move', 'u', 30, 10},
@@ -111,11 +111,11 @@ for _, each in {'dtmh_hover', 'dtmh_walker'} do
             {'check', 'moving', function(S) return S:speed('u') end, {gt = 0.5}},
             {'run', function(S)
                 S:u('u'):Kill()
-                S.heard = {}
+                S.said = {}
             end},
             {'wait', 3},
             {'check', 'dead', function(S) return S:u('u'):IsDead() end, {eq = true}},
-            {'check', 'heard', function(S) return table.concat(S.heard, ' ') end, {eq = 'Stopped'}},
+            {'check', 'heard', function(S) return table.concat(S.said, ' ') end, {eq = 'Stopped'}},
         },
         budget = 40})
 end
