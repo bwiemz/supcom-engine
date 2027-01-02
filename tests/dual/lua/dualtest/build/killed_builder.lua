@@ -17,7 +17,9 @@ local function hear(...)
     local labels = arg
     return {'run', function(S)
         for i = 1, labels.n do
-            K.hear(S, labels[i], TOLD)
+            local label = labels[i]
+            K.hear(S, label, TOLD)
+            S.units[label].OnKilled = function(self) K.note(S, label .. ' OnKilled; ') end
         end
     end}
 end

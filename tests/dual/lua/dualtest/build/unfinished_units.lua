@@ -99,6 +99,7 @@ for _, each in {{0, false}, {0, true}, {150, false}, {150, true}} do
                 u:SetHealth(u, hp)
                 u:SetRegenRate(10)
                 if dying then
+                    u.OnKilled = function(self) end
                     u:Kill()
                 end
                 S.hp = u:GetHealth()
