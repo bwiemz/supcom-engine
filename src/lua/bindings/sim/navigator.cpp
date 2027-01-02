@@ -158,6 +158,22 @@ static int nav_GetGoal(lua_State* L) {
     return 1;
 }
 
+// CAiNavigatorImpl::GetGoalPos
+static int nav_GetGoalPos(lua_State* L) {
+    auto* unit = check_nav_unit(L);
+    if (!unit || unit->destroyed()) {
+        lua_pushnil(L);
+        return 1;
+    }
+    auto* nav = check_navigator(L);
+    if (!nav) {
+        lua_pushnil(L);
+        return 1;
+    }
+    push_vector3(L, nav->goal_pos(*unit));
+    return 1;
+}
+
 // navigator:GetCurrentTargetPos() — where it heads now: with Moho's pathing
 // its path navigator's target cell's centre, at the unit's height (Moho's
 // CAiNavigatorLand::GetCurrentTargetPos, CAiPathNavigator::GetTargetPos;
@@ -213,6 +229,7 @@ const MethodEntry navigator_methods[] = {
     {"SetSpeedThroughGoal",     nav_SetSpeedThroughGoal},
     {"SetGoal",                 nav_SetGoal},
     {"GetGoal",                 nav_GetGoal},
+    {"GetGoalPos",              nav_GetGoalPos},
     {"AbortMove",               nav_AbortMove},
     {nullptr, nullptr},
 };
