@@ -550,16 +550,25 @@ TEST_CASE(
           " bp.Economy.BuildCostMass = 10 bp.Economy.BuildCostEnergy = 100"
           " bp.Economy.SacrificeMassMult = 1 bp.Economy.SacrificeEnergyMult = 1");
     Unit& e = w.make("e", "builder", 1, 24.5f, 20.5f);
-    w.order(e, CommandType::Enhance, "Gun", 0.0f, 0.0f);
-    tick_until([&] { w.sim.tick(); }, "it enhances", 20,
-               [&] { return e.is_enhancing() && e.work_progress() > 0.0f; });
+    const std::string way = GENERATE("its own Enhance order", "its script's Enhancing state");
+    CAPTURE(way);
+    if (way == "its own Enhance order") {
+        w.order(e, CommandType::Enhance, "Gun", 0.0f, 0.0f);
+        tick_until([&] { w.sim.tick(); }, "it enhances", 20,
+                   [&] { return e.is_enhancing() && e.work_progress() > 0.0f; });
+    } else {
+        w.run("e:SetUnitState('Enhancing', true) e:SetUnitState('Upgrading', true)"
+              " e.WorkProgress = 0.25 e:SetConsumptionPerSecondMass(1)"
+              " e:SetConsumptionPerSecondEnergy(10) e:SetConsumptionActive(true)");
+        REQUIRE_FALSE(e.is_enhancing());
+    }
     w.run("e.WorkItemBuildCostMass = 100 e.WorkItemBuildCostEnergy = 1000");
     Unit& a = w.make("a", "builder", 1, 20.5f, 20.5f);
     const EntityId id = a.entity_id();
     w.order(a, CommandType::Sacrifice, e);
     tick_until([&] { w.sim.tick(); }, "the sacrifice begins", 120,
                [&] { return w.heard().find("a OnStartSacrifice") != std::string::npos; });
-    REQUIRE(e.is_enhancing());
+    REQUIRE(e.enhances());
     e.add_command_cap("RULEUCC_Pause");
     w.run("e:SetPaused(true) banked = e.WorkProgress e:SetWorkProgress(0)");
     tick_until([&] { w.sim.tick(); }, "the sacrifice is made", 30,
