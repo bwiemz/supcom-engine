@@ -272,6 +272,7 @@ for _, each in {false, true} do
             {'run', function(S)
                 S.killed_at = S:t()
                 S.fraction = S.units.frame:GetFractionComplete()
+                S.units.frame.OnKilled = function(self) end
                 S.units.frame:Kill()
             end},
             {'watch', 'after', function(S)
