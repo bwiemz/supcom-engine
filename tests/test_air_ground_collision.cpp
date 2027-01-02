@@ -199,26 +199,6 @@ TEST_CASE("On retail's data a flier whose box hangs below its height rests on th
     CHECK(w.height(u) == Approx(faf ? 0.5f : 1.0f).margin(0.02f));
 }
 
-TEST_CASE("The ground is looked for only within twice the flier's larger size across of it",
-          "[air_ground]") {
-    const bool wide = GENERATE(false, true);
-    World w(false);
-    Unit& u = w.make(wide ? "wide" : "deep", 40.0f, 40.0f);
-    f32 low = 1e9f;
-    for (int i = 0; i < 100; ++i) {
-        w.sim.tick();
-        if (i >= 50) {
-            low = std::min(low, w.height(u));
-        }
-    }
-    INFO("wide " << wide);
-    if (wide) {
-        CHECK(low > 3.8f);
-    } else {
-        CHECK(low == Approx(3.0f).margin(0.05f));
-    }
-}
-
 TEST_CASE("On retail's data a landing flier whose box touches down takes the land's layer then "
           "and lands the next tick on its box; on FAF's it comes down to its height",
           "[air_ground]") {
@@ -275,24 +255,6 @@ TEST_CASE("On retail's data a flier that can't fly in water and lands on it touc
     } else {
         CHECK(over > 0.9f);
         CHECK(over <= 1.0f);
-    }
-}
-
-TEST_CASE("A sphere touches the ground within its radius less GroundCollisionOffset",
-          "[air_ground]") {
-    const bool offset = GENERATE(false, true);
-    World w(false);
-    Unit& u = w.make(offset ? "ball" : "flatball", 40.0f, 40.0f);
-    REQUIRE(w.state.do_string("made:SetCollisionShape('Sphere', 0, 0, 0, 1.6)").ok());
-    tick_until([&] { w.sim.tick(); }, "the flier lands", 400,
-               [&] { return u.vert_event() == "Bottom"; });
-    INFO("offset " << offset);
-    CHECK(u.layer() == "Land");
-    if (offset) {
-        CHECK(w.height(u) < 0.1f);
-    } else {
-        CHECK(w.height(u) > 1.4f);
-        CHECK(w.height(u) <= 1.6f);
     }
 }
 

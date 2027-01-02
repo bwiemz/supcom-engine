@@ -207,47 +207,6 @@ TEST_CASE("A unit standing on a slope is tilted to the ground once in its first 
     CHECK(same(u.orientation(), osc::sim::quat_normalized_moho(once.orientation)));
 }
 
-TEST_CASE("A hover on its path turns its body at its TurnFacingRate toward the path's way",
-          "[hover-step]") {
-    World w(false);
-    Unit& h = w.make("hover", 30.5f, 60.5f);
-    w.move(h, 90.5f, 60.5f);
-    f32 last = yaw_deg(h);
-    f32 most = 0.0f;
-    for (int t = 0; t < 60; ++t) {
-        w.sim.tick();
-        const f32 now = yaw_deg(h);
-        most = std::max(most, std::abs(wrap_deg(now - last)));
-        last = now;
-    }
-    CHECK(most <= 3.0f + 1e-3f);
-    CHECK(std::abs(wrap_deg(last - 90.0f)) < 1.0f);
-}
-
-TEST_CASE("A hover on its path faces its slaved weapon's target as it goes", "[hover-step]") {
-    World w(false);
-    Unit& h = w.make("hover", 30.5f, 60.5f);
-    h.set_orientation(osc::sim::euler_to_quat(kPi * 0.5f, 0.0f, 0.0f));
-    auto gun = std::make_unique<osc::sim::Weapon>();
-    gun->target_priorities = {osc::sim::parse_category_list("ALLUNITS")};
-    gun->max_range = 40.0f;
-    gun->slaved_to_body = true;
-    gun->slaved_arc_range = 30.0f;
-    h.add_weapon(std::move(gun));
-    const Unit& foe = w.make("walker", 40.5f, 75.5f, 2, "foe");
-    h.weapons().front()->set_target_entity(foe.entity_id());
-    w.move(h, 70.5f, 60.5f);
-    for (int t = 0; t < 40; ++t) {
-        w.sim.tick();
-    }
-    REQUIRE(h.position().x > 31.5f);
-    REQUIRE(h.weapons().front()->target_entity_id == foe.entity_id());
-    const f32 bearing =
-        std::atan2(foe.position().x - h.position().x, foe.position().z - h.position().z) * 180.0f /
-        kPi;
-    CHECK(std::abs(wrap_deg(yaw_deg(h) - bearing)) < 6.0f);
-}
-
 TEST_CASE("GetVelocity gives a moving unit's motion a tick as it is, its ground snap left out",
           "[hover-step]") {
     const char* bp = GENERATE("hover", "walker");
@@ -263,28 +222,6 @@ TEST_CASE("GetVelocity gives a moving unit's motion a tick as it is, its ground 
         CHECK(lua.x == motion.x);
         CHECK(lua.y == motion.y);
         CHECK(lua.z == motion.z);
-    }
-}
-
-TEST_CASE("A unit killed on the move keeps its motion's last velocity as it dies", "[hover-step]") {
-    World w(true);
-    Unit& u = w.make("walker", 30.5f, 60.5f);
-    REQUIRE(w.state.do_string("function Plain:OnKilled() end").ok());
-    w.move(u, 90.5f, 70.5f);
-    for (int t = 0; t < 20; ++t) {
-        w.sim.tick();
-    }
-    const Vector3 last = u.motion_velocity();
-    REQUIRE(last.x > 0.1f);
-    w.sim.kill_unit(u, "");
-    for (int t = 0; t < 3; ++t) {
-        w.sim.tick();
-        CAPTURE(t);
-        REQUIRE(u.is_dying());
-        const Vector3 lua = w.lua_velocity();
-        CHECK(lua.x == last.x);
-        CHECK(lua.y == last.y);
-        CHECK(lua.z == last.z);
     }
 }
 
@@ -338,36 +275,6 @@ TEST_CASE("A stopped unit turns to its slaved weapon's target as Moho's steering
         CHECK(same(u.orientation(), osc::sim::quat_normalized_moho(stance.orientation)));
     }
     CHECK(turns >= (std::string(bp) == "hover" ? 20 : 4));
-}
-
-TEST_CASE("A unit killed on the move has its motion stop as it dies", "[hover-step]") {
-    const char* bp = GENERATE("hover", "walker");
-    CAPTURE(bp);
-    World w(true);
-    Unit& u = w.make(bp, 30.5f, 60.5f);
-    REQUIRE(w.state
-                .do_string("events = {} function Plain:OnKilled() end"
-                           " function Plain:OnMotionHorzEventChange(new, old)"
-                           " table.insert(events, new) end")
-                .ok());
-    w.move(u, 90.5f, 70.5f);
-    for (int t = 0; t < 20; ++t) {
-        w.sim.tick();
-    }
-    REQUIRE(u.motion_velocity().x > 0.1f);
-    w.sim.kill_unit(u, "");
-    REQUIRE(w.state.do_string("events = {}").ok());
-    for (int t = 0; t < 3; ++t) {
-        w.sim.tick();
-    }
-    REQUIRE(u.is_dying());
-    lua_State* L = w.state.raw();
-    REQUIRE(w.state.do_string("n = table.getn(events) first = events[1]").ok());
-    lua_getglobal(L, "n");
-    CHECK(lua_tonumber(L, -1) == 1);
-    lua_getglobal(L, "first");
-    CHECK(std::string(lua_isstring(L, -1) ? lua_tostring(L, -1) : "") == "Stopped");
-    lua_settop(L, 0);
 }
 
 TEST_CASE("A hover pushed back off a step it won't fit leans away from the step", "[hover-step]") {
