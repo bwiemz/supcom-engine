@@ -54,6 +54,7 @@ void App::Window::load_flow_frame() {
         const auto next_load = [&] {
             load_flow_saw_catch_up = false;
             load_flow_resumed_at.reset();
+            load_flow_draw_deadline.reset();
         };
         const auto run = [&](const char* code) {
             load_flow_globals();
@@ -62,13 +63,22 @@ void App::Window::load_flow_frame() {
         };
         // Each load draws its units' meshes, none a cube (every game
         // started from the front end once drew cubes: its caches had
-        // no mesh cache). Retail's units all have meshes.
-        if (played_on &&
-            (renderer.mesh_instance_count() == 0 || renderer.cube_instance_count() != 0))
+        // no mesh cache). Retail's units all have meshes. The camera zooms in
+        // over a second of real time, not frames (gamemain.lua's OnFirstUpdate).
+        if (played_on && !load_flow_draw_deadline) {
+            load_flow_draw_deadline = std::chrono::steady_clock::now() + kLoadFlowDrawWait;
+        }
+        const bool drawn =
+            renderer.mesh_instance_count() != 0 && renderer.cube_instance_count() == 0;
+        const bool looked =
+            played_on && (drawn || std::chrono::steady_clock::now() >= *load_flow_draw_deadline);
+        load_flow_holding = played_on && !looked;
+        if (looked && !drawn) {
             osc::test_status::fail("[FAIL] load-flow: load {} drew {} meshes and {} cubes",
                                    load_flow_phase + 1, renderer.mesh_instance_count(),
                                    renderer.cube_instance_count());
-        if (load_flow_phase == 0 && played_on) {
+        }
+        if (load_flow_phase == 0 && looked) {
             save_again_in_load_flow();
             // The game menu's Load dialog: load, then destroy the
             // control it was opened over, GetFrame(0) in a game.
@@ -79,7 +89,7 @@ void App::Window::load_flow_frame() {
             )");
             next_load();
             load_flow_phase = 1;
-        } else if (load_flow_phase == 1 && played_on) {
+        } else if (load_flow_phase == 1 && looked) {
             run("ReturnToLobby()");
             load_flow_front_end_frames = 0;
             load_flow_phase = 2;
@@ -91,7 +101,7 @@ void App::Window::load_flow_frame() {
             )");
             next_load();
             load_flow_phase = 3;
-        } else if (load_flow_phase == 3 && played_on) {
+        } else if (load_flow_phase == 3 && looked) {
             load_flow_done = true;
         } else if (load_flow_frames > 60000) {
             load_flow_done = true; // stuck: reported below
