@@ -931,6 +931,92 @@ TEST_CASE("A ferry flies through its route's waypoints and stops at its drop",
     CHECK_FALSE(through(ferry));
 }
 
+namespace {
+
+Unit& laden_ferry(World& w, f32 x, Unit*& tank) {
+    Unit& ferry = *w.make("ferry", x, 64.0f);
+    tank = w.make("tank", x + 4.0f, 64.0f);
+    tank->attach_to_transport(&ferry, w.sim.entity_registry(), w.state.raw());
+    for (const f32 at : {20.0f, 60.0f, 100.0f}) {
+        osc::sim::UnitCommand leg;
+        leg.type = osc::sim::CommandType::Ferry;
+        leg.target_pos = {at, 10.0f, 64.0f};
+        ferry.push_command(leg, false);
+    }
+    return ferry;
+}
+
+void lose(World& w, Unit& ferry, Unit& tank, const std::string& how) {
+    if (how == "destroyed") {
+        w.sim.entity_registry().destroy(tank);
+    } else {
+        ferry.detach_cargo({tank.entity_id()}, w.sim.entity_registry(), w.state.raw(),
+                           w.sim.terrain());
+    }
+}
+
+bool heads_for(const Unit& ferry, f32 x) {
+    return ferry.navigator().is_moving() && std::abs(ferry.navigator().goal().x - x) < 1.5f;
+}
+
+} // namespace
+
+TEST_CASE("A ferry given its route with cargo aboard flies it from its first point; with none "
+          "alive, it goes to load",
+          "[air_landing][transport]") {
+    const std::string cargo = GENERATE("aboard", "destroyed");
+    CAPTURE(cargo);
+    World w;
+    Unit* tank = nullptr;
+    Unit& ferry = laden_ferry(w, 40.0f, tank);
+    if (cargo == "destroyed") {
+        w.sim.entity_registry().destroy(*tank);
+    } else {
+        tick_until([&] { w.sim.tick(); }, "the ferry sets off", 20,
+                   [&] { return ferry.navigator().is_moving(); });
+        CHECK(heads_for(ferry, 20.0f));
+    }
+    f32 furthest = ferry.position().x;
+    for (int t = 0; t < 300; ++t) {
+        w.sim.tick();
+        furthest = std::max(furthest, ferry.position().x);
+    }
+    CHECK((furthest > 90.0f) == (cargo == "aboard"));
+}
+
+TEST_CASE("A ferry that loses its cargo on its way to its drop flies on to it",
+          "[air_landing][transport]") {
+    const std::string how = GENERATE("detached", "destroyed");
+    CAPTURE(how);
+    World w;
+    Unit* tank = nullptr;
+    Unit& ferry = laden_ferry(w, 20.0f, tank);
+    tick_until([&] { w.sim.tick(); }, "the ferry heads for its drop", 300,
+               [&] { return heads_for(ferry, 100.0f) && ferry.position().x > 62.0f; });
+    lose(w, ferry, *tank, how);
+    tick_until([&] { w.sim.tick(); }, "the ferry reaches its drop", 200,
+               [&] { return ferry.position().x > 98.0f; });
+}
+
+TEST_CASE("A ferry that has lost its cargo by its last waypoint turns back there",
+          "[air_landing][transport]") {
+    const std::string how = GENERATE("detached", "destroyed");
+    CAPTURE(how);
+    World w;
+    Unit* tank = nullptr;
+    Unit& ferry = laden_ferry(w, 20.0f, tank);
+    tick_until([&] { w.sim.tick(); }, "the ferry heads for its waypoint", 100,
+               [&] { return heads_for(ferry, 60.0f); });
+    lose(w, ferry, *tank, how);
+    f32 furthest = ferry.position().x;
+    tick_until([&] { w.sim.tick(); }, "the ferry turns back", 300,
+               [&] {
+                   furthest = std::max(furthest, ferry.position().x);
+                   return ferry.position().x < furthest - 10.0f;
+               });
+    CHECK(furthest < 70.0f);
+}
+
 TEST_CASE("An aircraft called to a staging platform flies through over it till it has its slot",
           "[air_landing][speed_through]") {
     const bool sent_through = GENERATE(false, true);

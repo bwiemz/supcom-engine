@@ -45,6 +45,12 @@ Unit* live_unit(EntityRegistry& registry, EntityId id) {
     return static_cast<Unit*>(e);
 }
 
+bool carries_live_cargo(const Unit& transport, EntityRegistry& registry) {
+    const auto& cargo = transport.cargo_ids();
+    return std::any_of(cargo.begin(), cargo.end(),
+                       [&](EntityId id) { return live_unit(registry, id) != nullptr; });
+}
+
 /// A number in unit blueprint `bp_id`'s Economy table, or `fallback`.
 f32 blueprint_economy_number(lua_State* L, const std::string& bp_id, const char* field,
                              f32 fallback) {
@@ -4776,9 +4782,7 @@ bool Unit::unload_makes_task(UnitCommand& cmd, EntityRegistry& registry) {
     if (cmd.launch_wait >= 0 || launches_on_unload()) {
         return true;
     }
-    const auto& cargo = cargo_ids();
-    if (std::none_of(cargo.begin(), cargo.end(),
-                     [&](EntityId id) { return live_unit(registry, id) != nullptr; })) {
+    if (!carries_live_cargo(*this, registry)) {
         return false;
     }
     if (cmd.unload_ids.empty()) {
@@ -5945,10 +5949,9 @@ OrderStep Unit::order_ferry(UnitCommand& cmd, SimContext& ctx) {
         abort_move(); // ~CUnitFerryTask
         return OrderStep::Next;
     }
-    // A new route (Moho makes a new task for each order) starts from
-    // loading, even one given in the tick its last was cleared.
+    // CUnitFerryTask::CUnitFerryTask.
     if (beacon_id != ferry_for_) {
-        ferry_phase_ = FerryPhase::Load;
+        ferry_phase_ = carries_live_cargo(*this, registry) ? FerryPhase::Out : FerryPhase::Load;
         ferry_index_ = 0;
         ferry_leg_set_ = false;
         ferry_for_ = beacon_id;
@@ -6058,7 +6061,7 @@ OrderStep Unit::order_ferry(UnitCommand& cmd, SimContext& ctx) {
             ferry_phase_ = FerryPhase::Loading;
             return OrderStep::Hold;
         }
-        if (cargo_ids().empty()) {
+        if (!carries_live_cargo(*this, registry)) {
             if (is_air_unit() && layer_enum() == UnitLayer::Air) {
                 ferry_leg_set_ = true;
                 to_beacon();
@@ -6080,20 +6083,20 @@ OrderStep Unit::order_ferry(UnitCommand& cmd, SimContext& ctx) {
             }
             return OrderStep::Hold;
         }
-        ferry_phase_ = FerryPhase::Unload;
+        ferry_phase_ = carries_live_cargo(*this, registry) ? FerryPhase::Unload : FerryPhase::Back;
     }
     if (ferry_phase_ == FerryPhase::Unload) {
         const Vector3 drop = point(route - 1);
         if (is_air_unit()) {
             // Its unload (IssueUnloadAtRoutePoint) is a CUnitUnloadUnits.
-            if (!cargo_ids().empty() && !reach_land_goal(drop, ctx)) {
+            if (!reach_land_goal(drop, ctx)) {
                 return OrderStep::Hold;
             }
         } else {
             constexpr f32 unload_range = 5.0f;
             const f32 udx = drop.x - position().x;
             const f32 udz = drop.z - position().z;
-            if (udx * udx + udz * udz > unload_range * unload_range && !cargo_ids().empty()) {
+            if (udx * udx + udz * udz > unload_range * unload_range) {
                 ferry_fly(ctx, drop);
                 return OrderStep::Hold;
             }
