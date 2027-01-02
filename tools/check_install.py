@@ -45,7 +45,7 @@ def main(argv: list[str]) -> int:
     windows = sys.platform == "win32"
     # The desktop entry and icon go where CMakeLists.txt installs them: UNIX AND NOT APPLE
     xdg = not windows and sys.platform != "darwin"
-    with tempfile.TemporaryDirectory(prefix="osc-install-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="osc-install-", ignore_cleanup_errors=True) as tmp:
         prefix = Path(tmp)
         cmd = ["cmake", "--install", str(build), "--prefix", str(prefix)]
         if config:
