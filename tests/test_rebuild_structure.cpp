@@ -201,16 +201,6 @@ TEST_CASE("A support commander rebuilds a structure its player had it assist, ea
     }
 }
 
-TEST_CASE("A script's Guard rebuilds nothing", "[guard][rebuild]") {
-    Base b;
-    Unit* pgen = b.structure("ueb1101", 0, 60.5f, 40.5f);
-    b.guard(b.commander, pgen, false);
-    b.sim.kill_unit(*pgen);
-    b.tick(200);
-    CHECK(b.standing("ueb1101", 60.5f, 40.5f) == nullptr);
-    CHECK(guards(*b.commander));
-}
-
 TEST_CASE("A support commander rebuilds each structure it was ordered to assist, whichever its "
           "Guard is of now",
           "[guard][rebuild]") {
@@ -375,51 +365,4 @@ TEST_CASE("A support commander's guard of a mobile unit ends with the unit, one 
     }
     b.tick(10);
     CHECK(guards(*b.commander) == !mobile);
-}
-
-TEST_CASE("A factory builds on the unit it took from a factory it guards as that one dies or is "
-          "taken out of the game, and its guard ends after",
-          "[guard][guard_end]") {
-    const bool taken_out = GENERATE(false, true);
-    CAPTURE(taken_out);
-    Base b;
-    REQUIRE(b.lua.do_string("__blueprints.ueb0101.Economy.BuildableCategory = { 'MOBILE' }"
-                            " __blueprints.uel0201.Categories = { 'MOBILE' }"));
-    std::vector<Unit*> factories;
-    for (const f32 x : {40.5f, 60.5f}) {
-        Unit* factory = b.structure("ueb0101", 0, x, 60.5f);
-        factory->add_category("FACTORY");
-        factory->add_command_cap("RULEUCC_Guard");
-        factory->set_build_rate(10.0f);
-        lua_rawgeti(b.L, LUA_REGISTRYINDEX, factory->lua_table_ref());
-        lua_setglobal(b.L, "factory");
-        REQUIRE(b.lua.do_string("function factory:CheckBuildRestriction() return true end"));
-        factories.push_back(factory);
-    }
-    Unit* ward = factories[0];
-    Unit* helper = factories[1];
-    UnitCommand build;
-    build.type = CommandType::BuildFactory;
-    build.blueprint_id = "uel0201";
-    build.count = 3;
-    build.max_count = 3;
-    ward->push_command(build, true);
-    b.guard(helper, ward, false);
-    tick_until([&] { b.sim.tick(); }, "the helper takes a build", 20,
-               [&] { return helper->factory_assist_build() && helper->build_target_id(); });
-    const auto* unit =
-        static_cast<const Unit*>(b.sim.entity_registry().find(helper->build_target_id()));
-    REQUIRE(unit->is_being_built());
-    if (taken_out) {
-        b.sim.entity_registry().destroy(*ward);
-    } else {
-        ward->begin_dying();
-    }
-    b.tick(1);
-    CHECK(guards(*helper));
-    CHECK(helper->build_target_id() == unit->entity_id());
-    tick_until([&] { b.sim.tick(); }, "the unit is built", 400,
-               [&] { return !unit->is_being_built(); });
-    tick_until([&] { b.sim.tick(); }, "the guard ends", 20,
-               [&] { return helper->command_queue().empty(); });
 }

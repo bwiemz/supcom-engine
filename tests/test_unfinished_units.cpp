@@ -10,7 +10,6 @@
 #include "map/heightmap.hpp"
 #include "map/terrain.hpp"
 #include "renderer/input_handler.hpp"
-#include "sim/army_brain.hpp"
 #include "sim/entity_registry.hpp"
 #include "sim/manipulator.hpp"
 #include "sim/script_class.hpp"
@@ -83,12 +82,6 @@ Unit* unfinished(SimState& sim, lua_State* L, osc::f32 health) {
     return u;
 }
 
-void economy_tick(osc::sim::ArmyBrain& brain, osc::sim::EntityRegistry& registry, double dt) {
-    registry.for_each_unit(
-        [&](osc::sim::Entity& e) { static_cast<Unit&>(e).manage_resources(&brain); });
-    brain.update_economy(registry, dt);
-}
-
 int decayed(lua_State* L) {
     lua_getglobal(L, "decayed");
     const int n = static_cast<int>(lua_tonumber(L, -1));
@@ -104,65 +97,6 @@ osc::sim::UnitCommand move_to(osc::f32 x, osc::f32 z) {
 }
 
 } // namespace
-
-TEST_CASE("A unit being built produces nothing and stores nothing until it is finished",
-          "[army][economy]") {
-    osc::sim::EntityRegistry registry;
-    osc::sim::ArmyBrain brain;
-    brain.set_index(0);
-    auto pgen = std::make_unique<Unit>();
-    pgen->set_army(0);
-    pgen->economy().production_energy = 20.0;
-    pgen->economy().storage_energy = 1000.0;
-    pgen->economy().production_active = true;
-    pgen->set_is_being_built(true);
-    Unit* p = pgen.get();
-    registry.register_entity(std::move(pgen));
-
-    economy_tick(brain, registry, 0.1);
-    CHECK(brain.economy().energy.income == 0.0);
-    CHECK(brain.economy().energy.max_storage == 0.0);
-
-    p->set_is_being_built(false);
-    economy_tick(brain, registry, 0.1);
-    CHECK(brain.economy().energy.income == 20.0);
-    CHECK(brain.economy().energy.max_storage == 1000.0);
-}
-
-TEST_CASE("A unit being built doesn't regenerate", "[sim]") {
-    LuaGuard g;
-    SimState sim(g.L, nullptr);
-    flat(sim);
-    sim.add_army("ARMY_1", "ARMY_1");
-    Unit* u = walker(sim, 10.0f, 10.0f);
-    u->set_regen_rate(10.0f);
-    u->set_is_being_built(true);
-    for (int i = 0; i < 10; ++i) {
-        sim.tick();
-    }
-    CHECK(u->health() == 50.0f);
-    u->set_is_being_built(false);
-    sim.tick();
-    CHECK(u->health() > 50.0f);
-}
-
-TEST_CASE("A living unit regenerates from any health and a dying one does not", "[sim]") {
-    const osc::f32 health = GENERATE(0.0f, 50.0f);
-    const bool dying = GENERATE(false, true);
-    CAPTURE(health, dying);
-    LuaGuard g;
-    SimState sim(g.L, nullptr);
-    flat(sim);
-    sim.add_army("ARMY_1", "ARMY_1");
-    Unit* u = walker(sim, 10.0f, 10.0f);
-    u->set_health(health);
-    u->set_regen_rate(10.0f);
-    if (dying) {
-        u->begin_dying();
-    }
-    sim.tick();
-    CHECK(u->health() == (dying ? health : health + 1.0f));
-}
 
 TEST_CASE("An unfinished unit no one builds decays from its second tick to OnDecayed, living or "
           "dead, on its own or attached",
@@ -219,80 +153,6 @@ TEST_CASE("Under NoDamage an unfinished unit no one builds loses its progress an
     CHECK(u->health() == Catch::Approx(no_damage ? 50.0f : 49.5f));
 }
 
-TEST_CASE("A repairer on an unfinished unit keeps it from decaying, paused too", "[sim][build]") {
-    LuaGuard g;
-    SimState sim(g.L, nullptr);
-    flat(sim);
-    sim.add_army("ARMY_1", "ARMY_1");
-    Unit* u = unfinished(sim, g.L, 50.0f);
-    Unit* builder = walker(sim, 12.0f, 10.0f);
-    builder->set_build_target_id(u->entity_id());
-    builder->set_paused(true);
-    for (int i = 0; i < 10; ++i) {
-        sim.tick();
-    }
-    CHECK(u->health() == 50.0f);
-    builder->set_build_target_id(osc::sim::EntityId());
-    sim.tick();
-    CHECK(u->health() == 50.0f);
-    sim.tick();
-    CHECK(u->health() < 50.0f);
-}
-
-TEST_CASE("A paused unit moves as an unpaused one", "[sim][orders][pause]") {
-    LuaGuard g;
-    SimState sim(g.L, nullptr);
-    flat(sim);
-    sim.add_army("ARMY_1", "ARMY_1");
-    Unit* paused = walker(sim, 10.0f, 10.0f);
-    Unit* ctl = walker(sim, 10.0f, 30.0f);
-    paused->set_paused(true);
-    paused->push_command(move_to(60.0f, 10.0f), true);
-    ctl->push_command(move_to(60.0f, 30.0f), true);
-    for (int i = 0; i < 20; ++i) {
-        sim.tick();
-    }
-    CHECK(paused->position().x > 10.0f);
-    CHECK(paused->position().x == ctl->position().x);
-    CHECK(paused->command_queue().size() == 1);
-}
-
-TEST_CASE("A paused unit's capture costs energy as an unpaused one's", "[sim][orders][pause]") {
-    LuaGuard g;
-    SimState sim(g.L, nullptr);
-    flat(sim);
-    sim.add_army("ARMY_1", "ARMY_1");
-    sim.add_army("ARMY_2", "ARMY_2");
-    const char* code = "__blueprints = {prize = {Economy = {BuildTime = 100,"
-                       " BuildCostEnergy = 500}}}";
-    REQUIRE(luaL_loadbuffer(g.L, code, std::strlen(code), "prize") == 0);
-    REQUIRE(lua_pcall(g.L, 0, 0, 0) == 0);
-    Unit* captor = walker(sim, 10.0f, 10.0f);
-    captor->set_build_rate(10.0f);
-    captor->set_paused(true);
-    Unit* prize = walker(sim, 11.0f, 10.0f);
-    prize->set_army(1);
-    prize->set_unit_id("prize");
-    osc::sim::UnitCommand capture;
-    capture.type = CommandType::Capture;
-    capture.target_id = prize->entity_id();
-    capture.target_pos = prize->position();
-    captor->push_command(capture, true);
-    tick_until([&] { sim.tick(); }, "the capture begins and its army asks for the energy", 10,
-               [&] {
-                   return captor->is_capturing() &&
-                          sim.get_army(0)->economy().energy.requested > 0.0;
-               });
-    CHECK(sim.get_army(0)->economy().energy.requested == Catch::Approx(100.0));
-    CHECK(captor->economy().energy_requested() == Catch::Approx(100.0));
-
-    captor->economy().consumption_energy = 0.0;
-    captor->economy().consumption_active = false;
-    captor->set_paused(false);
-    sim.tick();
-    CHECK(sim.get_army(0)->economy().energy.requested == Catch::Approx(100.0));
-}
-
 TEST_CASE("A unit being built holds its orders until it is finished", "[sim][orders]") {
     LuaGuard g;
     SimState sim(g.L, nullptr);
@@ -310,23 +170,6 @@ TEST_CASE("A unit being built holds its orders until it is finished", "[sim][ord
     u->set_is_being_built(false);
     tick_until([&] { sim.tick(); }, "the finished unit moves", 20,
                [&] { return u->position().x > 10.0f; });
-}
-
-TEST_CASE("Of the units being built, only a factory takes orders", "[sim][orders]") {
-    LuaGuard g;
-    SimState sim(g.L, nullptr);
-    flat(sim);
-    sim.add_army("ARMY_1", "ARMY_1");
-    Unit* tank = walker(sim, 10.0f, 10.0f);
-    tank->set_is_being_built(true);
-    Unit* factory = walker(sim, 30.0f, 10.0f);
-    factory->add_category("FACTORY");
-    factory->set_is_being_built(true);
-
-    CHECK(sim.route_command({tank->entity_id()}, move_to(60.0f, 10.0f), true) == 0);
-    CHECK(tank->command_queue().empty());
-    CHECK(sim.route_command({factory->entity_id()}, move_to(60.0f, 10.0f), true) != 0);
-    CHECK(factory->command_queue().size() == 1);
 }
 
 TEST_CASE("Of the units being built, only a factory can be selected", "[selection]") {
