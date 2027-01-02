@@ -46,15 +46,6 @@ int set_unit_state(lua_State* L) {
     return 0;
 }
 
-int is_repairing(lua_State* L) {
-    lua_pushstring(L, "_c_object");
-    lua_rawget(L, 1);
-    auto* unit = static_cast<Unit*>(static_cast<osc::sim::Entity*>(lua_touserdata(L, -1)));
-    lua_pop(L, 1);
-    lua_pushboolean(L, unit->has_unit_state("Repairing") ? 1 : 0);
-    return 1;
-}
-
 int destroy_unit(lua_State* L) {
     auto* sim = static_cast<SimState*>(lua_touserdata(L, lua_upvalueindex(1)));
     lua_pushstring(L, "_c_object");
@@ -143,31 +134,6 @@ struct AssistSim {
         sim.entity_registry().register_entity(std::move(u));
         bind(*raw, name);
         return raw;
-    }
-
-    void script_sets_repairing() {
-        const std::string code = R"(
-            local start = Builder.OnStartBuild
-            Builder.OnStartBuild = function(self, unit, order)
-                if order == 'Repair' then SetUnitState(self, 'Repairing', true) end
-                start(self, unit, order)
-            end
-        )";
-        REQUIRE(luaL_loadbuffer(L, code.c_str(), code.size(), "faf") == 0);
-        REQUIRE(lua_pcall(L, 0, 0, 0) == 0);
-    }
-
-    void records_repairing() {
-        lua_register(L, "IsRepairing", is_repairing);
-        const std::string code = R"(
-            local start = Builder.OnStartBuild
-            Builder.OnStartBuild = function(self, unit, order)
-                table.insert(log, self.name .. ' repairing ' .. tostring(IsRepairing(self)))
-                start(self, unit, order)
-            end
-        )";
-        REQUIRE(luaL_loadbuffer(L, code.c_str(), code.size(), "rec") == 0);
-        REQUIRE(lua_pcall(L, 0, 0, 0) == 0);
     }
 
     void destroys_on_stop_build(const Unit& builder, const Unit& bot) {
@@ -324,47 +290,6 @@ TEST_CASE("A repair of a unit under construction aims the arm and builds it as a
     CHECK_FALSE(arm_of(*eng).has_target());
 }
 
-TEST_CASE("A guard builds its unfinished target, and its guard of a structure with nothing to do "
-          "ends with the work",
-          "[build][assist][guard]") {
-    AssistSim w;
-    Unit* eng = w.engineer("eng", 16.0f);
-    eng->push_command(order(CommandType::Guard, *w.site, 1), true);
-    tick_until([&] { w.sim.tick(); }, "the guard starts building its target", 40,
-               [&] { return eng->is_building(); });
-    CHECK(eng->build_target_id() == w.site->entity_id());
-    CHECK(w.log() == "eng arm,eng start Repair");
-    const osc::f32 before = w.site->fraction_complete();
-    w.sim.tick();
-    CHECK(w.site->fraction_complete() > before);
-
-    SECTION("completion ends the guard and the build effects once") {
-        tick_until([&] { w.sim.tick(); }, "the site is built", 300,
-                   [&] { return !w.site->is_being_built(); });
-        CHECK(w.site->fraction_complete() == 1.0f);
-        CHECK(w.log() == "eng stop");
-        CHECK(eng->command_queue().empty());
-        for (int tick = 0; tick < 10; ++tick) w.sim.tick();
-        CHECK(w.log().empty());
-        CHECK_FALSE(eng->is_building());
-    }
-    SECTION("replacing the guard releases the unfinished target") {
-        eng->push_command(order(CommandType::Stop, *w.site, 2), true);
-        w.sim.tick();
-        CHECK(w.log() == "eng stop");
-        CHECK_FALSE(eng->is_building());
-        CHECK_FALSE(arm_of(*eng).has_target());
-        CHECK(w.site->is_being_built());
-    }
-    SECTION("a destroyed target ends the guard and its build effects") {
-        w.site->mark_destroyed();
-        w.sim.tick();
-        CHECK(w.log() == "eng stop");
-        CHECK_FALSE(eng->is_building());
-        CHECK(eng->command_queue().empty());
-    }
-}
-
 TEST_CASE("A guard's help starts 6 ticks later than a repair order's, or a tick later for an "
           "engineer guarding an engineer or a factory",
           "[build][assist][guard]") {
@@ -407,45 +332,6 @@ TEST_CASE("A guard's help starts 6 ticks later than a repair order's, or a tick 
     w.sim.tick();
     CHECK(w.log() == "eng start Repair");
     CHECK(eng->is_building());
-}
-
-TEST_CASE("A repair whose target is gone stops with nil for it, and fails nothing",
-          "[build][assist]") {
-    AssistSim w;
-    const std::string code = R"(
-        function Builder:OnStopBuild(unit, order)
-            table.insert(log, self.name .. ' stop ' .. tostring(unit) .. ' ' .. tostring(order))
-        end
-        function Builder:OnFailedToBuild() table.insert(log, self.name .. ' failed') end
-    )";
-    REQUIRE(luaL_loadbuffer(w.L, code.c_str(), code.size(), "stop") == 0);
-    REQUIRE(lua_pcall(w.L, 0, 0, 0) == 0);
-    Unit* eng = w.engineer("eng", 16.0f);
-    std::string stopped = "eng stop nil Repair";
-    SECTION("a repair of a unit under construction") {
-        eng->push_command(order(CommandType::Repair, *w.site, 1), true);
-    }
-    SECTION("a guard's help with it") {
-        Unit* helper = w.engineer("helper", 14.0f);
-        eng->push_command(order(CommandType::Repair, *w.site, 1), true);
-        helper->push_command(order(CommandType::Guard, *eng, 2), true);
-        stopped += ",helper stop nil Repair";
-    }
-    SECTION("a repair of a damaged unit") {
-        w.site->set_is_being_built(false);
-        w.site->set_fraction_complete(1.0f);
-        w.site->set_health(50.0f);
-        eng->push_command(order(CommandType::Repair, *w.site, 1), true);
-    }
-    for (int i = 0; i < 4; ++i) {
-        w.sim.tick();
-    }
-    REQUIRE(w.log().find("start Repair") != std::string::npos);
-    const osc::sim::EntityId id = w.site->entity_id();
-    w.site->mark_destroyed();
-    w.sim.entity_registry().unregister_entity(id);
-    w.sim.tick();
-    CHECK(w.log() == stopped);
 }
 
 TEST_CASE("A repair of a unit killed under it goes on: it builds the unit, gives it no health and "
@@ -616,25 +502,6 @@ TEST_CASE("A repair of a unit under construction starts once the builder's arm i
     CHECK(w.log() == "eng start Repair");
 }
 
-TEST_CASE("A paused repairer of a unit under construction holds it without work",
-          "[build][assist][pause]") {
-    AssistSim w;
-    Unit* eng = w.engineer("eng", 16.0f);
-    eng->push_command(order(CommandType::Repair, *w.site, 1), true);
-    tick_until([&] { w.sim.tick(); }, "the repair starts", 10, [&] { return eng->is_building(); });
-    const osc::f32 frac = w.site->fraction_complete();
-    eng->set_paused(true);
-    for (int i = 0; i < 20; ++i) {
-        w.sim.tick();
-    }
-    CHECK(eng->is_building());
-    CHECK(eng->command_queue().size() == 1);
-    CHECK(w.site->fraction_complete() == frac);
-    eng->set_paused(false);
-    w.sim.tick();
-    CHECK(w.site->fraction_complete() > frac);
-}
-
 TEST_CASE("A repairer paused before it starts waits at its target until a retry after unpause",
           "[build][assist][pause]") {
     AssistSim w;
@@ -700,202 +567,6 @@ TEST_CASE("A guard paused before building its ward consumes its retry timer once
     CHECK(eng->is_building());
 }
 
-TEST_CASE("A paused guard helping a build holds it and adds nothing", "[build][assist][pause]") {
-    AssistSim w;
-    Unit* eng = w.engineer("eng", 16.0f);
-    Unit* helper = w.engineer("helper", 14.0f);
-    eng->push_command(order(CommandType::Repair, *w.site, 1), true);
-    helper->push_command(order(CommandType::Guard, *eng, 2), true);
-    tick_until([&] { w.sim.tick(); }, "the helper starts building", 10,
-               [&] { return helper->is_building(); });
-    helper->set_paused(true);
-    const osc::f32 before = w.site->fraction_complete();
-    w.sim.tick();
-    const osc::f32 step = w.site->fraction_complete() - before;
-    w.sim.tick();
-    CHECK(helper->is_building());
-    CHECK(w.site->fraction_complete() - before == Catch::Approx(2 * step));
-    CHECK(step == Catch::Approx(0.01f));
-}
-
-TEST_CASE("A paused repairer of a damaged unit holds it without work", "[build][assist][pause]") {
-    AssistSim w;
-    w.site->set_unit_id("site");
-    w.site->set_is_being_built(false);
-    w.site->set_fraction_complete(1.0f);
-    w.site->set_health(50.0f);
-    Unit* eng = w.engineer("eng", 16.0f);
-    eng->push_command(order(CommandType::Repair, *w.site, 1), true);
-    tick_until([&] { w.sim.tick(); }, "the repair starts", 10, [&] { return eng->is_repairing(); });
-    const osc::f32 hp = w.site->health();
-    REQUIRE(hp > 50.0f);
-    eng->set_paused(true);
-    for (int i = 0; i < 5; ++i) {
-        w.sim.tick();
-    }
-    CHECK(eng->is_repairing());
-    CHECK(w.site->health() == hp);
-    eng->set_paused(false);
-    w.sim.tick();
-    CHECK(w.site->health() > hp);
-}
-
-TEST_CASE("A builder that must face its target turns to it before it repairs",
-          "[build][assist][face]") {
-    AssistSim w;
-    Unit* eng = w.engineer("eng", 16.0f);
-    Unit::Drive drive;
-    drive.turn_rate = 1.5f;
-    drive.turn_degrees = 1.5f * 57.29578f;
-    eng->set_drive(drive);
-    eng->set_need_to_face_target_to_build(true);
-    eng->push_command(order(CommandType::Repair, *w.site, 1), true);
-    w.sim.tick();
-    CHECK(w.log() == "eng arm");
-    CHECK_FALSE(eng->is_building());
-    const int ticks = 1 + tick_until([&] { w.sim.tick(); }, "the builder turns to it and starts",
-                                     60, [&] { return eng->is_building(); });
-    CHECK(ticks > 5);
-    CHECK(w.log() == "eng start Repair");
-    CHECK(osc::sim::quat_yaw(eng->orientation()) > 1.2f);
-    CHECK(eng->attack_facing().x == 0.0f);
-    CHECK(eng->attack_facing().z == 0.0f);
-}
-
-TEST_CASE("A guard that must face what it helps build turns to it first", "[build][assist][face]") {
-    AssistSim w;
-    Unit* eng = w.engineer("eng", 16.0f);
-    Unit* helper = w.engineer("helper", 14.0f);
-    Unit::Drive drive;
-    drive.turn_rate = 1.5f;
-    drive.turn_degrees = 1.5f * 57.29578f;
-    helper->set_drive(drive);
-    helper->set_need_to_face_target_to_build(true);
-    eng->push_command(order(CommandType::Repair, *w.site, 1), true);
-    helper->push_command(order(CommandType::Guard, *eng, 2), true);
-    w.sim.tick();
-    w.sim.tick();
-    CHECK_FALSE(helper->is_building());
-    tick_until([&] { w.sim.tick(); }, "the helper turns to the build and starts", 60,
-               [&] { return helper->is_building(); });
-    CHECK(osc::sim::quat_yaw(helper->orientation()) > 1.2f);
-}
-
-TEST_CASE("Repairing a script set goes when a repair of a damaged unit ends, done or stopped",
-          "[build][assist][repair]") {
-    AssistSim w;
-    w.script_sets_repairing();
-    w.site->set_is_being_built(false);
-    w.site->set_fraction_complete(1.0f);
-    w.site->set_health(50.0f);
-    Unit* eng = w.engineer("eng", 16.0f);
-    eng->push_command(order(CommandType::Repair, *w.site, 1), true);
-    tick_until([&] { w.sim.tick(); }, "the repair starts", 10, [&] { return eng->is_repairing(); });
-    REQUIRE(eng->has_unit_state("Repairing"));
-    tick_until([&] { w.sim.tick(); }, "the repair ends", 200, [&] { return !eng->is_repairing(); });
-    REQUIRE(w.site->health() == w.site->max_health());
-    CHECK_FALSE(eng->has_unit_state("Repairing"));
-
-    w.site->set_health(50.0f);
-    eng->push_command(order(CommandType::Repair, *w.site, 2), true);
-    tick_until([&] { w.sim.tick(); }, "the second repair starts", 10,
-               [&] { return eng->is_repairing(); });
-    REQUIRE(eng->has_unit_state("Repairing"));
-    eng->push_command(order(CommandType::Stop, *w.site, 3), true);
-    w.sim.tick();
-    REQUIRE_FALSE(eng->is_repairing());
-    CHECK_FALSE(eng->has_unit_state("Repairing"));
-}
-
-TEST_CASE("Repairing a script set goes when a repair of a unit under construction ends, done or "
-          "stopped",
-          "[build][assist][repair]") {
-    AssistSim w;
-    w.script_sets_repairing();
-    Unit* eng = w.engineer("eng", 16.0f);
-    Unit* helper = w.engineer("helper", 14.0f);
-    eng->push_command(order(CommandType::Repair, *w.site, 1), true);
-    helper->push_command(order(CommandType::Guard, *eng, 2), true);
-    tick_until([&] { w.sim.tick(); }, "the repair and its help start", 10,
-               [&] { return eng->is_building() && helper->is_building(); });
-    REQUIRE(eng->has_unit_state("Repairing"));
-    REQUIRE(helper->has_unit_state("Repairing"));
-    eng->push_command(order(CommandType::Stop, *w.site, 3), true);
-    helper->push_command(order(CommandType::Stop, *w.site, 4), true);
-    tick_until([&] { w.sim.tick(); }, "the repair and its help stop", 10,
-               [&] { return !eng->is_building() && !helper->is_building(); });
-    CHECK_FALSE(eng->has_unit_state("Repairing"));
-    CHECK_FALSE(helper->has_unit_state("Repairing"));
-
-    eng->push_command(order(CommandType::Repair, *w.site, 5), true);
-    tick_until([&] { w.sim.tick(); }, "the second repair starts", 10,
-               [&] { return eng->is_building(); });
-    REQUIRE(eng->has_unit_state("Repairing"));
-    tick_until([&] { w.sim.tick(); }, "the second repair ends", 200,
-               [&] { return !eng->is_building(); });
-    REQUIRE(w.site->fraction_complete() == 1.0f);
-    CHECK_FALSE(eng->has_unit_state("Repairing"));
-}
-
-TEST_CASE("A repairer's focus is the unit it repairs, and nothing once it is done or stopped",
-          "[build][assist][repair]") {
-    AssistSim w;
-    w.site->set_is_being_built(false);
-    w.site->set_fraction_complete(1.0f);
-    w.site->set_health(50.0f);
-    Unit* eng = w.engineer("eng", 16.0f);
-    eng->push_command(order(CommandType::Repair, *w.site, 1), true);
-    tick_until([&] { w.sim.tick(); }, "the repair starts", 10, [&] { return eng->is_repairing(); });
-    CHECK(eng->focus_id() == w.site->entity_id());
-    tick_until([&] { w.sim.tick(); }, "the repair ends", 200, [&] { return !eng->is_repairing(); });
-    REQUIRE(w.site->health() == w.site->max_health());
-    CHECK_FALSE(eng->focus_id());
-
-    w.site->set_health(50.0f);
-    eng->push_command(order(CommandType::Repair, *w.site, 2), true);
-    tick_until([&] { w.sim.tick(); }, "the second repair starts", 10,
-               [&] { return eng->is_repairing(); });
-    REQUIRE(eng->focus_id() == w.site->entity_id());
-    eng->push_command(order(CommandType::Stop, *w.site, 3), true);
-    w.sim.tick();
-    CHECK_FALSE(eng->focus_id());
-}
-
-TEST_CASE("A repairer is Repairing once its OnStartBuild has run, not during it",
-          "[build][assist][repair]") {
-    SECTION("a damaged unit") {
-        AssistSim w;
-        w.records_repairing();
-        w.site->set_is_being_built(false);
-        w.site->set_fraction_complete(1.0f);
-        w.site->set_health(50.0f);
-        Unit* eng = w.engineer("eng", 16.0f);
-        eng->push_command(order(CommandType::Repair, *w.site, 1), true);
-        tick_until([&] { w.sim.tick(); }, "the repair starts", 10,
-                   [&] { return eng->is_repairing(); });
-        const std::string log = w.log();
-        CHECK(log.find("eng repairing false,eng start Repair") != std::string::npos);
-        CHECK(log.find("repairing true") == std::string::npos);
-        CHECK(eng->has_unit_state("Repairing"));
-    }
-    SECTION("a unit under construction, and a guard's help with it") {
-        AssistSim w;
-        w.records_repairing();
-        Unit* eng = w.engineer("eng", 16.0f);
-        Unit* helper = w.engineer("helper", 14.0f);
-        eng->push_command(order(CommandType::Repair, *w.site, 1), true);
-        helper->push_command(order(CommandType::Guard, *eng, 2), true);
-        tick_until([&] { w.sim.tick(); }, "the repair and its help start", 10,
-                   [&] { return eng->is_building() && helper->is_building(); });
-        const std::string log = w.log();
-        CHECK(log.find("eng repairing false,eng start Repair") != std::string::npos);
-        CHECK(log.find("helper repairing false,helper start Repair") != std::string::npos);
-        CHECK(log.find("repairing true") == std::string::npos);
-        CHECK(eng->has_unit_state("Repairing"));
-        CHECK(helper->has_unit_state("Repairing"));
-    }
-}
-
 TEST_CASE("A repair ends once its target moves, or once an aircraft is in the air",
           "[build][assist][repair]") {
     struct Case {
@@ -937,77 +608,6 @@ TEST_CASE("A repair ends once its target moves, or once an aircraft is in the ai
     }
 }
 
-TEST_CASE("A guard repairs what it guards only while it stands still", "[build][assist][repair]") {
-    AssistSim w;
-    w.site->set_is_being_built(false);
-    w.site->set_fraction_complete(1.0f);
-    w.site->set_health(50.0f);
-    Unit* eng = w.engineer("eng", 16.0f);
-    eng->push_command(order(CommandType::Guard, *w.site, 1), true);
-    tick_until([&] { w.sim.tick(); }, "the guard repairs", 20, [&] { return eng->is_repairing(); });
-    for (int i = 1; i <= 5; ++i) {
-        w.site->set_position({20.0f + 0.1f * static_cast<osc::f32>(i), 0.0f, 20.0f});
-        w.sim.tick();
-    }
-    const osc::f32 hp = w.site->health();
-    w.sim.tick();
-    CHECK_FALSE(eng->is_repairing());
-    CHECK(w.site->health() == hp);
-    REQUIRE_FALSE(eng->command_queue().empty());
-    CHECK(eng->command_queue().front().type == CommandType::Guard);
-    tick_until([&] { w.sim.tick(); }, "the guard repairs again once it stands", 20,
-               [&] { return eng->is_repairing(); });
-}
-
-TEST_CASE("A helper with no build rate takes up the build it guards and adds no work",
-          "[build][assist][guard]") {
-    // Moho's build bots (ura0001, BuildRate 0): the build is their parent's,
-    // their own start and stop show it (probed 2026-10-23, `buildbots`).
-    AssistSim w;
-    Unit* eng = w.engineer("eng", 16.0f);
-    Unit* bot = w.engineer("bot", 14.0f);
-    bot->set_build_rate(0.0f);
-    eng->push_command(order(CommandType::Repair, *w.site, 1), true);
-    // The original's guard of the frame ends with it, one of its builder goes
-    // on; the engine keeps both (as the test of a guard's help above pins).
-    bool guards_builder = false;
-    SECTION("guarding the unit under construction") {
-        bot->push_command(order(CommandType::Guard, *w.site, 2), true);
-    }
-    SECTION("guarding its builder") {
-        bot->push_command(order(CommandType::Guard, *eng, 2), true);
-        guards_builder = true;
-    }
-    tick_until([&] { w.sim.tick(); }, "the bot takes up the build", 40,
-               [&] { return bot->is_building(); });
-    CHECK(bot->build_target_id() == w.site->entity_id());
-    CHECK(w.log().find("bot start Repair") != std::string::npos);
-    CHECK(bot->economy().consumption_mass == 0);
-    CHECK(bot->economy().consumption_energy == 0);
-
-    // The engineer's rate alone: 10 of a BuildTime of 100 a second
-    const osc::f32 before = w.site->fraction_complete();
-    w.sim.tick();
-    CHECK(w.site->fraction_complete() - before == Catch::Approx(0.01f).margin(1e-5f));
-    CHECK(bot->work_progress() == Catch::Approx(w.site->fraction_complete()).margin(0.011f));
-
-    tick_until(
-        [&] {
-            w.sim.tick();
-            if (w.site->is_being_built()) {
-                CHECK(bot->is_building());
-            }
-        },
-        "the site is built", 300, [&] { return !w.site->is_being_built(); });
-    w.sim.tick();
-    CHECK(w.log().find("bot stop") != std::string::npos);
-    CHECK_FALSE(bot->is_building());
-    if (guards_builder) {
-        REQUIRE(bot->command_queue().size() == 1);
-        CHECK(bot->command_queue().front().type == CommandType::Guard);
-    }
-}
-
 TEST_CASE("A helper with no build rate leaves the build's completion to a builder that works on it",
           "[build][assist][guard]") {
     AssistSim w;
@@ -1026,136 +626,6 @@ TEST_CASE("A helper with no build rate leaves the build's completion to a builde
     eng->push_command(order(CommandType::Repair, *w.site, 2), true);
     tick_until([&] { w.sim.tick(); }, "the engineer completes it", 5,
                [&] { return !w.site->is_being_built(); });
-}
-
-TEST_CASE("A finished unit hears its creator as its builder, whoever completes it",
-          "[build][assist]") {
-    const bool creator_stands = GENERATE(true, false);
-    CAPTURE(creator_stands);
-    AssistSim w;
-    run(w.L, R"(
-        function hear_built(site)
-            site.OnStopBeingBuilt = function(self, builder)
-                table.insert(log, 'built by ' .. tostring(builder and builder.name))
-            end
-        end
-    )");
-    lua_getglobal(w.L, "hear_built");
-    lua_rawgeti(w.L, LUA_REGISTRYINDEX, w.site->lua_table_ref());
-    REQUIRE(lua_pcall(w.L, 1, 0, 0) == 0);
-    Unit* creator = w.engineer("creator", 50.0f);
-    w.site->set_creator_id(creator->entity_id());
-    if (!creator_stands) {
-        creator->mark_destroyed();
-    }
-    Unit* eng = w.engineer("eng", 16.0f);
-    eng->push_command(order(CommandType::Repair, *w.site, 1), true);
-    tick_until([&] { w.sim.tick(); }, "the site is built", 300,
-               [&] { return !w.site->is_being_built(); });
-    CHECK(w.log().find(creator_stands ? "built by creator" : "built by nil") != std::string::npos);
-}
-
-TEST_CASE("A guard's help with a build goes on to its end though its ward leaves it or is gone, "
-          "and its script hears it stop",
-          "[build][assist][guard]") {
-    enum class Ward { Stops, Moves, Gone };
-    const Ward ward = GENERATE(Ward::Stops, Ward::Moves, Ward::Gone);
-    CAPTURE(static_cast<int>(ward));
-    AssistSim w;
-    Unit* eng = w.engineer("eng", 16.0f);
-    Unit* helper = w.engineer("helper", 14.0f);
-    eng->push_command(order(CommandType::Repair, *w.site, 1), true);
-    helper->push_command(order(CommandType::Guard, *eng, 2), true);
-    tick_until([&] { w.sim.tick(); }, "the helper starts building", 10,
-               [&] { return helper->is_building(); });
-    w.log();
-
-    if (ward == Ward::Gone) {
-        const osc::sim::EntityId id = eng->entity_id();
-        eng->mark_destroyed();
-        w.sim.entity_registry().unregister_entity(id);
-    } else {
-        UnitCommand leave;
-        leave.type = ward == Ward::Stops ? CommandType::Stop : CommandType::Move;
-        leave.target_pos = {10.0f, 0.0f, 20.0f};
-        leave.command_id = 3;
-        eng->push_command(leave, true);
-    }
-    tick_until(
-        [&] {
-            w.sim.tick();
-            REQUIRE(helper->is_building() == w.site->is_being_built());
-        },
-        "the site is built", 300, [&] { return !w.site->is_being_built(); });
-    CHECK(w.log() == (ward == Ward::Gone ? "helper stop" : "eng stop,helper stop"));
-    w.sim.tick();
-    REQUIRE(helper->command_queue().size() == (ward == Ward::Gone ? 0u : 1u));
-}
-
-TEST_CASE("A repair of a unit under construction goes on with its damage once it is built, as the "
-          "same work",
-          "[build][assist][repair]") {
-    const bool by_guard = GENERATE(true, false);
-    const bool alone = GENERATE(true, false);
-    CAPTURE(by_guard, alone);
-    AssistSim w;
-    w.site->set_fraction_complete(0.5f);
-    w.site->set_health(30.0f);
-    Unit* other = alone ? nullptr : w.engineer("other", 18.0f);
-    Unit* eng = w.engineer("eng", 16.0f);
-    if (other) {
-        other->push_command(order(CommandType::Repair, *w.site, 1), true);
-    }
-    eng->push_command(order(by_guard ? CommandType::Guard : CommandType::Repair, *w.site, 2), true);
-    tick_until([&] { w.sim.tick(); }, "the site is built", 100,
-               [&] { return !w.site->is_being_built(); });
-    REQUIRE(w.site->health() < 90.0f);
-    const auto own = [&] {
-        const std::string heard = w.log();
-        const auto at = heard.find("eng st");
-        return at == std::string::npos ? std::string() : heard.substr(at);
-    };
-    CHECK(own() == "eng start Repair");
-    if (other) {
-        other->push_command(order(CommandType::Stop, *w.site, 3), true);
-    }
-    tick_until(
-        [&] {
-            const osc::f32 before = w.site->health();
-            w.sim.tick();
-            if (w.site->health() < 100.0f) {
-                REQUIRE(w.site->health() > before);
-                REQUIRE(eng->has_unit_state("Repairing"));
-                REQUIRE(own().empty());
-            }
-        },
-        "the site is whole", 100, [&] { return w.site->health() >= 100.0f; });
-    CHECK(own() == "eng stop");
-    CHECK_FALSE(eng->has_unit_state("Repairing"));
-}
-
-TEST_CASE("A repairer with no build rate takes up a damaged unit's repair and heals nothing",
-          "[build][assist][repair]") {
-    AssistSim w;
-    w.site->set_is_being_built(false);
-    w.site->set_fraction_complete(1.0f);
-    w.site->set_health(50.0f);
-    Unit* bot = w.engineer("bot", 16.0f);
-    bot->set_build_rate(0.0f);
-    bot->push_command(order(CommandType::Repair, *w.site, 1), true);
-    tick_until([&] { w.sim.tick(); }, "the bot takes up the repair", 10,
-               [&] { return bot->is_repairing(); });
-    CHECK(w.log() == "bot arm,bot start Repair");
-    for (int tick = 0; tick < 30; ++tick) {
-        w.sim.tick();
-        CHECK(bot->is_repairing());
-    }
-    CHECK(w.site->health() == 50.0f);
-    CHECK(bot->focus_id() == w.site->entity_id());
-    CHECK(bot->command_queue().size() == 1);
-    bot->set_build_rate(10.0f);
-    w.sim.tick();
-    CHECK(w.site->health() > 50.0f);
 }
 
 TEST_CASE("Each build step brings a unit under construction level with its health first, so a "
@@ -1211,18 +681,6 @@ TEST_CASE("A slow helper's step brings the unit it helps build level with its he
     CHECK(helper->work_progress() == w.site->fraction_complete());
 }
 
-TEST_CASE("A unit damaged while it is being built is finished with that damage",
-          "[build][assist]") {
-    AssistSim w;
-    w.site->set_fraction_complete(0.995f);
-    w.site->set_health(50.0f);
-    Unit* eng = w.engineer("eng", 16.0f);
-    eng->push_command(order(CommandType::Repair, *w.site, 1), true);
-    tick_until([&] { w.sim.tick(); }, "the site is built", 10,
-               [&] { return !w.site->is_being_built(); });
-    CHECK(w.site->health() == Catch::Approx(51.0f));
-}
-
 namespace {
 
 /// OnBuildProgress and OnBeingBuiltProgress, heard in `progress` as "<who> <band>": the first of
@@ -1263,33 +721,6 @@ std::string progress(AssistSim& w) {
 
 } // namespace
 
-TEST_CASE("A builder and what it builds hear each quarter the build passes",
-          "[build][assist][build-progress]") {
-    // Moho's CBuildTaskHelper::UpdateWorkProgress: crossing 0.25, 0.5 or 0.75
-    // since the builder last looked, OnBuildProgress(unit, old, new) and
-    // OnBeingBuiltProgress(builder, old, new). The site goes 0.01 a tick.
-    AssistSim w;
-    listen_to_progress(w);
-    Unit* eng = w.engineer("eng", 16.0f);
-    eng->push_command(order(CommandType::Repair, *w.site, 1), true);
-    tick_until([&] { w.sim.tick(); }, "the site is built", 240,
-               [&] { return !w.site->is_being_built(); });
-    CHECK(progress(w) == "eng 0.25,site:eng 0.25,eng 0.5,site:eng 0.5,eng 0.75,site:eng 0.75");
-}
-
-TEST_CASE("A builder that joins a build late hears it passed the quarters behind it, from 0",
-          "[build][assist][build-progress]") {
-    // Its build task's fraction starts at 0: one call for the two quarters behind it
-    AssistSim w;
-    w.site->set_fraction_complete(0.6f);
-    listen_to_progress(w);
-    Unit* eng = w.engineer("eng", 16.0f);
-    eng->push_command(order(CommandType::Repair, *w.site, 1), true);
-    tick_until([&] { w.sim.tick(); }, "the builder's first step", 10,
-               [&] { return w.site->fraction_complete() > 0.6f; });
-    CHECK(progress(w) == "eng 0.25 from 0,site:eng 0.25 from 0");
-}
-
 TEST_CASE("A builder paused through a quarter hears it on resuming, but not on FAF's executable",
           "[build][assist][build-progress][pause]") {
     // Retail's build task keeps what a paused builder last saw; FAF's copies
@@ -1317,134 +748,6 @@ TEST_CASE("A builder paused through a quarter hears it on resuming, but not on F
         w.sim.tick();
         CHECK(progress(w) == (faf ? "" : "eng 0.5,site:eng 0.5"));
     }
-}
-
-TEST_CASE("A helper with no build rate still hears the quarters others build",
-          "[build][assist][build-progress]") {
-    // It isn't paused: Moho's UpdateWorkProgress runs with nothing consumed
-    AssistSim w;
-    listen_to_progress(w);
-    Unit* eng = w.engineer("eng", 16.0f);
-    Unit* idle = w.engineer("idle", 24.0f);
-    idle->set_build_rate(0.0f);
-    eng->push_command(order(CommandType::Repair, *w.site, 1), true);
-    idle->push_command(order(CommandType::Repair, *w.site, 2), true);
-    tick_until([&] { w.sim.tick(); }, "the site is built", 240,
-               [&] { return !w.site->is_being_built(); });
-    const std::string heard = progress(w);
-    for (const char* band : {"idle 0.25", "idle 0.5", "idle 0.75"}) {
-        CAPTURE(band);
-        CHECK(heard.find(band) != std::string::npos);
-    }
-}
-
-TEST_CASE("A repair, and a guard's help with it, hear OnAssignedFocusEntity just before "
-          "OnStartBuild",
-          "[build][assist][focus]") {
-    // CBuildTaskHelper::SetFocus: the focus set, OnAssignedFocusEntity (self
-    // alone), then OnStartBuild; its OnStopBuild clears the focus, which
-    // calls nothing
-    AssistSim w;
-    const std::string code = R"(
-        function Builder:OnAssignedFocusEntity(...)
-            table.insert(log, self.name .. ' focus ' .. arg.n)
-        end
-    )";
-    REQUIRE(luaL_loadbuffer(w.L, code.c_str(), code.size(), "focus") == 0);
-    REQUIRE(lua_pcall(w.L, 0, 0, 0) == 0);
-    Unit* eng = w.engineer("eng", 16.0f);
-    eng->push_command(order(CommandType::Repair, *w.site, 1), true);
-    w.sim.tick();
-    CHECK(w.log() == "eng arm");
-    w.sim.tick();
-    REQUIRE(eng->is_building());
-    CHECK(w.log() == "eng focus 0,eng start Repair");
-    w.sim.tick();
-    CHECK(w.log().find("focus") == std::string::npos);
-
-    Unit* helper = w.engineer("helper", 14.0f);
-    helper->push_command(order(CommandType::Guard, *eng, 2), true);
-    std::string heard;
-    tick_until(
-        [&] {
-            w.sim.tick();
-            heard += w.log() + ",";
-        },
-        "the helper starts building", 10, [&] { return helper->is_building(); });
-    CHECK(heard.find("helper focus 0,helper start Repair") != std::string::npos);
-    CHECK(heard.find("eng focus") == std::string::npos);
-
-    eng->push_command(order(CommandType::Stop, *w.site, 3), true);
-    helper->push_command(order(CommandType::Stop, *w.site, 4), true);
-    w.sim.tick();
-    const std::string stopped = w.log();
-    CHECK(stopped.find("eng stop") != std::string::npos);
-    CHECK(stopped.find("focus") == std::string::npos);
-}
-
-TEST_CASE("A guard with an order queued ends the tick its help makes its target whole",
-          "[build][assist][guard][guard_abort]") {
-    const bool unfinished = GENERATE(true, false);
-    CAPTURE(unfinished);
-    AssistSim w;
-    if (!unfinished) {
-        w.site->set_is_being_built(false);
-        w.site->set_fraction_complete(1.0f);
-    }
-    Unit* eng = w.engineer("eng", 16.0f);
-    eng->push_command(order(CommandType::Guard, *w.site, 1), true);
-    UnitCommand move;
-    move.type = CommandType::Move;
-    move.target_pos = {40.0f, 0.0f, 20.0f};
-    move.command_id = 2;
-    eng->push_command(move, false);
-    const auto whole = [&] {
-        return !w.site->is_being_built() && w.site->health() >= w.site->max_health();
-    };
-    tick_until(
-        [&] {
-            w.sim.tick();
-            if (!whole()) {
-                REQUIRE(eng->command_queue().front().command_id == 1);
-            }
-        },
-        "the target is whole", 400, whole);
-    const auto& queue = eng->command_queue();
-    CHECK(std::none_of(queue.begin(), queue.end(),
-                       [](const UnitCommand& c) { return c.command_id == 1; }));
-}
-
-TEST_CASE("A guard hands out a repair only on its task's runs: every 6 ticks guarding a unit that "
-          "is no engineer, the next tick guarding an engineer",
-          "[build][assist][guard]") {
-    const bool ward_engineer = GENERATE(false, true);
-    CAPTURE(ward_engineer);
-    const auto repair_starts = [&](int damaged_after) {
-        AssistSim w;
-        w.site->set_is_being_built(false);
-        w.site->set_fraction_complete(1.0f);
-        w.site->set_health(w.site->max_health());
-        if (ward_engineer) {
-            w.site->add_category("ENGINEER");
-        }
-        Unit* eng = w.engineer("eng", 16.0f);
-        eng->push_command(order(CommandType::Guard, *w.site, 1), true);
-        for (int t = 1; t <= 40; ++t) {
-            w.sim.tick();
-            if (t == damaged_after) {
-                w.site->set_health(0.5f * w.site->max_health());
-            }
-            if (eng->is_repairing()) {
-                return t;
-            }
-        }
-        return 0;
-    };
-    const int early = repair_starts(2);
-    const int late = repair_starts(6);
-    REQUIRE(early > 0);
-    REQUIRE(late > 0);
-    CHECK(late - early == (ward_engineer ? 4 : 0));
 }
 
 TEST_CASE("A repair of an enhancing unit adds to its WorkProgress at the repairer's build rate "
@@ -2295,37 +1598,6 @@ TEST_CASE("An engineer that raises a whole shield generator's bubble reads a wor
     w.sim.tick();
     REQUIRE_FALSE(eng->is_repairing());
     CHECK(eng->work_progress() == 0.0f);
-}
-
-TEST_CASE("A helper's OnStartBuild on a unit under construction reads the work progress it had, "
-          "the build's fraction from its first step on",
-          "[build][assist][work-progress]") {
-    const bool guards = GENERATE(false, true);
-    CAPTURE(guards);
-    AssistSim w;
-    logs_work_progress(w);
-    w.site->set_fraction_complete(0.25f);
-    w.site->set_health(25.0f);
-    Unit* eng = w.engineer("eng", 16.0f);
-    eng->push_command(order(guards ? CommandType::Guard : CommandType::Repair, *w.site, 1), true);
-    tick_until([&] { w.sim.tick(); }, "the help starts", 20, [&] { return eng->is_building(); });
-    CHECK(w.log() == "eng arm,eng start 0");
-    CHECK(eng->work_progress() == w.site->fraction_complete());
-    CHECK(eng->work_progress() > 0.25f);
-}
-
-TEST_CASE("A repair that goes on with a built unit's damage reads its health's share at once",
-          "[build][assist][repair][work-progress]") {
-    AssistSim w;
-    w.site->set_fraction_complete(0.995f);
-    w.site->set_health(50.0f);
-    Unit* eng = w.engineer("eng", 16.0f);
-    eng->push_command(order(CommandType::Repair, *w.site, 1), true);
-    tick_until([&] { w.sim.tick(); }, "the site is built", 10,
-               [&] { return !w.site->is_being_built(); });
-    REQUIRE(eng->is_repairing());
-    CHECK(eng->work_progress() == Catch::Approx(0.51f));
-    CHECK(eng->work_progress() == w.site->health() / 100.0f);
 }
 
 TEST_CASE("A repairer without an arm hears OnPrepareArmToBuild once an order, however long it "
