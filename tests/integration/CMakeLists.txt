@@ -66,6 +66,7 @@ add_executable(osc_integration
     runner/feedback_render_test.cpp
     runner/hull_facing_test.cpp
     runner/attack_reach_test.cpp
+    runner/dual_test.cpp
     runner/footfall_test.cpp
     runner/trail_render_test.cpp
     runner/particle_render_test.cpp
@@ -224,6 +225,13 @@ endfunction()
 foreach(mode IN LISTS OSC_DATA_TESTS_GATE)
     osc_add_data_test(${mode} gate)
 endforeach()
+# The scenes of tests/dual: each check holds on the engine (the same scenes run on Moho)
+add_test(NAME data.dual-test
+         COMMAND osc_integration --map ${OSC_TEST_MAP} --civilians --moho-random
+                 --dual-test ${CMAKE_SOURCE_DIR}/tests/dual)
+set_tests_properties(data.dual-test PROPERTIES LABELS "data;gate" SKIP_RETURN_CODE 77 TIMEOUT 900)
+add_test(NAME dual.lint COMMAND osc_integration --dual-lint ${CMAKE_SOURCE_DIR}/tests/dual)
+set_tests_properties(dual.lint PROPERTIES LABELS "dual" TIMEOUT 60)
 # M212f: the one TTerrainGlow map, Varga Pass
 add_test(NAME data.terrain-glow-test
          COMMAND osc_integration --map /maps/SCMP_023/SCMP_023_scenario.lua --terrain-glow-test)

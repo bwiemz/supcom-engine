@@ -83,41 +83,6 @@ struct Scene {
 
 } // namespace
 
-TEST_CASE("With the fog on, a weapon doesn't pick what its army can't sense", "[weapon][intel]") {
-    Scene s("explored", "RULEUMT_Land");
-    s.ticks(35);
-    CHECK_FALSE(s.weapon->target_entity_id);
-    s.sim.add_temp_vision(0, 74.0f, 64.0f, 5.0f, 10.0f);
-    tick_until([&] { s.ticks(1); }, "the weapon picks the enemy once it is seen", 70,
-               [&] { return s.weapon->target_entity_id == s.enemy->entity_id(); });
-}
-
-TEST_CASE("It picks what its army sees", "[weapon][intel]") {
-    Scene s("explored", "RULEUMT_Land");
-    s.sim.add_temp_vision(0, 74.0f, 64.0f, 5.0f, 10.0f);
-    tick_until([&] { s.ticks(1); }, "the weapon picks the enemy it sees", 70,
-               [&] { return s.weapon->target_entity_id == s.enemy->entity_id(); });
-}
-
-TEST_CASE("A unit gone from sight is dropped; a structure once seen is kept", "[weapon][intel]") {
-    SECTION("a unit") {
-        Scene s("explored", "RULEUMT_Land");
-        s.sim.add_temp_vision(0, 74.0f, 64.0f, 5.0f, 1.0f);
-        s.ticks(5);
-        REQUIRE(s.weapon->target_entity_id == s.enemy->entity_id());
-        tick_until([&] { s.ticks(1); }, "the weapon drops the unit gone from sight", 60,
-                   [&] { return !s.weapon->target_entity_id; });
-    }
-    SECTION("a structure") {
-        Scene s("explored", "RULEUMT_None");
-        s.sim.add_temp_vision(0, 74.0f, 64.0f, 5.0f, 1.0f);
-        s.ticks(5);
-        REQUIRE(s.weapon->target_entity_id == s.enemy->entity_id());
-        s.ticks(30);
-        CHECK(s.weapon->target_entity_id == s.enemy->entity_id());
-    }
-}
-
 TEST_CASE("With the fog off every unit is known, as in Moho", "[weapon][intel]") {
     Scene s("none", "RULEUMT_Land");
     tick_until([&] { s.ticks(1); }, "the weapon picks the enemy", 70,
@@ -145,22 +110,6 @@ TEST_CASE("Weapon checks follow the army's published recon at every recon phase"
             s.ticks(1);
             CHECK(s.weapon->target_entity_id == expected);
         }
-    }
-}
-
-TEST_CASE("A held target leaving range waits for the weapon's next target check",
-          "[weapon][intel]") {
-    for (const bool recheck : {false, true}) {
-        Scene s("none", "RULEUMT_Land");
-        s.weapon->always_recheck_target = recheck;
-        s.ticks(1);
-        REQUIRE(s.weapon->target_entity_id == s.enemy->entity_id());
-        s.weapon->target_check_clock = 2;
-        s.enemy->set_position({100.0f, 8.3f, 64.0f});
-        s.ticks(2);
-        CHECK(s.weapon->target_entity_id == s.enemy->entity_id());
-        s.ticks(1);
-        CHECK_FALSE(s.weapon->target_entity_id);
     }
 }
 

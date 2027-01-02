@@ -14,13 +14,11 @@
 #include "sim/unit.hpp"
 #include "sim/unit_command.hpp"
 #include "sim/weapon.hpp"
-#include "support/tick_until.hpp"
 
 extern "C" {
 #include <lua.h>
 }
 
-#include <cmath>
 #include <memory>
 #include <vector>
 
@@ -31,7 +29,6 @@ using osc::sim::Unit;
 using osc::sim::UnitCommand;
 using osc::sim::Vector3;
 using osc::sim::Weapon;
-using osc::test::tick_until;
 
 namespace {
 
@@ -105,10 +102,6 @@ UnitCommand move_to(Vector3 at) {
     return c;
 }
 
-f32 dist_to(const Unit& u, Vector3 at) {
-    return std::hypot(u.position().x - at.x, u.position().z - at.z);
-}
-
 void ticks(SimState& sim, Unit& u, int n) {
     for (int t = 0; t < n; ++t) {
         hold(u);
@@ -117,158 +110,6 @@ void ticks(SimState& sim, Unit& u, int n) {
 }
 
 } // namespace
-
-TEST_CASE("A ground attack brings its unit within range, and its weapon takes the point",
-          "[ground-attack]") {
-    LuaGuard g;
-    SimState sim(g.L, nullptr);
-    land(sim);
-    Unit* u = tank(sim, 70.0f, 64.0f);
-    const Vector3 at{110.0f, 7.8f, 64.0f};
-    u->push_command(ground_attack(at), true);
-    tick_until([&] { ticks(sim, *u, 1); }, "it comes to rest in range, its gun on the point", 300,
-               [&] {
-                   return !u->command_queue().empty() && u->command_queue().front().engaged &&
-                          gun(*u).has_ground_target && u->ground_speed() == 0.0f;
-               });
-
-    REQUIRE(u->command_queue().size() == 1);
-    CHECK(u->command_queue().front().type == CommandType::Attack);
-    // It stops once in range, not at the point.
-    CHECK(dist_to(*u, at) <= 10.0f);
-    CHECK(dist_to(*u, at) > 5.0f);
-    CHECK(gun(*u).ground_from_order);
-    CHECK(gun(*u).ground_target.x == at.x);
-    CHECK(gun(*u).ground_target.z == at.z);
-}
-
-TEST_CASE("A ground attack's units make for the square about the point, keeping their breadth",
-          "[ground-attack]") {
-    // Moho's SetWeaponGoal: the navigator's goal is the square of side the
-    // weapon's MaxRadius about the point, and each unit makes for its nearest
-    // part. Two tanks abreast drive straight on and stop in range where they
-    // are, not on one line to the point (retail FA: six Strikers stopped 11
-    // apart).
-    LuaGuard g;
-    SimState sim(g.L, nullptr);
-    land(sim);
-    Unit* a = tank(sim, 98.0f, 20.0f, 18.0f);
-    Unit* b = tank(sim, 112.0f, 20.0f, 18.0f);
-    const Vector3 at{105.0f, 7.8f, 100.0f};
-    a->push_command(ground_attack(at), true);
-    b->push_command(ground_attack(at), true);
-    const auto in_range_at_rest = [](const Unit& u) {
-        return u.command_queue().front().engaged && u.ground_speed() == 0.0f;
-    };
-    tick_until(
-        [&] {
-            hold(*a);
-            hold(*b);
-            sim.tick();
-        },
-        "both come to rest in range", 600,
-        [&] { return in_range_at_rest(*a) && in_range_at_rest(*b); });
-    for (const Unit* u : {a, b}) {
-        CHECK(dist_to(*u, at) <= 18.0f);
-    }
-    CHECK(std::abs(a->position().x - 98.0f) < 1.0f);
-    CHECK(std::abs(b->position().x - 112.0f) < 1.0f);
-}
-
-TEST_CASE("A ground attack with no order after it never ends", "[ground-attack]") {
-    LuaGuard g;
-    SimState sim(g.L, nullptr);
-    land(sim);
-    Unit* u = tank(sim, 100.0f, 64.0f);
-    const Vector3 at{105.0f, 7.8f, 64.0f};
-    u->push_command(ground_attack(at), true);
-    tick_until([&] { ticks(sim, *u, 1); }, "the gun takes the order's point", 10,
-               [&] { return gun(*u).ground_from_order; });
-    gun(*u).shots_at_target = 50;
-    ticks(sim, *u, 20);
-    REQUIRE(u->command_queue().size() == 1);
-    CHECK(u->command_queue().front().type == CommandType::Attack);
-    CHECK(gun(*u).has_ground_target);
-    u->push_command(move_to({100.0f, 7.8f, 90.0f}), false);
-    ticks(sim, *u, 1);
-    CHECK(u->command_queue().front().type == CommandType::Move);
-}
-
-TEST_CASE("After AttackGroundTries shots, a ground attack goes to the back of the queue",
-          "[ground-attack]") {
-    LuaGuard g;
-    SimState sim(g.L, nullptr);
-    land(sim);
-    Unit* u = tank(sim, 100.0f, 64.0f);
-    const Vector3 at{105.0f, 7.8f, 64.0f};
-    const Vector3 next{100.0f, 7.8f, 90.0f};
-    u->push_command(ground_attack(at), true);
-    u->push_command(move_to(next), false);
-    tick_until([&] { ticks(sim, *u, 1); }, "the gun takes the order's point", 10,
-               [&] { return gun(*u).ground_from_order; });
-
-    // Fewer shots than its tries (3, Moho's default): it stays.
-    gun(*u).shots_at_target = 2;
-    ticks(sim, *u, 3);
-    REQUIRE(u->command_queue().size() == 2);
-    CHECK(u->command_queue().front().type == CommandType::Attack);
-
-    gun(*u).shots_at_target = 3;
-    ticks(sim, *u, 1);
-    REQUIRE(u->command_queue().size() == 2);
-    CHECK(u->command_queue().front().type == CommandType::Move);
-    CHECK(u->command_queue().back().type == CommandType::Attack);
-    CHECK_FALSE(u->command_queue().back().engaged);
-    // Its weapon lets the point go with the order.
-    ticks(sim, *u, 1);
-    CHECK_FALSE(gun(*u).has_ground_target);
-    CHECK(gun(*u).shots_at_target == 0);
-
-    // The move done, the attack is its only order, and runs for good.
-    ticks(sim, *u, 100);
-    REQUIRE(u->command_queue().size() == 1);
-    CHECK(u->command_queue().front().type == CommandType::Attack);
-}
-
-TEST_CASE("A weapon's own AttackGroundTries counts", "[ground-attack]") {
-    LuaGuard g;
-    SimState sim(g.L, nullptr);
-    land(sim);
-    Unit* u = tank(sim, 100.0f, 64.0f);
-    gun(*u).attack_ground_tries = 6;
-    u->push_command(ground_attack({105.0f, 7.8f, 64.0f}), true);
-    u->push_command(move_to({100.0f, 7.8f, 90.0f}), false);
-    tick_until([&] { ticks(sim, *u, 1); }, "the gun takes the order's point", 10,
-               [&] { return gun(*u).ground_from_order; });
-    gun(*u).shots_at_target = 5;
-    ticks(sim, *u, 2);
-    CHECK(u->command_queue().front().type == CommandType::Attack);
-    gun(*u).shots_at_target = 6;
-    ticks(sim, *u, 1);
-    CHECK(u->command_queue().front().type == CommandType::Move);
-}
-
-TEST_CASE("A weapon that cannot attack the ground never takes the point", "[ground-attack]") {
-    LuaGuard g;
-    SimState sim(g.L, nullptr);
-    land(sim);
-    Unit* u = tank(sim, 70.0f, 64.0f);
-    // DIRECTFIRE, so the order outlasts its having no weapon for the point
-    // (TaskTick's first test); any other unit's ends at once.
-    u->add_category("DIRECTFIRE");
-    gun(*u).cannot_attack_ground = true;
-    const Vector3 at{100.0f, 7.8f, 64.0f};
-    u->push_command(ground_attack(at), true);
-    ticks(sim, *u, 150);
-    // With no weapon for it, the unit goes to the point and stays.
-    REQUIRE(u->command_queue().size() == 1);
-    CHECK(u->command_queue().front().type == CommandType::Attack);
-    CHECK(dist_to(*u, at) <= 1.5f);
-    CHECK_FALSE(gun(*u).has_ground_target);
-    gun(*u).cannot_attack_ground = false;
-    tick_until([&] { ticks(sim, *u, 1); }, "a gun that can attack the ground takes the point", 10,
-               [&] { return gun(*u).has_ground_target; });
-}
 
 TEST_CASE("A plain attack on the ground with no weapon for it ends; a FormAttack waits there",
           "[ground-attack]") {
@@ -326,44 +167,6 @@ TEST_CASE("A plain attack on the ground with no weapon for it ends; a FormAttack
         REQUIRE(u->command_queue().size() == 2);
         CHECK(u->command_queue().front().type == CommandType::Attack);
     }
-}
-
-TEST_CASE("A structure gives up an attack on a point out of its range, and fires at one within it",
-          "[ground-attack]") {
-    LuaGuard g;
-    SimState sim(g.L, nullptr);
-    land(sim);
-    Unit* pd = tank(sim, 100.0f, 64.0f, 10.0f, 0.0f);
-    pd->push_command(ground_attack({120.0f, 7.8f, 64.0f}), true);
-    ticks(sim, *pd, 5);
-    CHECK(pd->command_queue().empty());
-    CHECK(pd->position().x == 100.0f);
-    CHECK_FALSE(gun(*pd).has_ground_target);
-
-    pd->push_command(ground_attack({106.0f, 7.8f, 64.0f}), true);
-    ticks(sim, *pd, 2);
-    REQUIRE(pd->command_queue().size() == 1);
-    CHECK(pd->command_queue().front().engaged);
-    CHECK(gun(*pd).has_ground_target);
-}
-
-TEST_CASE("The order gone, its point goes; a script's ground target stays", "[ground-attack]") {
-    LuaGuard g;
-    SimState sim(g.L, nullptr);
-    land(sim);
-    Unit* u = tank(sim, 100.0f, 64.0f);
-    u->push_command(ground_attack({105.0f, 7.8f, 64.0f}), true);
-    tick_until([&] { ticks(sim, *u, 1); }, "the gun takes the order's point", 10,
-               [&] { return gun(*u).ground_from_order; });
-    u->push_command(move_to({100.0f, 7.8f, 70.0f}), true); // a fresh order
-    ticks(sim, *u, 1);
-    CHECK_FALSE(gun(*u).has_ground_target);
-
-    // SetTargetGround from a script: no order, and it stays.
-    gun(*u).set_target_ground({104.0f, 7.8f, 70.0f});
-    ticks(sim, *u, 20);
-    CHECK(gun(*u).has_ground_target);
-    CHECK_FALSE(gun(*u).ground_from_order);
 }
 
 TEST_CASE("A weapon's shot count starts again with a new target", "[ground-attack]") {
