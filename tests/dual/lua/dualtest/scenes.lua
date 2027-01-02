@@ -1,1 +1,4 @@
-DT.Groups = {'attack_reach'}
+DT.Groups = {
+    'attack_reach',
+    'build/build_assist',
+}
