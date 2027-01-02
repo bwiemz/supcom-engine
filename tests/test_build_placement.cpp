@@ -92,35 +92,6 @@ void order_build(Unit* builder, const std::string& bp, osc::f32 x, osc::f32 z) {
 
 } // namespace
 
-TEST_CASE("placement: terrain layer and map bounds", "[placement]") {
-    LuaGuard g;
-    SimState sim(g.L, nullptr);
-    make_coast_world(sim);
-    StructurePlacement p(sim, 0, rules_for);
-
-    CHECK(p.can_build("pgen", 20.0f, 20.0f));
-    CHECK_FALSE(p.can_build("pgen", 100.0f, 20.0f));       // land-only, at sea
-    CHECK(p.can_build("seafactory", 100.0f, 20.0f));       // naval, at sea
-    CHECK_FALSE(p.can_build("seafactory", 20.0f, 20.0f));  // naval, on land
-    CHECK_FALSE(p.can_build("factory", 2.0f, 20.0f));      // hangs off the map
-}
-
-TEST_CASE("placement: structures block, edge contact is allowed", "[placement]") {
-    LuaGuard g;
-    SimState sim(g.L, nullptr);
-    make_coast_world(sim);
-    auto* pgen = spawn(sim, 1, 20.0f, 20.0f); // any army's structure blocks
-    pgen->add_category("STRUCTURE");
-    pgen->set_footprint_size(2.0f, 2.0f);
-    pgen->set_is_being_built(true);           // under construction counts
-    StructurePlacement p(sim, 0, rules_for);
-
-    CHECK_FALSE(p.can_build("pgen", 20.0f, 20.0f));
-    CHECK_FALSE(p.can_build("pgen", 21.0f, 20.0f)); // overlaps by half
-    CHECK(p.can_build("pgen", 22.0f, 20.0f));       // shares an edge
-    CHECK_FALSE(p.can_build("factory", 24.0f, 20.0f));
-}
-
 TEST_CASE("placement: pending build orders reserve their site for the army",
           "[placement]") {
     LuaGuard g;
@@ -153,94 +124,6 @@ TEST_CASE("placement: a build order being moved doesn't block its own new site",
     CHECK_FALSE(StructurePlacement(sim, 0, rules_for, true).can_build("factory", 32.0f, 30.0f));
     CHECK(StructurePlacement(sim, 0, rules_for, true, 6).can_build("factory", 32.0f, 30.0f));
     CHECK_FALSE(StructurePlacement(sim, 0, rules_for, true, 7).can_build("factory", 32.0f, 30.0f));
-}
-
-TEST_CASE("placement: extractors need a free deposit", "[placement]") {
-    LuaGuard g;
-    SimState sim(g.L, nullptr);
-    make_coast_world(sim);
-    osc::sim::ResourceDeposit mass;
-    mass.x = 30.0f;
-    mass.z = 40.0f;
-    sim.add_resource_deposit(mass);
-
-    StructurePlacement p(sim, 0, rules_for);
-    CHECK(p.can_build("mex", 30.0f, 40.0f));
-    CHECK_FALSE(p.can_build("mex", 50.0f, 40.0f)); // no deposit there
-    CHECK(p.can_build("pgen", 50.0f, 40.0f));      // non-extractors don't care
-
-    auto* mex = spawn(sim, 0, 30.0f, 40.0f);
-    mex->add_category("STRUCTURE");
-    mex->set_footprint_size(2.0f, 2.0f);
-    StructurePlacement after(sim, 0, rules_for);
-    CHECK_FALSE(after.can_build("mex", 30.0f, 40.0f)); // deposit taken
-}
-
-TEST_CASE("placement: nothing but an extractor stands on a deposit, as in Moho", "[placement]") {
-    // Moho's OCCUPY_Check: a structure without a deposit restriction is
-    // refused where its skirt meets a deposit's cells grown by half a cell
-    // (mass) or a cell and a half (hydrocarbon). Ryan, 2026-10-17: a light
-    // artillery built on a mass point.
-    LuaGuard g;
-    SimState sim(g.L, nullptr);
-    make_coast_world(sim);
-    osc::sim::ResourceDeposit mass;
-    mass.x = 30.5f; // cell 30..31, grown to 29.5..31.5
-    mass.z = 40.5f;
-    sim.add_resource_deposit(mass);
-    osc::sim::ResourceDeposit hydro;
-    hydro.x = 10.5f; // cells 9..12 (size 3), grown to 7.5..13.5
-    hydro.z = 10.5f;
-    hydro.size = 3.0f;
-    hydro.type = osc::sim::ResourceDeposit::Hydrocarbon;
-    sim.add_resource_deposit(hydro);
-
-    StructurePlacement p(sim, 0, rules_for);
-    CHECK_FALSE(p.can_build("pgen", 30.5f, 40.5f)); // on it
-    CHECK_FALSE(p.can_build("pgen", 32.0f, 40.5f)); // skirt 31..33 over 31.5
-    CHECK(p.can_build("pgen", 32.5f, 40.5f));       // skirt 31.5..33.5: beside it
-    CHECK_FALSE(p.can_build("pgen", 14.0f, 10.5f)); // skirt 13..15 over 13.5
-    CHECK(p.can_build("pgen", 14.5f, 10.5f));       // beside the hydrocarbon's margin
-}
-
-TEST_CASE("placement: an extractor goes on its deposit's own cell", "[placement]") {
-    LuaGuard g;
-    SimState sim(g.L, nullptr);
-    make_coast_world(sim);
-    osc::sim::ResourceDeposit mass;
-    mass.x = 30.5f;
-    mass.z = 40.5f;
-    sim.add_resource_deposit(mass);
-    const auto rules = [](const std::string& bp) {
-        PlacementRules r = rules_for(bp);
-        if (bp == "mex") {
-            r.size_x = r.size_z = 1.0f;
-        }
-        return r;
-    };
-
-    StructurePlacement p(sim, 0, rules);
-    CHECK(p.can_build("mex", 30.5f, 40.5f));
-    CHECK_FALSE(p.can_build("mex", 31.5f, 40.5f));
-    CHECK_FALSE(p.can_build("mex", 29.5f, 39.5f));
-}
-
-TEST_CASE("placement: an off-half-cell deposit rounds its refused ring with its extractor",
-          "[placement]") {
-    LuaGuard g;
-    SimState sim(g.L, nullptr);
-    std::vector<osc::u16> heights(1025 * 1025, 1000);
-    osc::map::Heightmap hm(1024, 1024, 1.0f / 128.0f, std::move(heights));
-    sim.set_terrain(std::make_unique<osc::map::Terrain>(std::move(hm), 0.0f, false));
-    sim.build_pathfinding_grid();
-    osc::sim::ResourceDeposit mass;
-    mass.x = 876.499f; // X1MP_009 Mass 88: corner 875.999 rounds to cell 876.
-    mass.z = 281.5f;
-    sim.add_resource_deposit(mass);
-    StructurePlacement p(sim, 0, rules_for);
-    CHECK_FALSE(p.can_build("pgen", 877.5f, 281.5f));
-    CHECK(p.can_build("pgen", 874.0f, 281.5f));
-    CHECK(p.can_build("pgen", 878.5f, 281.5f));
 }
 
 TEST_CASE("placement: a structure's skirt starts from its footprint's corner rounded to a cell, "

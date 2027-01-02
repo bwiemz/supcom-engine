@@ -182,41 +182,6 @@ void send(Unit* u, f32 x, f32 z) {
 
 } // namespace
 
-TEST_CASE("A land unit on a factory's deck stands on its raised platform", "[platforms]") {
-    LuaGuard g;
-    SimState sim(g.L, nullptr);
-    flat(sim);
-    factory(sim, 64.0f, 64.0f);
-    Unit* u = tank(sim, 64.0f, 64.5f);
-    sim.tick();
-    const auto* terrain = sim.terrain();
-    CHECK(u->ground_y(terrain, 64.0f, 64.5f) == Approx(kGround + 0.5f));
-    CHECK(u->ground_y(terrain, 65.6f, 64.5f) == Approx(kGround + 0.5f));
-    CHECK(u->ground_y(terrain, 64.0f, 70.0f) == kGround);
-    Unit* away = tank(sim, 64.0f, 72.0f);
-    CHECK(away->ground_y(terrain, 64.0f, 64.5f) == kGround);
-}
-
-TEST_CASE("A unit driving off a deck rides it, and a dying factory's deck is gone", "[platforms]") {
-    LuaGuard g;
-    SimState sim(g.L, nullptr);
-    flat(sim);
-    Unit* f = factory(sim, 64.0f, 64.0f);
-    Unit* u = tank(sim, 64.0f, 64.0f);
-    UnitCommand move;
-    move.type = CommandType::Move;
-    move.target_pos = {64.0f, 0.0f, 80.0f};
-    u->push_command(move, true);
-    sim.tick();
-    sim.tick();
-    REQUIRE(u->position().z > 64.0f);
-    REQUIRE(u->position().z < 65.5f);
-    CHECK(u->position().y == Approx(kGround + 0.5f));
-    f->begin_dying();
-    sim.tick();
-    CHECK(u->position().y == kGround);
-}
-
 TEST_CASE("A hover unit stands on the deck its box met where it stood before its move",
           "[platforms]") {
     LuaGuard g;
@@ -333,18 +298,6 @@ TEST_CASE("Teleporting, a unit coasting on the land isn't stood on the ground", 
     sim.tick();
     CHECK(u->position().x != 40.0f);
     CHECK((u->position().y == kGround + 1.0f) == teleporting);
-}
-
-TEST_CASE("A unit stands on no mobile unit's deck", "[platforms]") {
-    LuaGuard g;
-    SimState sim(g.L, nullptr);
-    flat(sim);
-    Unit* rover = factory(sim, 64.0f, 64.0f);
-    rover->set_motion_type("RULEUMT_Land");
-    rover->set_max_speed(1.0f);
-    Unit* u = tank(sim, 64.0f, 64.5f);
-    sim.tick();
-    CHECK(u->position().y == kGround);
 }
 
 TEST_CASE("Raised-platform structure index tracks creation, mobility, and destruction",

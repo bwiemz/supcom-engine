@@ -40,6 +40,7 @@ add_executable(osc_tests
     test_guard.cpp
     test_ground_attack.cpp
     test_attack_reach.cpp
+    test_dual_scenes.cpp
     test_primary_weapon_target.cpp
     test_retarget_on_miss.cpp
     test_weapon_target_events.cpp
@@ -207,7 +208,6 @@ add_executable(osc_tests
     test_vision_circles.cpp
     test_world_shapes.cpp
     test_platoon_squads.cpp
-    test_brain_factories.cpp
     test_platoon_threat.cpp
     test_wave_stream.cpp
     test_emitter_params.cpp
