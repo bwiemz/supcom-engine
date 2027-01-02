@@ -19,7 +19,7 @@ public:
     std::vector<app::CommandLineOption> options() const override;
     app::TestRequest parse(int argc, char* argv[]) override;
     std::optional<int> before_boot(int argc, char* argv[]) override;
-    std::optional<int> before_init(const lua::InitConfig& config) override;
+    std::optional<int> before_init(lua::InitConfig& config) override;
     std::optional<int> front_end(app::Engine& e) override;
     void frame_view(app::Engine& e, app::Frame& frame) override;
     void frame_rendered(app::Engine& e, app::Frame& frame) override;
@@ -34,6 +34,7 @@ private:
 
     std::set<std::string, std::less<>> given_; // the headless modes asked for
     bool interp_ = false;                      // --interp-test
+    std::string dual_dir_;                     // --dual-test <dir>
     std::string render_dump_path_;             // --render-dump <file>
     bool mouse_scene_ = false;                 // --mouse-scene
     bool mouse_scene_spawned_ = false;
