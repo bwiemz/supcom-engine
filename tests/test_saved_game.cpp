@@ -1177,6 +1177,42 @@ TEST_CASE("A save keeps what few entities have: a beam's setup, sounds, children
     CHECK(differs_at(osc::sim::save_sim_state(loaded), bytes) == -1);
 }
 
+TEST_CASE("A save keeps the successor an upgrading structure hands its selection to",
+          "[savegame][save]") {
+    const auto boot = [](SimState& sim) {
+        sim.set_seed(9);
+        std::vector<osc::u16> heights(129 * 129, 1024);
+        osc::map::Heightmap hm(128, 128, 1.0f / 128.0f, std::move(heights));
+        sim.set_terrain(std::make_unique<osc::map::Terrain>(std::move(hm), 0.0f, false));
+        sim.build_pathfinding_grid();
+        sim.add_army("ARMY_1", "ARMY_1");
+        sim.set_fog_of_war("none");
+        sim.set_victory_condition("sandbox");
+    };
+    LuaGuard ga;
+    SimState orig(ga.L, nullptr);
+    boot(orig);
+    std::vector<osc::sim::EntityId> ids;
+    for (const float x : {20.0f, 40.0f}) {
+        auto u = std::make_unique<Unit>();
+        u->set_army(0);
+        u->set_position({x, 8.0f, 30.0f});
+        ids.push_back(orig.entity_registry().register_entity(std::move(u)));
+    }
+    static_cast<Unit*>(orig.entity_registry().find(ids[0]))->set_selection_inheritor(ids[1]);
+
+    const std::vector<osc::u8> bytes = osc::sim::save_sim_state(orig);
+    LuaGuard gb;
+    SimState loaded(gb.L, nullptr);
+    boot(loaded);
+    REQUIRE(osc::sim::load_sim_state(loaded, bytes).empty());
+    const auto* upgrading = static_cast<const Unit*>(loaded.entity_registry().find(ids[0]));
+    const auto* next = static_cast<const Unit*>(loaded.entity_registry().find(ids[1]));
+    REQUIRE((upgrading && next));
+    CHECK(upgrading->selection_inheritor() == ids[1]);
+    CHECK_FALSE(next->selection_inheritor());
+}
+
 TEST_CASE("What an army remembers of a blip outlives a new army's coming, and a save",
           "[savegame][save][fow]") {
     const auto boot = [](SimState& sim) {

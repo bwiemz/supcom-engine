@@ -446,6 +446,7 @@ void world_beat(osc::lua::LuaState* sim_lua, osc::sim::SimState* sim, lua_State*
     if (sim_lua) {
         army_stats = sync.deliver(sim_lua->raw(), uiL);
     }
+    osc::lua::link_selection_sets(uiL);
     if (refresh_selection) {
         refresh_selection();
     }

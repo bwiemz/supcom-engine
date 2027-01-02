@@ -1839,6 +1839,7 @@ void StateIO::save(StateWriter& w, const Unit& u) {
     w.vec3(u.tick_velocity_);
     // motion_step_: taken by the tick's commit, zero between ticks
     w.id(u.creator_id_);
+    w.id(u.selection_inheritor_);
     w.b(u.lifts_off_);
     w.u32v(u.aborted_command_);
     // orders_at_: its place in the registry's orders, set as they load
@@ -2663,6 +2664,7 @@ void StateIO::load(StateReader& r, Unit& u, SimState& sim) {
     u.velocity_ = r.vec3();
     u.tick_velocity_ = r.vec3();
     u.creator_id_ = r.id();
+    u.selection_inheritor_ = r.id();
     u.lifts_off_ = r.b();
     u.aborted_command_ = r.u32v();
     u.orders_staged_ = r.b();

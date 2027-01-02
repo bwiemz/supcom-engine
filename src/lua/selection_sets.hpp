@@ -40,4 +40,7 @@ std::shared_ptr<SelectionSets> selection_sets(lua_State* L);
 /// ResetSelectionSets: Moho's CWldSession::ApplyPendingSaveData.
 void restore_selection_sets(lua_State* L, const sim::SelectionSetLabels& labels);
 
+/// UserUnit::FinishUnitDataLinks and ~UserUnit.
+void link_selection_sets(lua_State* L);
+
 } // namespace osc::lua

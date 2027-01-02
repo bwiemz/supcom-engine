@@ -643,6 +643,7 @@ void Unit::cancel_upgrade(EntityRegistry& registry, lua_State* L) {
     const int frame_ref = lua_ref_of(registry, frame_id);
     destroy_unfinished(registry, L, frame_id);
     finish_build(registry, L, false);
+    set_selection_inheritor(EntityId());
     tell_build_failed(*this, L, frame_ref, "Upgrade");
 }
 
@@ -2648,6 +2649,7 @@ Unit::BuildStart Unit::start_build(const UnitCommand& cmd, EntityRegistry& regis
     }
     if (cmd.type == CommandType::Upgrade && target->is_unit()) {
         static_cast<Unit*>(target)->set_unit_state("BeingUpgraded", true);
+        set_selection_inheritor(build_target_id_);
     }
 
     auto& sc = ensure_structure_cold();
