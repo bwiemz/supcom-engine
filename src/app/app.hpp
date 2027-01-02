@@ -117,8 +117,8 @@ public:
     /// Before any engine init: modes that need none. A value ends the run.
     virtual std::optional<int> before_boot(int argc, char* argv[]) = 0;
     /// Once FA is found, before the engine's init: modes that only read its
-    /// files. A value ends the run.
-    virtual std::optional<int> before_init(const lua::InitConfig& config) = 0;
+    /// files, or mount more over them. A value ends the run.
+    virtual std::optional<int> before_init(lua::InitConfig& config) = 0;
     /// The front end booted (no map), before the loop. A value ends the run.
     virtual std::optional<int> front_end(Engine& engine) = 0;
     /// Windowed: each frame, with what it draws (before input and render).
