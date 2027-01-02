@@ -18,14 +18,18 @@
 #include "lua/sim_sync.hpp"
 #include "lua/user_bindings.hpp"
 #include "sim/lua_sim.hpp"
+#include "sim/manipulator.hpp"
 #include "sim/replay.hpp"
+#include "sim/shield.hpp"
 #include "sim/sim_state.hpp"
+#include "sim/unit.hpp"
 #include "ui/ui_control.hpp"
 
 extern "C" {
 #include <lua.h>
 }
 
+#include <memory>
 #include <string>
 #include <thread>
 #include <utility>
@@ -642,4 +646,145 @@ TEST_CASE("ShouldCreateInitialArmyUnits is false with /noinitialunits on the com
     REQUIRE_FALSE(r.ok());
     CHECK(r.error().message.find("expected 0 args, but got 1") != std::string::npos);
     osc::lua::set_process_command_line(nullptr);
+}
+
+TEST_CASE("ReturnToLobby is available from UI bindings", "[score][lua]") {
+    osc::lua::LuaState lua;
+    osc::sim::SimState sim(lua.raw(), nullptr);
+    osc::ui::UIControlRegistry ui_registry;
+
+    osc::lua::register_moho_bindings(lua, sim);
+    osc::lua::register_ui_bindings(lua, ui_registry);
+
+    auto result = lua.do_string("ReturnToLobby()");
+    REQUIRE(result.ok());
+
+    lua_State* L = lua.raw();
+    lua_pushstring(L, "__osc_return_to_lobby");
+    lua_rawget(L, LUA_REGISTRYINDEX);
+    bool return_requested = lua_toboolean(L, -1) != 0;
+    lua_pop(L, 1);
+
+    REQUIRE(return_requested);
+}
+
+TEST_CASE("UI GetFocusArmy answers the focus army, 1-based", "[frontend][lua]") {
+    osc::lua::LuaState lua;
+    osc::sim::SimState sim(lua.raw(), nullptr);
+    osc::ui::UIControlRegistry ui_registry;
+
+    osc::lua::register_moho_bindings(lua, sim);
+    osc::lua::register_ui_bindings(lua, ui_registry);
+
+    lua_State* L = lua.raw();
+    lua_pushstring(L, "__osc_focus_army");
+    lua_pushnumber(L, 1);
+    lua_rawset(L, LUA_REGISTRYINDEX);
+
+    auto result = lua.do_string("focus_army = GetFocusArmy()");
+    REQUIRE(result.ok());
+
+    lua_getglobal(L, "focus_army");
+    double focus_army = lua_isnumber(L, -1) ? lua_tonumber(L, -1) : 0.0;
+    lua_pop(L, 1);
+    CHECK(focus_army == 2.0);
+}
+
+TEST_CASE("UI unit handles stop resolving once the unit is unregistered", "[ui][lua]") {
+    // UI scripts keep unit objects across beats (avatars, idle lists,
+    // selections). They must resolve through the registry, never hold a
+    // pointer: an unregistered entity waits in the graveyard and is freed at
+    // the beat's end, while the script's handle lives on.
+    osc::lua::LuaState lua;
+    osc::sim::SimState sim(lua.raw(), nullptr);
+    osc::ui::UIControlRegistry ui_registry;
+    osc::lua::register_moho_bindings(lua, sim);
+    osc::lua::register_ui_bindings(lua, ui_registry);
+
+    auto acu = std::make_unique<osc::sim::Unit>();
+    acu->set_army(0);
+    acu->add_category("COMMAND");
+    const auto id = sim.entity_registry().register_entity(std::move(acu));
+
+    auto result = lua.do_string(R"(
+        kept = GetArmyAvatars()[1]
+        alive_idle = kept:IsIdle() and 1 or 0
+    )");
+    INFO((result.ok() ? std::string() : result.error().message));
+    REQUIRE(result.ok());
+    lua_State* L = lua.raw();
+    lua_getglobal(L, "alive_idle");
+    CHECK(lua_tonumber(L, -1) == 1.0); // resolves: an idle unit
+    lua_pop(L, 1);
+
+    sim.entity_registry().unregister_entity(id); // into the graveyard
+    sim.tick(); // the UI sees the world a tick at a time (M191 step 3)
+    result = lua.do_string(R"(
+        dead_idle = kept:IsIdle() and 1 or 0
+        dead_avatars = GetArmyAvatars() == nil and 0 or 1 -- none: nil, as retail tests
+    )");
+    REQUIRE(result.ok());
+    lua_getglobal(L, "dead_idle");
+    CHECK(lua_tonumber(L, -1) == 0.0); // no longer resolves to the old unit
+    lua_pop(L, 1);
+    lua_getglobal(L, "dead_avatars");
+    CHECK(lua_tonumber(L, -1) == 0.0);
+    lua_pop(L, 1);
+    sim.entity_registry().collect_garbage();
+}
+
+TEST_CASE("UI SetFocusArmy updates focus army registry state", "[frontend][lua]") {
+    osc::lua::LuaState lua;
+    osc::sim::SimState sim(lua.raw(), nullptr);
+    osc::ui::UIControlRegistry ui_registry;
+
+    osc::lua::register_moho_bindings(lua, sim);
+    osc::lua::register_ui_bindings(lua, ui_registry);
+    // A game loading: a session (with none, Moho's SetFocusArmy raises), but
+    // no game interface yet, so the focus changes at once.
+    osc::GameStateManager game_state;
+    game_state.transition_to(osc::GameState::LOADING, nullptr);
+    lua_pushstring(lua.raw(), "__osc_game_state_mgr");
+    lua_pushlightuserdata(lua.raw(), &game_state);
+    lua_rawset(lua.raw(), LUA_REGISTRYINDEX);
+
+    auto result = lua.do_string(R"(
+        SetFocusArmy(2)
+        focus_army = GetFocusArmy()
+    )");
+    REQUIRE(result.ok());
+
+    lua_State* L = lua.raw();
+    lua_getglobal(L, "focus_army");
+    double focus_army = lua_isnumber(L, -1) ? lua_tonumber(L, -1) : 0.0;
+    lua_pop(L, 1);
+
+    REQUIRE(focus_army == 2.0);
+}
+
+TEST_CASE("UI focus army preserves observer mode", "[frontend][lua]") {
+    osc::lua::LuaState lua;
+    osc::sim::SimState sim(lua.raw(), nullptr);
+    osc::ui::UIControlRegistry ui_registry;
+
+    osc::lua::register_moho_bindings(lua, sim);
+    osc::lua::register_ui_bindings(lua, ui_registry);
+    osc::GameStateManager game_state; // a game loading, as above
+    game_state.transition_to(osc::GameState::LOADING, nullptr);
+    lua_pushstring(lua.raw(), "__osc_game_state_mgr");
+    lua_pushlightuserdata(lua.raw(), &game_state);
+    lua_rawset(lua.raw(), LUA_REGISTRYINDEX);
+
+    auto result = lua.do_string(R"(
+        SetFocusArmy(-1)
+        focus_army = GetFocusArmy()
+    )");
+    REQUIRE(result.ok());
+
+    lua_State* L = lua.raw();
+    lua_getglobal(L, "focus_army");
+    double focus_army = lua_isnumber(L, -1) ? lua_tonumber(L, -1) : 0.0;
+    lua_pop(L, 1);
+
+    REQUIRE(focus_army == -1.0);
 }

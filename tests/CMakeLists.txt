@@ -226,6 +226,10 @@ add_executable(osc_tests
     test_smoke_test.cpp
     test_smoke_harness.cpp
     test_army_stats.cpp
+    test_army_economy.cpp
+    test_intel_toggles.cpp
+    test_session_setup.cpp
+    test_units_around_point.cpp
     test_army_args.cpp
     test_unit_stats.cpp
     test_kill_stats.cpp
