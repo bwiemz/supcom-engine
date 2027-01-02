@@ -209,6 +209,17 @@ void LanGameTest::frame(lua::LuaState& ui, const sim::SimState* sim) {
             spdlog::info("[lan-game] the joiner's commander {} self-destructs at tick {}",
                          self_destructed_, sim->tick_count());
     }
+    if (!save_as_.empty() && !grouped_ && sim->tick_count() + 10 >= kSaveTick) {
+        grouped_ = true;
+        if (auto g = ui.do_string(R"(
+                local commander = GetArmyAvatars()[1]
+                import('/lua/ui/game/selection.lua').AddSelectionSet('1', {commander})
+                __osc_lan_group = commander:GetEntityId()
+            )");
+            !g) {
+            fail("grouping: " + g.error().message);
+        }
+    }
     // --lan-game-save: the host saves the game, as the in-game save does
     if (host_ && !save_as_.empty() && !save_sent_ && sim->tick_count() >= kSaveTick && !pinged_) {
         // (a SimCallback reaches the lockstep a frame after it is made, the save at once)
@@ -340,6 +351,30 @@ void LanGameTest::check_save(lua::LuaState& ui, const sim::SimState& sim) {
         if (lua::read_saved_game(path, save) != sim::SaveLoadError::None)
             fail("no copy of the saved game here: " + path.string());
         else spdlog::info("[lan-game] this side's copy of '{}': tick {}", save_as_, save.beat);
+        lua_State* L = ui.raw();
+        lua_pushstring(L, "__osc_lan_group");
+        lua_rawget(L, LUA_GLOBALSINDEX);
+        const std::string commander = lua_isstring(L, -1) ? lua_tostring(L, -1) : "";
+        lua_pop(L, 1);
+        const auto& sets = save.selection_sets;
+        if (sets.size() != 1 || std::to_string(sets[0].first.moho()) != commander ||
+            sets[0].second != "1") {
+            fail(fmt::format("this side's copy holds {} selection-set names, not its commander {} "
+                             "in group 1",
+                             sets.size(), commander));
+        }
+    }
+    if (!resume_.empty()) {
+        if (auto r = ui.do_string(R"(
+                local group = import('/lua/ui/game/selection.lua').selectionSets['1']
+                local commander = GetArmyAvatars()[1]
+                assert(group and table.getn(group) == 1 and
+                       group[1]:GetEntityId() == commander:GetEntityId(),
+                       'group 1 is not this side\'s commander')
+            )");
+            !r) {
+            fail("the resumed game's groups: " + r.error().message);
+        }
     }
     // The resumed game took up where the save was, not at its start
     if (!resume_.empty() && (!first_tick_ || *first_tick_ < kSaveTick))

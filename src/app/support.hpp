@@ -8,6 +8,7 @@
 #include "app/app.hpp"
 #include "renderer/input_handler.hpp"
 #include "sim/game_setup.hpp"
+#include "sim/saved_game.hpp"
 
 #include <array>
 #include <functional>
@@ -68,7 +69,8 @@ void watch_replay(const sim::ReplayPlayback& playback, sim::SimState& sim, lua_S
 /// FA's game interface: the loading dialog, then the interface itself.
 void begin_world_ui(lua_State* uiL, ui::WldUIProvider& wld);
 void finish_world_ui(lua_State* uiL, ui::WldUIProvider& wld, bool is_replay, lua::LuaState* sim_lua,
-                     sim::SimState* sim, lua::SyncQueue& sync);
+                     sim::SimState* sim, lua::SyncQueue& sync,
+                     const sim::SelectionSetLabels* saved_sets = nullptr);
 
 /// The UI's OnSelectionChanged, when the selection changed.
 void dispatch_selection_change(lua_State* uL, std::unordered_set<sim::EntityId>& prev,

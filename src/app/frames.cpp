@@ -495,7 +495,7 @@ void watch_replay(const osc::sim::ReplayPlayback& playback, osc::sim::SimState& 
 /// hides until the loading screen's fade slides it in.
 void finish_world_ui(lua_State* uiL, osc::ui::WldUIProvider& wld, bool is_replay,
                      osc::lua::LuaState* sim_lua, osc::sim::SimState* sim,
-                     osc::lua::SyncQueue& sync) {
+                     osc::lua::SyncQueue& sync, const osc::sim::SelectionSetLabels* saved_sets) {
     constexpr std::string_view kClearRoot = "GetFrame(0):Destroy()";
     if (luaL_loadbuffer(uiL, kClearRoot.data(), kClearRoot.size(), "clear root frame") != 0 ||
         lua_pcall(uiL, 0, 0, 0) != 0) {
@@ -504,6 +504,9 @@ void finish_world_ui(lua_State* uiL, osc::ui::WldUIProvider& wld, bool is_replay
     }
     osc::core::call_start_game_ui(uiL);
     world_beat(sim_lua, sim, uiL, sync);
+    if (saved_sets) {
+        osc::lua::restore_selection_sets(uiL, *saved_sets);
+    }
     wld.stop_loading_dialog(uiL);
     wld.create_game_interface(uiL, is_replay);
 }
