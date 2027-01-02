@@ -27,13 +27,17 @@ local function qlen(label)
     return function(S) return S:qlen(label) end
 end
 
+local function banked(S, kind)
+    return S.brain:GetArmyStat('Economy_Reclaimed_' .. kind, 0).Value
+end
+
 local function reclaimed(S, kind)
-    return S.brain:GetArmyStat('Economy_Reclaimed_' .. kind, 0).Value - (S.banked0 and S.banked0[kind] or 0)
+    return banked(S, kind) - (S.banked0 and S.banked0[kind] or 0)
 end
 
 local function costs(label, prop, unit, frame)
     return function(S)
-        S.banked0 = {Mass = reclaimed(S, 'Mass'), Energy = reclaimed(S, 'Energy')}
+        S.banked0 = S.banked0 or {Mass = banked(S, 'Mass'), Energy = banked(S, 'Energy')}
         S.units[label].GetReclaimCosts = function(self, target)
             local c = unit
             if IsProp(target) then
@@ -357,7 +361,7 @@ for _, each in {{'-1-energy', 'return 1, -1, 10', false}, {'-1-mass', 'return 1,
         steps = {
             unit and target('t', 0, 3) or prop('w', 0, 3),
             {'run', function(S)
-                S.banked0 = {Mass = reclaimed(S, 'Mass'), Energy = reclaimed(S, 'Energy')}
+                S.banked0 = {Mass = banked(S, 'Mass'), Energy = banked(S, 'Energy')}
                 local answer = row[2]
                 S.units.e.GetReclaimCosts = function(self, t)
                     if answer == 'error' then
@@ -386,6 +390,28 @@ for _, each in {{'-1-energy', 'return 1, -1, 10', false}, {'-1-mass', 'return 1,
                     (unit and t:GetHealth() or '-')
             end, {eq = unit and 'false 1 100' or 'false 1 -'}},
             {'check', 'banked', function(S) return reclaimed(S, 'Mass') + reclaimed(S, 'Energy') end, {eq = 0}},
+        }})
+end
+
+for _, each in {false, true} do
+    local faf = each
+    DT.Scene({name = 'brc11-guard-helps-prop-' .. (faf and 'focus' or 'no-focus'), budget = 100, after = sweep,
+        case = C .. 'A guard helps reclaim a prop only where a script makes the prop its ward\'s focus',
+        units = {ENGINEER, HELPER},
+        steps = {
+            prop('w', 0, 3),
+            {'run', function(S)
+                costs('e', PROP, UNIT)(S)
+                costs('h', PROP, UNIT)(S)
+                if faf then
+                    faf_focus('e')(S)
+                end
+            end},
+            reclaim('e', 'w'),
+            guard('h', 'e'),
+            record(60, fraction('w')),
+            {'check', 'steps', steps_of, faf and {lt = 10} or {eq = 10}},
+            {'check', 'mass', function(S) return reclaimed(S, 'Mass') end, {near = 30, tol = 1e-3}},
         }})
 end
 

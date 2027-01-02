@@ -278,56 +278,6 @@ TEST_CASE("A guard picks a target point on the unit its ward reclaims as it take
 
 namespace {
 
-int reclaim_steps(ReclaimSim& w) {
-    const EntityId prop_id = w.wreck->entity_id();
-    int steps = 0;
-    osc::f32 was = w.wreck->fraction_complete();
-    const auto left = [&] {
-        const osc::sim::Entity* prop = w.sim.entity_registry().find(prop_id);
-        return prop && !prop->destroyed() ? prop->fraction_complete() : 0.0f;
-    };
-    tick_until(
-        [&] {
-            w.sim.tick();
-            if (left() != was) {
-                ++steps;
-                was = left();
-            }
-        },
-        "the prop is reclaimed", 100, [&] { return left() <= 0.0f; });
-    return steps;
-}
-
-} // namespace
-
-TEST_CASE("A guard helps reclaim a prop only where a script makes the prop its ward's focus",
-          "[reclaim][guard][focus]") {
-    const bool faf = GENERATE(false, true);
-    CAPTURE(faf);
-    ReclaimSim w;
-    if (faf) {
-        w.focuses_as_faf();
-    }
-    w.sim.add_army("ARMY_1", "ARMY_1");
-    Unit* eng = w.engineer(10.0f);
-    Unit* helper = w.engineer(12.0f);
-    for (Unit* u : {eng, helper}) {
-        u->add_category("ENGINEER");
-        u->set_army(0);
-    }
-    eng->push_command(order(CommandType::Reclaim, w.wreck->entity_id()), true);
-    helper->push_command(order(CommandType::Guard, eng->entity_id()), true);
-    const int steps = reclaim_steps(w);
-    if (faf) {
-        CHECK(steps < 10);
-    } else {
-        CHECK(steps == 10);
-    }
-    CHECK(w.sim.get_army(0)->economy().mass.reclaimed == Catch::Approx(30.0));
-}
-
-namespace {
-
 /// An engineer reclaiming the wreck, its script making it its focus, and its guard, registered
 /// before it (so that it ticks first) or after.
 struct HelpedReclaim : ReclaimSim {
