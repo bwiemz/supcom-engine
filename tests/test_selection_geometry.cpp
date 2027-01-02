@@ -1,11 +1,15 @@
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include "renderer/camera.hpp"
+#include "renderer/frustum.hpp"
 #include "renderer/input_handler.hpp"
 #include "renderer/selection_renderer.hpp"
+#include "sim/bone_data.hpp"
 #include "sim/manipulator.hpp"
 #include "sim/unit.hpp"
 
+#include <cmath>
 #include <string>
 #include <vector>
 
@@ -233,4 +237,61 @@ TEST_CASE("A unit's brackets by the player's alliance with its army", "[selectio
     for (const int army : {0, 1, 2, 3}) {
         CHECK(texture(bracket_texture(army, -1, 0, 0, true)) == "selection_brackets_neutral.dds");
     }
+}
+
+TEST_CASE("Only a SELECTABLE unit can be selected", "[selection]") {
+    osc::sim::Unit beacon;
+    beacon.set_motion_type("RULEUMT_None");
+    CHECK_FALSE(osc::renderer::selectable(beacon));
+    beacon.add_category("SELECTABLE");
+    CHECK(osc::renderer::selectable(beacon));
+}
+
+TEST_CASE("A unit is in view when its mesh's box meets the view, else when its position is in it",
+          "[selection]") {
+    osc::renderer::Camera camera;
+    camera.init(512.0f, 512.0f);
+    camera.set_target(256.0f, 256.0f);
+    camera.set_zoom(100.0f);
+    const osc::renderer::Frustum view(camera.view_proj(16.0f / 9.0f));
+    const osc::sim::Vector3 off{256.0f + 70.0f, 0.0f, 256.0f};
+    REQUIRE_FALSE(view.is_sphere_visible(off.x, off.y, off.z, 0.0f));
+
+    osc::sim::BoneData small_model;
+    small_model.mesh_bounds = osc::sim::MeshBounds{{-1.0f, 0.0f, -1.0f}, {1.0f, 2.0f, 1.0f}};
+    osc::sim::BoneData large_model;
+    large_model.mesh_bounds = osc::sim::MeshBounds{{-40.0f, 0.0f, -4.0f}, {40.0f, 8.0f, 4.0f}};
+    osc::sim::Unit unit;
+    unit.set_position(off);
+    CHECK_FALSE(osc::renderer::in_view(view, unit));
+    unit.set_bone_data(&small_model);
+    CHECK_FALSE(osc::renderer::in_view(view, unit));
+    unit.set_bone_data(&large_model);
+    CHECK(osc::renderer::in_view(view, unit));
+    unit.set_orientation({0.0f, std::sqrt(0.5f), 0.0f, std::sqrt(0.5f)});
+    CHECK_FALSE(osc::renderer::in_view(view, unit));
+
+    osc::sim::Unit centred;
+    centred.set_position({256.0f, 0.0f, 256.0f});
+    CHECK(osc::renderer::in_view(view, centred));
+}
+
+TEST_CASE("A unit aboard can't be selected, unless a POD or a structure", "[selection]") {
+    osc::sim::Unit unit;
+    unit.add_category("SELECTABLE");
+    unit.set_motion_type("RULEUMT_Land");
+    CHECK(osc::renderer::selectable(unit));
+    unit.set_transport_id(osc::sim::EntityId::of(7, 1));
+    CHECK_FALSE(osc::renderer::selectable(unit));
+    unit.set_transport_id(osc::sim::EntityId());
+    unit.set_parent(osc::sim::EntityId::of(7, 1), 0);
+    CHECK_FALSE(osc::renderer::selectable(unit));
+    unit.add_category("POD");
+    CHECK(osc::renderer::selectable(unit));
+
+    osc::sim::Unit structure;
+    structure.add_category("SELECTABLE");
+    structure.set_motion_type("RULEUMT_None");
+    structure.set_parent(osc::sim::EntityId::of(7, 1), 0);
+    CHECK(osc::renderer::selectable(structure));
 }
