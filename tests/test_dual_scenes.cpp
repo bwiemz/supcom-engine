@@ -1,7 +1,9 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "support/dual_scenes.hpp"
+#include "support/temp_path.hpp"
 
+#include <fstream>
 #include <string>
 
 using namespace osc::test;
@@ -32,4 +34,14 @@ TEST_CASE("The dual-test lint finds a function using a loop variable, which Lua 
                                      "end\n"
                                      "f(function() return each end)\n")
               .empty());
+}
+
+TEST_CASE("The dual-test lint reads the scenes in the folders under lua/dualtest", "[dual-test]") {
+    const TempDir dir("dual_lint");
+    std::filesystem::create_directories(dir.path() / "lua" / "dualtest" / "theme");
+    std::ofstream(dir.path() / "lua" / "dualtest" / "theme" / "group.lua")
+        << "for _, each in t do\n  f(function() return each end)\nend\n";
+    const auto found = dual::lint_dir(dir.path().string());
+    REQUIRE(found.size() == 1);
+    CHECK(found[0].rfind("lua/dualtest/theme/group.lua:2: ", 0) == 0);
 }

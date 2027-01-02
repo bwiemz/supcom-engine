@@ -185,12 +185,12 @@ inline std::vector<std::string> lint_source(const std::string& name, const std::
 inline std::vector<std::string> lint_dir(const std::string& dir) {
     std::vector<std::string> problems;
     std::vector<fs::path> files;
-    for (const auto& sub : {"lua/dualtest", "schook/lua", "schook/lua/system"}) {
+    for (const auto& sub : {"lua/dualtest", "schook/lua"}) {
         const fs::path d = fs::path(dir) / sub;
         if (!fs::is_directory(d)) {
             continue;
         }
-        for (const auto& entry : fs::directory_iterator(d)) {
+        for (const auto& entry : fs::recursive_directory_iterator(d)) {
             if (entry.path().extension() == ".lua") {
                 files.push_back(entry.path());
             }

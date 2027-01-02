@@ -61,9 +61,13 @@ do
                 end
             end
             for section, fields in spec.set or {} do
-                bp[section] = bp[section] or {}
-                for k, v in fields do
-                    bp[section][k] = v
+                if type(fields) ~= 'table' then
+                    bp[section] = fields
+                else
+                    bp[section] = bp[section] or {}
+                    for k, v in fields do
+                        bp[section][k] = v
+                    end
                 end
             end
             for _, c in spec.drop or {} do
