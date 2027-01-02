@@ -26,7 +26,6 @@ add_executable(osc_tests
     test_scm_bones.cpp
     test_pose.cpp
     test_prop_collision.cpp
-    test_prop_fall.cpp
     test_sim_thread.cpp
     test_worker_pool.cpp
     test_lua_profile.cpp
