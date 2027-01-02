@@ -3,6 +3,7 @@
 // (Moho's UNITCOMMAND_TransportUnloadSpecificUnits); the rest stays aboard.
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include "sim/command_codec.hpp"
 #include "sim/command_scheduler.hpp"
@@ -17,6 +18,7 @@ extern "C" {
 }
 
 #include <memory>
+#include <string>
 #include <vector>
 
 using osc::sim::CommandType;
@@ -56,11 +58,12 @@ struct Ferry {
     }
     Unit& unit(EntityId id) { return *static_cast<Unit*>(sim.entity_registry().find(id)); }
 
-    /// Unload where the transport stands (within reach at once).
-    void unload(std::vector<EntityId> ids) {
+    /// Unload `away` east of where the transport stands (0: within reach at once).
+    void unload(std::vector<EntityId> ids, osc::f32 away = 0.0f) {
         UnitCommand cmd;
         cmd.type = CommandType::TransportUnload;
         cmd.target_pos = unit(transport).position();
+        cmd.target_pos.x += away;
         cmd.unload_ids = std::move(ids);
         unit(transport).push_command(cmd, false);
     }
@@ -88,13 +91,56 @@ TEST_CASE("An unload without a cargo list drops all of it", "[transport]") {
     CHECK(f.unit(f.transport).cargo_ids().empty());
 }
 
-TEST_CASE("A specific unload whose cargo has gone ends at once", "[transport]") {
+TEST_CASE("A specific unload whose cargo no transport carries as it starts drops all of it",
+          "[transport]") {
+    const std::string how = GENERATE("never aboard", "destroyed", "detached");
+    CAPTURE(how);
     Ferry f;
-    const EntityId elsewhere = f.spawn(); // never aboard
-    f.unload({elsewhere});
+    EntityId named = f.second;
+    if (how == "never aboard") {
+        named = f.spawn();
+    } else if (how == "destroyed") {
+        f.sim.entity_registry().destroy(f.unit(f.second));
+    } else {
+        f.unit(f.transport).detach_cargo({f.second}, f.sim.entity_registry(), f.L);
+    }
+    f.unload({named});
+    f.sim.tick();
+    CHECK_FALSE(f.unit(f.first).transport_id());
+    CHECK(f.unit(f.transport).command_queue().empty());
+}
+
+TEST_CASE("A specific unload whose cargo another transport carries ends at once", "[transport]") {
+    Ferry f;
+    const EntityId other = f.spawn();
+    const EntityId theirs = f.spawn();
+    f.unit(other).set_transport_capacity(4);
+    f.unit(theirs).attach_to_transport(&f.unit(other), f.sim.entity_registry(), f.L);
+    f.unload({theirs});
     f.sim.tick();
     CHECK(f.unit(f.transport).command_queue().empty());
     CHECK(f.unit(f.transport).cargo_ids() == std::vector<EntityId>{f.first, f.second});
+}
+
+TEST_CASE("An unload goes on to its point when its cargo is lost on the way", "[transport]") {
+    const bool specific = GENERATE(false, true);
+    const std::string how = GENERATE("destroyed", "detached");
+    CAPTURE(specific, how);
+    Ferry f;
+    f.unload(specific ? std::vector<EntityId>{f.second} : std::vector<EntityId>{}, 20.0f);
+    f.sim.tick();
+    REQUIRE(f.unit(f.transport).command_queue().size() == 1);
+    const std::vector<EntityId> lost =
+        specific ? std::vector<EntityId>{f.second} : std::vector<EntityId>{f.first, f.second};
+    for (const EntityId id : lost) {
+        if (how == "destroyed") {
+            f.sim.entity_registry().destroy(f.unit(id));
+        } else {
+            f.unit(f.transport).detach_cargo({id}, f.sim.entity_registry(), f.L);
+        }
+    }
+    f.sim.tick();
+    CHECK(f.unit(f.transport).command_queue().size() == 1);
 }
 
 TEST_CASE("A specific unload's cargo survives the codec", "[transport][replay]") {
