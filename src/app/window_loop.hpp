@@ -214,6 +214,7 @@ private:
     static constexpr double kInterpFrameDt = sim::SimState::SECONDS_PER_TICK / 4.0;
     /// A loaded game catching up ticks for this long each frame.
     static constexpr auto kCatchUpFrameBudget = std::chrono::milliseconds(100);
+    static constexpr auto kLoadFlowDrawWait = std::chrono::seconds(30);
 
     App& app;
     // The App's state, as the loop named it.
@@ -403,6 +404,8 @@ private:
     int load_flow_phase = 0;
     bool load_flow_saw_catch_up = false;          // this load began catching up
     std::optional<osc::u32> load_flow_resumed_at; // ...and was the player's from here
+    std::optional<std::chrono::steady_clock::time_point> load_flow_draw_deadline;
+    bool load_flow_holding = false;
     std::vector<osc::u32> load_flow_resumes;      // every load's resume tick
     osc::u32 load_flow_frames = 0;
     osc::u32 load_flow_front_end_frames = 0;

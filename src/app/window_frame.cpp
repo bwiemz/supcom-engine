@@ -580,7 +580,9 @@ void App::Window::advance_sim(double dt) {
                 if (active_playback && active_playback->finished(*sim_state)) {
                     break;
                 }
-                if (at_save_tick()) break;
+                if (at_save_tick() || load_flow_holding) {
+                    break;
+                }
                 sim_state->tick();
                 if (active_playback) {
                     const bool diverged = active_playback->diverged_at() != 0;
