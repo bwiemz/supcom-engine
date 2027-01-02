@@ -39,7 +39,7 @@ local function focus_fraction(a)
     end
 end
 local function heard(S)
-    return table.concat(S.heard, ' ')
+    return table.concat(S.said, ' ')
 end
 local function disband(S)
     if S.platoon and S.brain:PlatoonExists(S.platoon) then
@@ -180,10 +180,10 @@ DT.Scene({name = 'st19-onpaused-pays',
 
 local function bits(a)
     return {'run', function(S)
-        S.heard = {}
+        S.said = {}
         local u = S:u(a)
-        u.OnScriptBitSet = function(self, bit) table.insert(S.heard, 'set' .. bit) end
-        u.OnScriptBitClear = function(self, bit) table.insert(S.heard, 'clear' .. bit) end
+        u.OnScriptBitSet = function(self, bit) table.insert(S.said, 'set' .. bit) end
+        u.OnScriptBitClear = function(self, bit) table.insert(S.said, 'clear' .. bit) end
     end}
 end
 
@@ -248,14 +248,14 @@ DT.Scene({name = 'st36-set-focus-tells',
     units = {{'f', 'ueb0101', 1, 0, 0}, {'t', 'uel0201', 1, 10, 10}},
     steps = {
         {'run', function(S)
-            S.heard = {}
+            S.said = {}
             local f = S:u('f')
-            f.OnAssignedFocusEntity = function(self, ...) table.insert(S.heard, 'focus ' .. arg.n) end
+            f.OnAssignedFocusEntity = function(self, ...) table.insert(S.said, 'focus ' .. arg.n) end
             f:SetFocusEntity(S:u('t'))
-            table.insert(S.heard, 'set')
+            table.insert(S.said, 'set')
             f:ClearFocusEntity()
             f:SetFocusEntity(nil)
-            table.insert(S.heard, 'cleared')
+            table.insert(S.said, 'cleared')
         end},
         {'check', 'heard', heard, {eq = 'focus 0 set cleared'}},
     }})
@@ -460,9 +460,9 @@ for _, each in {'FactoryBuild', 'Upgrade'} do
         units = {{'f', 'dtst_f1', 1, 0, 0}},
         steps = {
             {'run', function(S)
-                S.heard = {}
-                hook(S, 'OnStartBuild', function(self, u, o) table.insert(S.heard, 'start ' .. tostring(o)) end)
-                hook(S, 'OnStopBuild', function(self, u, o) table.insert(S.heard, 'stop ' .. tostring(o)) end)
+                S.said = {}
+                hook(S, 'OnStartBuild', function(self, u, o) table.insert(S.said, 'start ' .. tostring(o)) end)
+                hook(S, 'OnStopBuild', function(self, u, o) table.insert(S.said, 'stop ' .. tostring(o)) end)
             end},
             order(kind),
             {'till', function(S) return S:qlen('f') <= 0 end, 180, as = 'done'},
@@ -475,9 +475,9 @@ for _, each in {'FactoryBuild', 'Upgrade'} do
         units = {{'f', 'dtst_f1', 1, 0, 0}},
         steps = {
             {'run', function(S)
-                S.heard = {}
-                hook(S, 'OnAssignedFocusEntity', function(self, ...) table.insert(S.heard, 'focus ' .. arg.n) end)
-                hook(S, 'OnStartBuild', function(self, u, o) table.insert(S.heard, 'start ' .. tostring(o)) end)
+                S.said = {}
+                hook(S, 'OnAssignedFocusEntity', function(self, ...) table.insert(S.said, 'focus ' .. arg.n) end)
+                hook(S, 'OnStartBuild', function(self, u, o) table.insert(S.said, 'start ' .. tostring(o)) end)
             end},
             order(kind),
             {'till', building('f'), 20, as = 'starts'},
@@ -492,12 +492,12 @@ for _, each in {'FactoryBuild', 'Upgrade'} do
         units = {{'f', 'dtst_f1', 1, 0, 0}},
         steps = {
             {'run', function(S)
-                S.heard = {}
+                S.said = {}
                 hook(S, 'OnAssignedFocusEntity', function(self)
-                    table.insert(S.heard, 'focus')
+                    table.insert(S.said, 'focus')
                     IssueClearCommands({self})
                 end)
-                hook(S, 'OnStartBuild', function(self, u, o) table.insert(S.heard, 'start ' .. tostring(o)) end)
+                hook(S, 'OnStartBuild', function(self, u, o) table.insert(S.said, 'start ' .. tostring(o)) end)
             end},
             order(kind),
             {'till', function(S) return string.find(heard(S), 'start') ~= nil end, 20, as = 'told'},
