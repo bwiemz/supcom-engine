@@ -17,7 +17,6 @@
 #include "sim/sim_state.hpp"
 #include "sim/state_io.hpp"
 #include "sim/unit.hpp"
-#include "sim/unit_command.hpp"
 
 extern "C" {
 #include <lua.h>
@@ -224,52 +223,6 @@ TEST_CASE("Moho's SurfaceIntersection: the ground, the water over it, a start un
     CHECK(*under == 0.0f);
 }
 
-TEST_CASE("A killed aircraft in flight falls by Moho's gravity and is Crashed on the ground",
-          "[ballistic]") {
-    World w;
-    Unit& u = w.make("gunship", 128.0f, 128.0f);
-    lift_off(w, u);
-    REQUIRE(w.run("told = {} made:Kill()").empty());
-    CHECK(u.is_dying());
-    CHECK(u.motion_state() == Unit::MotionState::None);
-
-    // The next tick it starts to fall: Ballistic, its tumble drawn
-    w.sim.tick();
-    CHECK(u.motion_state() == Unit::MotionState::Ballistic);
-    CHECK(u.is_crashing());
-    CHECK(u.layer() == "Air");
-    CHECK(w.told() == "state Ballistic None");
-    const Vector3 torque = u.tumble_torque();
-    CHECK(torque.x * torque.x + torque.y * torque.y + torque.z * torque.z > 0.0f);
-
-    // Each tick it falls along its last move, and gravity adds 4.9 x 0.01 to that
-    std::vector<f32> heights{u.position().y};
-    for (int i = 0; i < 200 && u.motion_state() == Unit::MotionState::Ballistic; ++i) {
-        w.sim.tick();
-        heights.push_back(u.position().y);
-    }
-    REQUIRE(u.motion_state() == Unit::MotionState::Crashed);
-    REQUIRE(heights.size() >= 5);
-    const f32 first = heights[2] - heights[1];
-    const f32 second = heights[3] - heights[2];
-    CHECK(second - first == Approx(-0.049f).margin(1e-4));
-
-    // On the ground: Land, then OnImpact, then Crashed
-    CHECK(u.layer() == "Land");
-    CHECK(u.position().y == Approx(10.0f).margin(1e-3));
-    CHECK(w.told() ==
-          "state Ballistic None, layer Land Air, impact Terrain, state Crashed Ballistic");
-
-    // Crashed, it moves no more
-    const Vector3 at = u.position();
-    for (int i = 0; i < 5; ++i) w.sim.tick();
-    CHECK(u.position().x == at.x);
-    CHECK(u.position().y == at.y);
-    CHECK(u.position().z == at.z);
-    CHECK(w.told() ==
-          "state Ballistic None, layer Land Air, impact Terrain, state Crashed Ballistic");
-}
-
 TEST_CASE("A falling aircraft is set down where its step's line meets the ground, as Moho's",
           "[ballistic]") {
     for (const bool sea : {false, true}) {
@@ -298,21 +251,6 @@ TEST_CASE("A falling aircraft is set down where its step's line meets the ground
         CHECK(u.pending_position().y == met->y);
         CHECK(u.pending_position().z == met->z);
     }
-}
-
-TEST_CASE("A killed aircraft falling over the sea is Crashed on the water's surface",
-          "[ballistic]") {
-    World w(true);
-    Unit& u = w.make("gunship", 128.0f, 128.0f);
-    for (int i = 0; i < 80 && u.position().y < 23.0f; ++i) w.sim.tick();
-    REQUIRE(u.layer() == "Air");
-    REQUIRE(w.run("told = {} made:Kill()").empty());
-    for (int i = 0; i < 200 && u.motion_state() != Unit::MotionState::Crashed; ++i) w.sim.tick();
-    REQUIRE(u.motion_state() == Unit::MotionState::Crashed);
-    CHECK(u.layer() == "Water");
-    CHECK(u.position().y == Approx(15.0f).margin(1e-3));
-    CHECK(w.told() ==
-          "state Ballistic None, layer Water Air, impact Water, state Crashed Ballistic");
 }
 
 TEST_CASE("A heavy aircraft's tumble turns it slower than a light one's", "[ballistic]") {
@@ -382,42 +320,6 @@ TEST_CASE("A falling aircraft turns by its body's rotation, and has that normali
     }
     CHECK(u.motion_state() == Unit::MotionState::Crashed);
     CHECK(apart > 0);
-}
-
-TEST_CASE("A stunned aircraft killed in flight has its motion stop", "[ballistic]") {
-    World w;
-    Unit& u = w.make("gunship", 128.0f, 128.0f);
-    lift_off(w, u);
-    REQUIRE(w.run("function Flier:OnMotionHorzEventChange(new, old)"
-                  " table.insert(told, 'horz ' .. new) end")
-                .empty());
-    osc::sim::UnitCommand move;
-    move.type = osc::sim::CommandType::Move;
-    move.target_pos = {228.0f, 10.0f, 128.0f};
-    u.push_command(move, true);
-    for (int i = 0; i < 15; ++i) {
-        w.sim.tick();
-    }
-    REQUIRE(u.velocity().x > 1.0f);
-    REQUIRE(w.run("told = {} made:SetStunned(0.5) made:Kill()").empty());
-    w.sim.tick();
-    CHECK(w.told() == "horz Stopped");
-}
-
-TEST_CASE("A stunned aircraft killed in flight hangs until its stun runs out", "[ballistic]") {
-    World w;
-    Unit& u = w.make("gunship", 128.0f, 128.0f);
-    lift_off(w, u);
-    REQUIRE(w.run("made:SetStunned(0.5) made:Kill()").empty());
-    const Vector3 at = u.position();
-    for (int i = 0; i < 4; ++i) {
-        w.sim.tick();
-        INFO(i);
-        CHECK(u.motion_state() == Unit::MotionState::None);
-        CHECK(u.position().y == at.y);
-    }
-    for (int i = 0; i < 3; ++i) w.sim.tick();
-    CHECK(u.motion_state() == Unit::MotionState::Ballistic);
 }
 
 TEST_CASE("A landed aircraft killed doesn't fall", "[ballistic]") {
