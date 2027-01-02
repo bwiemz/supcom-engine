@@ -23,6 +23,7 @@
 #include "sim/unit_command.hpp"
 #include "sim/weapon.hpp"
 #include "sim/world_snapshot.hpp"
+#include "support/lua.hpp"
 #include "ui/ui_control.hpp"
 
 extern "C" {
@@ -38,6 +39,7 @@ extern "C" {
 #include <vector>
 
 using osc::sim::CommandType;
+using osc::test::error_of;
 
 namespace {
 
@@ -93,11 +95,6 @@ struct World {
         return c.command_id;
     }
 };
-
-std::string run(osc::lua::LuaState& state, const char* code) {
-    auto r = state.do_string(code);
-    return r ? std::string() : r.error().message;
-}
 
 // The checks of GetDepositsAroundPoint, the same in the sim and the UI.
 constexpr const char* kDepositChecks = R"(
@@ -204,7 +201,7 @@ TEST_CASE("A UI unit's queue numbers its orders as Moho does", "[faf][orders]") 
     osc::sim::UnitCommand pause;
     pause.type = CommandType::Pause;
     w.give(pause, false);
-    const std::string error = run(w.ui, R"(
+    const std::string error = error_of(w.ui, R"(
         local q = units[1]:GetCommandQueue()
         local got = {}
         for i, c in q do got[i] = c.commandType end
@@ -253,7 +250,7 @@ TEST_CASE("A sim unit's queue gives each order's place, target and build", "[faf
     patrol.type = CommandType::Patrol;
     patrol.target_pos = {50, 2, 60};
     w.give(patrol, false);
-    const std::string error = run(w.sim_lua, R"(
+    const std::string error = error_of(w.sim_lua, R"(
         local q = moho.unit_methods.GetCommandQueue(unit)
         if table.getn(q) ~= 3 then error(table.getn(q) .. ' orders') end
         local b, g, p = q[1], q[2], q[3]
@@ -304,7 +301,7 @@ TEST_CASE("A unit's queue, in the sim and the UI, leaves out the build its guard
     move.target_pos = {50, 2, 60};
     w.give(move, false);
     REQUIRE(w.unit().command_queue().size() == 3);
-    std::string error = run(w.sim_lua, R"(
+    std::string error = error_of(w.sim_lua, R"(
         local q = moho.unit_methods.GetCommandQueue(unit)
         if table.getn(q) ~= 2 then error(table.getn(q) .. ' orders') end
         if q[1].commandType ~= 15 or q[2].commandType ~= 2 then
@@ -313,7 +310,7 @@ TEST_CASE("A unit's queue, in the sim and the UI, leaves out the build its guard
     )");
     INFO(error);
     CHECK(error.empty());
-    error = run(w.ui, R"(
+    error = error_of(w.ui, R"(
         local q = units[1]:GetCommandQueue()
         if table.getn(q) ~= 2 then error(table.getn(q) .. ' orders in the UI') end
     )");
@@ -344,11 +341,11 @@ TEST_CASE("A repairer's focus unit is what it repairs", "[faf][repair]") {
         w.sim.entity_registry().find(id)->set_lua_table_ref(luaL_ref(S, LUA_REGISTRYINDEX));
         lua_setglobal(S, name);
     }
-    REQUIRE(run(w.sim_lua, R"(
+    REQUIRE(error_of(w.sim_lua, R"(
         __blueprints = {ueb1101 = {Economy = {BuildTime = 125, BuildCostMass = 75, BuildCostEnergy = 750}}}
     )")
                 .empty());
-    CHECK(run(w.sim_lua, R"(
+    CHECK(error_of(w.sim_lua, R"(
         if moho.unit_methods.GetFocusUnit(unit) ~= nil then error('a focus before the repair') end
     )")
               .empty());
@@ -357,7 +354,7 @@ TEST_CASE("A repairer's focus unit is what it repairs", "[faf][repair]") {
     repair.type = CommandType::Repair;
     repair.target_id = damaged_id;
     REQUIRE(w.unit().start_repair(repair, w.sim.entity_registry(), S));
-    const std::string error = run(w.sim_lua, R"(
+    const std::string error = error_of(w.sim_lua, R"(
         if moho.unit_methods.GetFocusUnit(unit) ~= damaged then error('the repair has no focus') end
     )");
     INFO(error);
@@ -366,10 +363,10 @@ TEST_CASE("A repairer's focus unit is what it repairs", "[faf][repair]") {
 
 TEST_CASE("GetDepositsAroundPoint lists the map's deposits about a point", "[faf][deposits]") {
     World w;
-    const std::string in_sim = run(w.sim_lua, kDepositChecks);
+    const std::string in_sim = error_of(w.sim_lua, kDepositChecks);
     INFO("sim: " << in_sim);
     CHECK(in_sim.empty());
-    const std::string in_ui = run(w.ui, kDepositChecks);
+    const std::string in_ui = error_of(w.ui, kDepositChecks);
     INFO("UI: " << in_ui);
     CHECK(in_ui.empty());
 }
@@ -379,15 +376,15 @@ TEST_CASE("SetNavigatorPersonalPosMaxDistance sets the navigators' distance, 50 
     // FA-Binary-Patches section/PathfindingTweaks.cpp: luaL_optnumber, 50
     World w;
     CHECK(w.sim.navigator_personal_pos_max_distance() == 50.0f);
-    CHECK(run(w.sim_lua, "SetNavigatorPersonalPosMaxDistance(9999)").empty());
+    CHECK(error_of(w.sim_lua, "SetNavigatorPersonalPosMaxDistance(9999)").empty());
     CHECK(w.sim.navigator_personal_pos_max_distance() == 9999.0f);
-    CHECK(run(w.sim_lua, "SetNavigatorPersonalPosMaxDistance()").empty());
+    CHECK(error_of(w.sim_lua, "SetNavigatorPersonalPosMaxDistance()").empty());
     CHECK(w.sim.navigator_personal_pos_max_distance() == 50.0f);
 }
 
 TEST_CASE("GetHighlightCommand is the waypoint under the cursor's order", "[faf][orders]") {
     World w;
-    CHECK(run(w.ui, "if GetHighlightCommand() ~= nil then error('none hovered') end").empty());
+    CHECK(error_of(w.ui, "if GetHighlightCommand() ~= nil then error('none hovered') end").empty());
 
     osc::sim::UnitCommand build;
     build.type = CommandType::BuildMobile;
@@ -404,7 +401,7 @@ TEST_CASE("GetHighlightCommand is the waypoint under the cursor's order", "[faf]
     lua_State* L = w.ui.raw();
     lua_pushnumber(L, built);
     lua_setglobal(L, "built");
-    std::string error = run(w.ui, R"(
+    std::string error = error_of(w.ui, R"(
         local c = GetHighlightCommand()
         if not c then error('nothing') end
         if c.commandType ~= 8 then error('commandType ' .. tostring(c.commandType)) end
@@ -419,7 +416,7 @@ TEST_CASE("GetHighlightCommand is the waypoint under the cursor's order", "[faf]
     w.input.set_hovered_command(guarded);
     lua_pushstring(L, std::to_string(osc::sim::EntityRegistry::moho_id(w.id)).c_str());
     lua_setglobal(L, "target");
-    error = run(w.ui, R"(
+    error = error_of(w.ui, R"(
         local c = GetHighlightCommand()
         if not c or c.commandType ~= 15 then error('a Guard') end
         if c.targetId ~= target then error('targetId ' .. tostring(c.targetId)) end
@@ -430,15 +427,15 @@ TEST_CASE("GetHighlightCommand is the waypoint under the cursor's order", "[faf]
 
     // A command id no shown order has
     w.input.set_hovered_command(guarded + 1000);
-    CHECK(run(w.ui, "if GetHighlightCommand() ~= nil then error('stale') end").empty());
+    CHECK(error_of(w.ui, "if GetHighlightCommand() ~= nil then error('stale') end").empty());
 }
 
 TEST_CASE("CopyToClipboard takes one argument, and needs a window", "[faf]") {
     World w;
     // No renderer: nothing is copied, and nothing errors.
-    CHECK(run(w.ui, "if CopyToClipboard('text') ~= false then error('copied') end").empty());
-    CHECK_FALSE(run(w.ui, "CopyToClipboard()").empty());
-    CHECK_FALSE(run(w.ui, "CopyToClipboard('a', 'b')").empty());
+    CHECK(error_of(w.ui, "if CopyToClipboard('text') ~= false then error('copied') end").empty());
+    CHECK_FALSE(error_of(w.ui, "CopyToClipboard()").empty());
+    CHECK_FALSE(error_of(w.ui, "CopyToClipboard('a', 'b')").empty());
 }
 
 TEST_CASE("UI_DrawLine, UI_DrawCircle and UI_DrawRect draw only from OnRenderWorld",
@@ -446,9 +443,9 @@ TEST_CASE("UI_DrawLine, UI_DrawCircle and UI_DrawRect draw only from OnRenderWor
     // DrawFunc.cpp: outside a world view's OnRenderWorld they raise an error;
     // inside, each draws its quads (the renderer collects them then)
     World w;
-    const std::string outside = run(w.ui, "UI_DrawLine({0, 0, 0}, {10, 0, 0}, 'ff00ff00')");
+    const std::string outside = error_of(w.ui, "UI_DrawLine({0, 0, 0}, {10, 0, 0}, 'ff00ff00')");
     CHECK(outside.find("outside of OnRenderWorld") != std::string::npos);
-    CHECK_FALSE(run(w.ui, "UI_DrawCircle({0, 0, 0}, 5, 'red')").empty());
+    CHECK_FALSE(error_of(w.ui, "UI_DrawCircle({0, 0, 0}, 5, 'red')").empty());
 
     osc::renderer::WorldShapes shapes;
     shapes.begin({});
@@ -456,17 +453,17 @@ TEST_CASE("UI_DrawLine, UI_DrawCircle and UI_DrawRect draw only from OnRenderWor
     lua_pushstring(L, osc::renderer::kWorldShapesKey);
     lua_pushlightuserdata(L, &shapes);
     lua_rawset(L, LUA_REGISTRYINDEX);
-    CHECK(run(w.ui, "UI_DrawLine({0, 0, 0}, {10, 0, 0}, 'ff00ff00')\n"
-                    "UI_DrawCircle({0, 0, 0}, 5, 'Red', 0.5)\n"
-                    "UI_DrawRect({0, 0, 0}, 4, '80ffffff')\n")
+    CHECK(error_of(w.ui, "UI_DrawLine({0, 0, 0}, {10, 0, 0}, 'ff00ff00')\n"
+                         "UI_DrawCircle({0, 0, 0}, 5, 'Red', 0.5)\n"
+                         "UI_DrawRect({0, 0, 0}, 4, '80ffffff')\n")
               .empty());
     CHECK(shapes.quads().size() == 1 + osc::renderer::WorldShapes::kCircleSegments + 4);
     CHECK(shapes.quads()[0].color == 0xFF00FF00u);
     CHECK(shapes.quads()[1].color == 0xFFFF0000u);
     // An unknown colour is an error, and draws nothing
-    const std::string bad = run(w.ui, "UI_DrawLine({0, 0, 0}, {1, 0, 0}, 'nocolour')");
+    const std::string bad = error_of(w.ui, "UI_DrawLine({0, 0, 0}, {1, 0, 0}, 'nocolour')");
     CHECK(bad.find("Unknown color") != std::string::npos);
-    CHECK_FALSE(run(w.ui, "UI_DrawRect({0, 0, 0}, 'big', 'red')").empty());
+    CHECK_FALSE(error_of(w.ui, "UI_DrawRect({0, 0, 0}, 'big', 'red')").empty());
     CHECK(shapes.quads().size() == 1 + osc::renderer::WorldShapes::kCircleSegments + 4);
     lua_pushstring(L, osc::renderer::kWorldShapesKey);
     lua_pushnil(L);
@@ -494,8 +491,8 @@ TEST_CASE("The Cursor stats hold the ground under the cursor", "[faf][stats]") {
     // Over the sea: the cursor is on the water at 10; the ground is under it.
     osc::lua::update_cursor_stats(w.ui.raw(), {10.5f, 10.0f, 20.25f});
     osc::lua::update_cursor_stats(w.ui.raw(), {12.25f, 10.0f, 30.75f});
-    REQUIRE(run(w.ui, kRead).empty());
-    const std::string error = run(w.ui, R"(
+    REQUIRE(error_of(w.ui, kRead).empty());
+    const std::string error = error_of(w.ui, R"(
         if __cameras ~= 1 or __cursors ~= 1 then error('the tree grew') end
         if __cursor.Elevation ~= 1000 / 128 then error('Elevation ' .. tostring(__cursor.Elevation)) end
         if __cursor.Position ~= 'x=12.25,y=10.00,z=30.75' then error(tostring(__cursor.Position)) end
@@ -586,7 +583,7 @@ TEST_CASE("An attack vector's scorer may query categories and set up new vectors
             'HighestValue', categories.ALLUNITS, '/scorer.lua', 'Score')
         assert(v and v.px == 100, v and v.px or 'nil')
     )";
-    const std::string error = run(w.sim_lua, code.c_str());
+    const std::string error = error_of(w.sim_lua, code);
     INFO(scorer << ": " << error);
     CHECK(error.empty());
 }
@@ -634,7 +631,7 @@ TEST_CASE("Attack vectors mark every cell a unit is in, its edges included",
     unit->add_category("MOBILE");
     unit->set_position({x, 0, z});
     w.sim.entity_registry().register_entity(std::move(unit));
-    REQUIRE(run(w.sim_lua, "moho.aibrain_methods.SetUpAttackVectorsToArmy(brain)").empty());
+    REQUIRE(error_of(w.sim_lua, "moho.aibrain_methods.SetUpAttackVectorsToArmy(brain)").empty());
 
     const auto marked = [&cells](int col, int row) {
         return std::find(cells.begin(), cells.end(), std::pair{col, row}) != cells.end();
@@ -703,21 +700,21 @@ TEST_CASE("The UI's GetUnitById finds a player's own units, and any unit for an 
     lua_setglobal(w.ui.raw(), "own");
 
     set_focus(0);
-    CHECK(run(w.ui, "assert(GetUnitById(own).Army == 1)").empty());
-    CHECK(run(w.ui, "assert(GetUnitById(1048576) == nil, 'army 2 found')").empty());
-    CHECK(run(w.ui, "assert(GetUnitById('1048576') == nil, 'army 2 found')").empty());
+    CHECK(error_of(w.ui, "assert(GetUnitById(own).Army == 1)").empty());
+    CHECK(error_of(w.ui, "assert(GetUnitById(1048576) == nil, 'army 2 found')").empty());
+    CHECK(error_of(w.ui, "assert(GetUnitById('1048576') == nil, 'army 2 found')").empty());
 
     set_focus(1);
-    CHECK(run(w.ui, "assert(GetUnitById(1048576).Army == 2)").empty());
-    CHECK(run(w.ui, "assert(GetUnitById(own) == nil, 'army 1 found')").empty());
+    CHECK(error_of(w.ui, "assert(GetUnitById(1048576).Army == 2)").empty());
+    CHECK(error_of(w.ui, "assert(GetUnitById(own) == nil, 'army 1 found')").empty());
 
     w.sim.army_at(0)->set_alliance(1, osc::sim::Alliance::Ally);
     w.sim.army_at(1)->set_alliance(0, osc::sim::Alliance::Ally);
-    CHECK(run(w.ui, "assert(GetUnitById(own) == nil, 'an ally found')").empty());
+    CHECK(error_of(w.ui, "assert(GetUnitById(own) == nil, 'an ally found')").empty());
 
     set_focus(-1);
-    CHECK(run(w.ui, "assert(GetUnitById(own).Army == 1)").empty());
-    CHECK(run(w.ui, "assert(GetUnitById(1048576).Army == 2)").empty());
+    CHECK(error_of(w.ui, "assert(GetUnitById(own).Army == 1)").empty());
+    CHECK(error_of(w.ui, "assert(GetUnitById(1048576).Army == 2)").empty());
 }
 
 TEST_CASE("The UI's GetUnitById reads its id as Moho's does", "[ui][units]") {
@@ -737,14 +734,15 @@ TEST_CASE("The UI's GetUnitById reads its id as Moho's does", "[ui][units]") {
     lua_pushnumber(L, 1);
     lua_rawset(L, LUA_REGISTRYINDEX);
 
-    CHECK(run(w.ui, "assert(GetUnitById('1048576').Army == 2)").empty());
-    CHECK(run(w.ui, "assert(GetUnitById(' 1048576 units').Army == 2)").empty());
-    CHECK(run(w.ui, "assert(GetUnitById('4296015872') == nil, 'the id wrapped')").empty());
-    CHECK(run(w.ui, "assert(GetUnitById(thing) == nil, 'not a unit')").empty());
+    CHECK(error_of(w.ui, "assert(GetUnitById('1048576').Army == 2)").empty());
+    CHECK(error_of(w.ui, "assert(GetUnitById(' 1048576 units').Army == 2)").empty());
+    CHECK(error_of(w.ui, "assert(GetUnitById('4296015872') == nil, 'the id wrapped')").empty());
+    CHECK(error_of(w.ui, "assert(GetUnitById(thing) == nil, 'not a unit')").empty());
 
-    CHECK(run(w.ui, "GetUnitById()").ends_with("GetUnitById(id)\n  expected 1 args, but got 0"));
-    CHECK(run(w.ui, "GetUnitById(1048576, 1)")
+    CHECK(
+        error_of(w.ui, "GetUnitById()").ends_with("GetUnitById(id)\n  expected 1 args, but got 0"));
+    CHECK(error_of(w.ui, "GetUnitById(1048576, 1)")
               .ends_with("GetUnitById(id)\n  expected 1 args, but got 2"));
-    CHECK(run(w.ui, "GetUnitById({})").ends_with("attempt to use as string a table value"));
-    CHECK(run(w.ui, "GetUnitById(nil)").ends_with("attempt to use as string a nil value"));
+    CHECK(error_of(w.ui, "GetUnitById({})").ends_with("attempt to use as string a table value"));
+    CHECK(error_of(w.ui, "GetUnitById(nil)").ends_with("attempt to use as string a nil value"));
 }

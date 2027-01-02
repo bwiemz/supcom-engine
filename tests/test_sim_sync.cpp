@@ -4,6 +4,7 @@
 #include "lua/sim_sync.hpp"
 #include "sim/lua_sim.hpp"
 #include "sim/sim_state.hpp"
+#include "support/lua.hpp"
 
 extern "C" {
 #include <lua.h>
@@ -14,16 +15,9 @@ extern "C" {
 #include <vector>
 
 using osc::lua::LuaState;
+using osc::test::global_number;
 
 namespace {
-
-double global_number(lua_State* L, const char* name) {
-    lua_pushstring(L, name);
-    lua_rawget(L, LUA_GLOBALSINDEX);
-    double v = lua_isnumber(L, -1) ? lua_tonumber(L, -1) : -999.0;
-    lua_pop(L, 1);
-    return v;
-}
 
 bool run(LuaState& state, const char* code) {
     auto r = state.do_string(code);
@@ -72,7 +66,7 @@ TEST_CASE("copy_lua_value deep-copies plain data between states", "[lua][sync]")
     for (const char* name : {"ok_num", "ok_str", "ok_flag", "ok_list", "ok_shared",
                              "ok_fn", "ok_bool_key", "ok_cycle"}) {
         INFO(name);
-        CHECK(global_number(T, name) == 1.0);
+        CHECK(global_number(T, name, -999.0) == 1.0);
     }
 }
 
@@ -113,13 +107,13 @@ TEST_CASE("A delivered beat carries Sync to the user state, then resets it", "[l
     osc::lua::SyncQueue sync;
     sync.deliver(sim.raw(), U);
 
-    CHECK(global_number(U, "seen_score") == 250.0);
+    CHECK(global_number(U, "seen_score", -999.0) == 250.0);
     run(ui, "tag_ok = (seen_tag == 'beat1' and prev_tag == 'before') and 1 or 0");
-    CHECK(global_number(U, "tag_ok") == 1.0);
-    CHECK(global_number(U, "seen_focus_new") == -1.0);
-    CHECK(global_number(U, "seen_focus_old") == 1.0);
-    CHECK(global_number(sim.raw(), "noted_new") == -1.0);
-    CHECK(global_number(sim.raw(), "noted_old") == 1.0);
+    CHECK(global_number(U, "tag_ok", -999.0) == 1.0);
+    CHECK(global_number(U, "seen_focus_new", -999.0) == -1.0);
+    CHECK(global_number(U, "seen_focus_old", -999.0) == 1.0);
+    CHECK(global_number(sim.raw(), "noted_new", -999.0) == -1.0);
+    CHECK(global_number(sim.raw(), "noted_old", -999.0) == 1.0);
 
     // Both states now agree on the focus; the request is consumed.
     lua_pushstring(sim.raw(), "__osc_focus_army");
@@ -133,9 +127,9 @@ TEST_CASE("A delivered beat carries Sync to the user state, then resets it", "[l
 
     // The sim's table was reset: the next beat carries nothing old.
     sync.deliver(sim.raw(), U);
-    CHECK(global_number(U, "seen_score") == 0.0);
+    CHECK(global_number(U, "seen_score", -999.0) == 0.0);
     run(ui, "cleared = (Sync.Tag == nil and Sync.FocusArmyChanged == nil) and 1 or 0");
-    CHECK(global_number(U, "cleared") == 1.0);
+    CHECK(global_number(U, "cleared", -999.0) == 1.0);
 }
 
 TEST_CASE("Threaded Sync queues each beat without touching UI focus until delivery",
@@ -165,10 +159,10 @@ TEST_CASE("Threaded Sync queues each beat without touching UI focus until delive
     REQUIRE(sync.pending());
     sync.deliver(sim.raw(), ui.raw());
     CHECK(osc::lua::focus_army(ui.raw()) == 2);
-    CHECK(global_number(ui.raw(), "seen") == 1);
+    CHECK(global_number(ui.raw(), "seen", -999.0) == 1);
     sync.deliver(sim.raw(), ui.raw());
     CHECK(osc::lua::focus_army(ui.raw()) == -1);
-    CHECK(global_number(ui.raw(), "seen") == 2);
+    CHECK(global_number(ui.raw(), "seen", -999.0) == 2);
     CHECK_FALSE(sync.pending());
 }
 
@@ -192,8 +186,8 @@ TEST_CASE("A threaded replay's first focus request uses the UI observer as its o
         std::thread worker([&] { sync.queue(sim.raw(), nullptr); });
         worker.join();
         CHECK(osc::lua::focus_army(ui.raw()) == -1);
-        CHECK(global_number(sim.raw(), "noted_old") == -1);
-        CHECK(global_number(sim.raw(), "noted_new") == army + 1);
+        CHECK(global_number(sim.raw(), "noted_old", -999.0) == -1);
+        CHECK(global_number(sim.raw(), "noted_new", -999.0) == army + 1);
         sync.deliver(sim.raw(), ui.raw());
         CHECK(osc::lua::focus_army(ui.raw()) == army);
     }
@@ -210,7 +204,7 @@ TEST_CASE("A beat's Sync is the table as its beat left it", "[lua][sync]") {
     run(sim, "kept.Tag = 'later'");
     sync.deliver(sim.raw(), ui.raw());
     run(ui, "as_queued = seen == 'beat1' and 1 or 0");
-    CHECK(global_number(ui.raw(), "as_queued") == 1.0);
+    CHECK(global_number(ui.raw(), "as_queued", -999.0) == 1.0);
 }
 
 TEST_CASE("The UI's selection reaches the sim at a beat's Sync, threaded or not",
@@ -316,7 +310,7 @@ TEST_CASE("SyncQueue flat arena round-trips DAGs, cycles, NUL strings, precision
     sync.deliver(sim.raw(), ui.raw());
 
     CHECK(osc::lua::focus_army(ui.raw()) == 2); // Lua 3 -> 0-based 2
-    CHECK(global_number(ui.raw(), "beats") == 1.0);
+    CHECK(global_number(ui.raw(), "beats", -999.0) == 1.0);
     run(ui, R"(
         ok_arr = (Sync.arr[1] == 10 and Sync.arr[4] == 40 and table.getn(Sync.arr) == 4) and 1 or 0
         ok_sparse = (Sync.sparse[1000000] == 'far' and Sync.sparse[-5] == 'neg' and
@@ -353,7 +347,7 @@ TEST_CASE("SyncQueue flat arena round-trips DAGs, cycles, NUL strings, precision
     for (const char* name : {"ok_arr", "ok_sparse", "ok_bools", "ok_dbl", "ok_nul", "ok_dropped",
                              "ok_dag", "ok_dag_alias", "ok_cycle", "ok_depth"}) {
         INFO(name);
-        CHECK(global_number(ui.raw(), name) == 1.0);
+        CHECK(global_number(ui.raw(), name, -999.0) == 1.0);
     }
 
     // Beat 2 & 3: pooled SyncPacket reuse carries no stale data or stale FocusArmyChanged.
@@ -363,5 +357,5 @@ TEST_CASE("SyncQueue flat arena round-trips DAGs, cycles, NUL strings, precision
     CHECK(osc::lua::focus_army(ui.raw()) == 2); // unchanged
     run(ui, "ok_reuse = (Sync.tag == 'beat2' and Sync.arr == nil and Sync.a == nil and "
             "Sync.FocusArmyChanged == nil) and 1 or 0");
-    CHECK(global_number(ui.raw(), "ok_reuse") == 1.0);
+    CHECK(global_number(ui.raw(), "ok_reuse", -999.0) == 1.0);
 }

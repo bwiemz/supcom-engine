@@ -3,6 +3,8 @@
 
 #include "map/heightmap.hpp"
 #include "renderer/camera.hpp"
+#include "support/ids.hpp"
+#include "support/terrain.hpp"
 
 #include <cmath>
 #include <map>
@@ -11,6 +13,8 @@
 using namespace osc;
 using namespace osc::renderer;
 using Catch::Matchers::WithinAbs;
+using osc::test::eid;
+using osc::test::flat_heightmap;
 
 namespace {
 
@@ -18,11 +22,6 @@ constexpr f32 kW = 1024.0f;
 constexpr f32 kH = 768.0f;
 constexpr f32 kGround = 10.0f;
 constexpr f32 kPi = Camera::kPi;
-
-map::Heightmap flat() {
-    return {256, 256, 1.0f / 128.0f,
-            std::vector<u16>(257 * 257, static_cast<u16>(kGround * 128.0f))};
-}
 
 /// A camera over the flat map, at a zoom of 100 over (128, 128), its clock
 /// at 0.
@@ -43,14 +42,10 @@ f32 eased(f32 t) {
     return t * t * (3.0f - 2.0f * t);
 }
 
-sim::EntityId ent(u32 moho) {
-    return sim::EntityId::of(moho, 1);
-}
-
 } // namespace
 
 TEST_CASE("A timed TargetManual eases there and signals (M217g)", "[camera][moves]") {
-    const map::Heightmap ground = flat();
+    const map::Heightmap ground = flat_heightmap(kGround);
     Camera cam = camera_over(ground);
     const f32 zoom0 = cam.zoom();
     const f32 pitch0 = cam.pitch();
@@ -94,7 +89,7 @@ TEST_CASE("A timed TargetManual eases there and signals (M217g)", "[camera][move
 }
 
 TEST_CASE("Chained moves across +-pi turn the short way (M217g)", "[camera][moves]") {
-    const map::Heightmap ground = flat();
+    const map::Heightmap ground = flat_heightmap(kGround);
     Camera cam = camera_over(ground);
     // From pi to -pi + 0.2: unwrapped past pi, it ends at pi + 0.2
     cam.target_manual(128.0f, kGround, 128.0f, -kPi + 0.2f, 1.0f, 60.0f, 1.0f);
@@ -113,7 +108,7 @@ TEST_CASE("Chained moves across +-pi turn the short way (M217g)", "[camera][move
 }
 
 TEST_CASE("Without ease-in-out a move is a straight line (M217g)", "[camera][moves]") {
-    const map::Heightmap ground = flat();
+    const map::Heightmap ground = flat_heightmap(kGround);
     Camera cam = camera_over(ground);
     const f32 zoom0 = cam.zoom();
     cam.set_ease_in_out(false);
@@ -142,7 +137,7 @@ TEST_CASE("Without ease-in-out a move is a straight line (M217g)", "[camera][mov
 }
 
 TEST_CASE("SetAccMode shapes a move's progress (M217g)", "[camera][moves]") {
-    const map::Heightmap ground = flat();
+    const map::Heightmap ground = flat_heightmap(kGround);
     CHECK_FALSE(Camera().set_acc_mode("Bouncy"));
     for (const auto& [name, shaped] : std::vector<std::pair<const char*, f32>>{
              {"LINEAR", 0.25f},
@@ -170,7 +165,7 @@ TEST_CASE("SetAccMode shapes a move's progress (M217g)", "[camera][moves]") {
 }
 
 TEST_CASE("On the game clock a move runs on game time (M217g)", "[camera][moves]") {
-    const map::Heightmap ground = flat();
+    const map::Heightmap ground = flat_heightmap(kGround);
     Camera cam = camera_over(ground);
     cam.use_game_clock(true);
     cam.set_clocks(5.0, 2.0);
@@ -197,7 +192,7 @@ TEST_CASE("On the game clock a move runs on game time (M217g)", "[camera][moves]
 }
 
 TEST_CASE("TargetBox frames a box's centre at its wider side (M217g)", "[camera][moves]") {
-    const map::Heightmap ground = flat();
+    const map::Heightmap ground = flat_heightmap(kGround);
     Camera cam = camera_over(ground);
     cam.target_box({60.0f, kGround, 100.0f}, {140.0f, kGround, 130.0f}, 0.0f);
     CHECK(cam.target_type() == CameraTarget::Box);
@@ -224,42 +219,42 @@ TEST_CASE("TargetBox frames a box's centre at its wider side (M217g)", "[camera]
 }
 
 TEST_CASE("A tracked entity is followed, and let go when gone (M217g)", "[camera][moves]") {
-    const map::Heightmap ground = flat();
+    const map::Heightmap ground = flat_heightmap(kGround);
     Camera cam = camera_over(ground);
     std::map<sim::EntityId, CameraEntityPose> world;
-    world[ent(7)].pos = {90.0f, kGround, 90.0f};
-    world[ent(8)].pos = {150.0f, kGround, 150.0f};
+    world[eid(7)].pos = {90.0f, kGround, 90.0f};
+    world[eid(8)].pos = {150.0f, kGround, 150.0f};
     cam.set_entity_lookup([&](sim::EntityId id, CameraEntityPose& out) {
         const auto it = world.find(id);
         if (it == world.end()) return false;
         out = it->second;
         return true;
     });
-    cam.target_entities({ent(7), ent(8)}, true, 50.0f, 0.0f);
+    cam.target_entities({eid(7), eid(8)}, true, 50.0f, 0.0f);
     CHECK(cam.target_type() == CameraTarget::Entity);
-    CHECK(cam.target_entity() == ent(7)); // GetTargetEntity (UI_TrackUnit asks it)
+    CHECK(cam.target_entity() == eid(7)); // GetTargetEntity (UI_TrackUnit asks it)
     CHECK_THAT(cam.requested_zoom(), WithinAbs(50.0, 1e-5));
     cam.frame(1.0 / 60.0);
     CHECK_THAT(cam.target_x(), WithinAbs(90.0, 1e-3));
-    world[ent(7)].pos = {100.0f, kGround, 95.0f};
+    world[eid(7)].pos = {100.0f, kGround, 95.0f};
     cam.frame(1.0 / 60.0);
     CHECK_THAT(cam.target_x(), WithinAbs(100.0, 1e-3));
     CHECK_THAT(cam.target_z(), WithinAbs(95.0, 1e-3));
     // Gone: a place; next frame, the next in the list
-    world.erase(ent(7));
+    world.erase(eid(7));
     cam.frame(1.0 / 60.0);
     CHECK(cam.target_type() == CameraTarget::Location);
     cam.frame(1.0 / 60.0);
     CHECK(cam.target_type() == CameraTarget::Entity);
     cam.frame(1.0 / 60.0);
     CHECK_THAT(cam.target_x(), WithinAbs(150.0, 1e-3));
-    CHECK(cam.target_entity() == ent(8));
+    CHECK(cam.target_entity() == eid(8));
     // With the next gone too, on to the one after it, not past it
-    world[ent(7)].pos = {90.0f, kGround, 90.0f};
-    world[ent(9)].pos = {170.0f, kGround, 60.0f};
-    world[ent(10)].pos = {60.0f, kGround, 170.0f};
-    cam.target_entities({ent(7), ent(12), ent(9), ent(10)}, true, 50.0f, 0.0f); // 12: never there
-    world.erase(ent(7));
+    world[eid(7)].pos = {90.0f, kGround, 90.0f};
+    world[eid(9)].pos = {170.0f, kGround, 60.0f};
+    world[eid(10)].pos = {60.0f, kGround, 170.0f};
+    cam.target_entities({eid(7), eid(12), eid(9), eid(10)}, true, 50.0f, 0.0f); // 12: never there
+    world.erase(eid(7));
     for (int i = 0; i < 3; ++i) cam.frame(1.0 / 60.0);
     CHECK(cam.target_type() == CameraTarget::Entity);
     CHECK_THAT(cam.target_x(), WithinAbs(170.0, 1e-3));
@@ -271,7 +266,7 @@ TEST_CASE("A tracked entity is followed, and let go when gone (M217g)", "[camera
         out = it->second;
         return true;
     });
-    once.target_entities({ent(8)}, false, 50.0f, 0.0f);
+    once.target_entities({eid(8)}, false, 50.0f, 0.0f);
     CHECK(once.target_type() == CameraTarget::Location);
     CHECK_THAT(once.target_x(), WithinAbs(150.0, 1e-3));
     CHECK_FALSE(once.target_entity()); // followed by none
@@ -280,11 +275,11 @@ TEST_CASE("A tracked entity is followed, and let go when gone (M217g)", "[camera
 }
 
 TEST_CASE("The camera tells its tracking as it starts and stops following", "[camera][moves]") {
-    const map::Heightmap ground = flat();
+    const map::Heightmap ground = flat_heightmap(kGround);
     Camera cam = camera_over(ground);
     std::map<sim::EntityId, CameraEntityPose> world;
-    world[ent(7)].pos = {90.0f, kGround, 90.0f};
-    world[ent(8)].pos = {150.0f, kGround, 150.0f};
+    world[eid(7)].pos = {90.0f, kGround, 90.0f};
+    world[eid(8)].pos = {150.0f, kGround, 150.0f};
     cam.set_entity_lookup([&](sim::EntityId id, CameraEntityPose& out) {
         const auto it = world.find(id);
         if (it == world.end()) {
@@ -296,11 +291,11 @@ TEST_CASE("The camera tells its tracking as it starts and stops following", "[ca
     std::vector<bool> told;
     cam.set_tracking_listener([&](bool tracking) { told.push_back(tracking); });
 
-    cam.target_entities({ent(7)}, false, 50.0f, 0.0f);
+    cam.target_entities({eid(7)}, false, 50.0f, 0.0f);
     cam.target_nothing();
     CHECK(told.empty());
 
-    cam.target_entities({ent(7)}, true, 50.0f, 0.0f);
+    cam.target_entities({eid(7)}, true, 50.0f, 0.0f);
     CHECK(told == std::vector<bool>{true});
     cam.target_nothing();
     CHECK(told == std::vector<bool>{true, false});
@@ -308,24 +303,24 @@ TEST_CASE("The camera tells its tracking as it starts and stops following", "[ca
     CHECK(told == std::vector<bool>{true, false});
 
     told.clear();
-    cam.target_entities({ent(7)}, true, 50.0f, 0.0f);
+    cam.target_entities({eid(7)}, true, 50.0f, 0.0f);
     cam.target_box({0.0f, 0.0f, 0.0f}, {10.0f, 0.0f, 10.0f}, 0.0f);
-    cam.target_entities({ent(7)}, true, 50.0f, 0.0f);
+    cam.target_entities({eid(7)}, true, 50.0f, 0.0f);
     cam.target_manual(10.0f, kGround, 10.0f, 0.0f, 1.0f, 60.0f);
-    cam.target_entities({ent(7)}, true, 50.0f, 0.0f);
-    cam.target_entities({ent(7)}, false, 50.0f, 0.0f);
+    cam.target_entities({eid(7)}, true, 50.0f, 0.0f);
+    cam.target_entities({eid(7)}, false, 50.0f, 0.0f);
     CHECK(told == std::vector<bool>{true, false, true, false, true, false});
 
     told.clear();
-    cam.target_entities({ent(7)}, true, 50.0f, 0.0f);
-    world.erase(ent(7));
+    cam.target_entities({eid(7)}, true, 50.0f, 0.0f);
+    world.erase(eid(7));
     cam.frame(1.0 / 60.0);
     CHECK(told == std::vector<bool>{true, false});
 
     told.clear();
-    world[ent(7)].pos = {90.0f, kGround, 90.0f};
-    cam.target_entities({ent(7), ent(8)}, true, 50.0f, 0.0f);
-    world.erase(ent(7));
+    world[eid(7)].pos = {90.0f, kGround, 90.0f};
+    cam.target_entities({eid(7), eid(8)}, true, 50.0f, 0.0f);
+    world.erase(eid(7));
     cam.frame(1.0 / 60.0);
     cam.frame(1.0 / 60.0);
     CHECK(told == std::vector<bool>{true, true});
@@ -334,7 +329,7 @@ TEST_CASE("The camera tells its tracking as it starts and stops following", "[ca
 TEST_CASE("A pan by the screen's edge, the arrow keys or the middle button lets go of the "
           "entities followed, outside a cinematic",
           "[camera][moves]") {
-    const map::Heightmap ground = flat();
+    const map::Heightmap ground = flat_heightmap(kGround);
     CameraEntityPose unit;
     unit.pos = {90.0f, kGround, 90.0f};
     CameraInput edge;
@@ -353,20 +348,20 @@ TEST_CASE("A pan by the screen's edge, the arrow keys or the middle button lets 
             });
             std::vector<bool> told;
             cam.set_tracking_listener([&](bool tracking) { told.push_back(tracking); });
-            cam.target_entities({ent(7)}, true, 50.0f, 0.0f);
+            cam.target_entities({eid(7)}, true, 50.0f, 0.0f);
             in.nis = nis;
             in.mouse_x = 500.0f;
             in.mouse_y = 400.0f;
             cam.apply(in, 0.0);
             if (in.middle) {
                 cam.apply(in, 0.0);
-                CHECK(cam.target_entity() == ent(7));
+                CHECK(cam.target_entity() == eid(7));
                 in.mouse_x = 532.0f;
                 cam.apply(in, 0.0);
             }
             cam.frame(1.0 / 60.0);
             if (nis) {
-                CHECK(cam.target_entity() == ent(7));
+                CHECK(cam.target_entity() == eid(7));
                 CHECK(told == std::vector<bool>{true});
                 CHECK_THAT(cam.target_x(), WithinAbs(90.0, 1e-3));
                 CHECK_THAT(cam.target_z(), WithinAbs(90.0, 1e-3));
@@ -381,20 +376,20 @@ TEST_CASE("A pan by the screen's edge, the arrow keys or the middle button lets 
 }
 
 TEST_CASE("The nose camera looks along its entity (M217g)", "[camera][moves]") {
-    const map::Heightmap ground = flat();
+    const map::Heightmap ground = flat_heightmap(kGround);
     Camera cam = camera_over(ground);
     CameraEntityPose plane;
     plane.pos = {120.0f, 40.0f, 110.0f};
     const f32 yaw = 0.7f; // about y
     plane.orient = {0.0f, std::sin(yaw * 0.5f), 0.0f, std::cos(yaw * 0.5f)};
     cam.set_entity_lookup([&](sim::EntityId id, CameraEntityPose& out) {
-        if (id != ent(3)) {
+        if (id != eid(3)) {
             return false;
         }
         out = plane;
         return true;
     });
-    cam.target_nose_cam({ent(3)}, 0.3f, 25.0f, 0.0f, 0.0f);
+    cam.target_nose_cam({eid(3)}, 0.3f, 25.0f, 0.0f, 0.0f);
     CHECK(cam.target_type() == CameraTarget::NoseCam);
     CHECK_THAT(cam.heading(), WithinAbs(yaw, 1e-4));
     CHECK_THAT(cam.pitch(), WithinAbs(0.3, 1e-3)); // its level pitch is 0, plus 0.3
@@ -407,7 +402,7 @@ TEST_CASE("The nose camera looks along its entity (M217g)", "[camera][moves]") {
 }
 
 TEST_CASE("Spin turns and zooms at its rates (M217g)", "[camera][moves]") {
-    const map::Heightmap ground = flat();
+    const map::Heightmap ground = flat_heightmap(kGround);
     Camera cam = camera_over(ground);
     const f32 zoom0 = cam.requested_zoom();
     cam.spin_rates(0.25f, 10.0f);
@@ -421,7 +416,7 @@ TEST_CASE("Spin turns and zooms at its rates (M217g)", "[camera][moves]") {
 
 TEST_CASE("RevertRotation makes the target a place, unless it follows one (M217g)",
           "[camera][moves]") {
-    const map::Heightmap ground = flat();
+    const map::Heightmap ground = flat_heightmap(kGround);
     Camera cam = camera_over(ground);
     cam.target_box({100.0f, kGround, 100.0f}, {140.0f, kGround, 140.0f}, 0.0f);
     cam.spin(10.0f, 0.0f);
@@ -434,7 +429,7 @@ TEST_CASE("RevertRotation makes the target a place, unless it follows one (M217g
         out = pose;
         return true;
     });
-    cam.target_entities({ent(3)}, true, 60.0f, 0.0f);
+    cam.target_entities({eid(3)}, true, 60.0f, 0.0f);
     cam.spin(10.0f, 0.0f);
     REQUIRE(cam.rotated());
     cam.revert_rotation();
@@ -444,35 +439,35 @@ TEST_CASE("RevertRotation makes the target a place, unless it follows one (M217g
 TEST_CASE("A camera following a launcher goes on to its shot, and back after the timeout",
           "[camera][moves]") {
     // Moho's CameraImpl::CameraFollow, then UpdateTargets' countdown
-    const map::Heightmap ground = flat();
+    const map::Heightmap ground = flat_heightmap(kGround);
     Camera cam = camera_over(ground);
     std::map<sim::EntityId, CameraEntityPose> world;
-    world[ent(7)].pos = {90.0f, kGround, 90.0f};
-    world[ent(8)].pos = {150.0f, kGround, 150.0f};
-    world[ent(20)].pos = {100.0f, kGround, 100.0f};
+    world[eid(7)].pos = {90.0f, kGround, 90.0f};
+    world[eid(8)].pos = {150.0f, kGround, 150.0f};
+    world[eid(20)].pos = {100.0f, kGround, 100.0f};
     cam.set_entity_lookup([&](sim::EntityId id, CameraEntityPose& out) {
         const auto it = world.find(id);
         if (it == world.end()) return false;
         out = it->second;
         return true;
     });
-    cam.target_entities({ent(7)}, true, 50.0f, 0.0f);
-    cam.camera_follow(ent(8), ent(20), 2.0f);
-    CHECK(cam.target_entity() == ent(7));
+    cam.target_entities({eid(7)}, true, 50.0f, 0.0f);
+    cam.camera_follow(eid(8), eid(20), 2.0f);
+    CHECK(cam.target_entity() == eid(7));
 
-    cam.camera_follow(ent(7), ent(20), 2.0f);
-    CHECK(cam.target_entity() == ent(20));
-    world[ent(20)].pos = {120.0f, kGround, 110.0f};
+    cam.camera_follow(eid(7), eid(20), 2.0f);
+    CHECK(cam.target_entity() == eid(20));
+    world[eid(20)].pos = {120.0f, kGround, 110.0f};
     cam.frame(0.5);
     CHECK_THAT(cam.target_x(), WithinAbs(120.0, 1e-3));
 
-    world.erase(ent(20));
+    world.erase(eid(20));
     cam.frame(0.5);
     CHECK(cam.target_type() == CameraTarget::Location);
     cam.frame(1.0);
     CHECK(cam.target_type() == CameraTarget::Location);
     cam.frame(1.0);
-    CHECK(cam.target_entity() == ent(7));
+    CHECK(cam.target_entity() == eid(7));
     cam.frame(0.5);
     CHECK_THAT(cam.target_x(), WithinAbs(90.0, 1e-3));
 }

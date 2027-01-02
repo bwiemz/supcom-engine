@@ -20,6 +20,8 @@
 #include "sim/state_io.hpp"
 #include "sim/unit.hpp"
 #include "sim/unit_command.hpp"
+#include "support/lua_guard.hpp"
+#include "support/orders.hpp"
 #include "support/tick_until.hpp"
 
 extern "C" {
@@ -41,14 +43,11 @@ using osc::sim::LoopbackTransport;
 using osc::sim::SimState;
 using osc::sim::Unit;
 using osc::sim::UnitCommand;
+using osc::test::LuaGuard;
+using osc::test::move_to;
 using osc::test::tick_until;
 
 namespace {
-
-struct LuaGuard {
-    lua_State* L = lua_open();
-    ~LuaGuard() { lua_close(L); }
-};
 
 EntityId spawn_mover(SimState& sim, osc::f32 speed) {
     auto u = std::make_unique<Unit>();
@@ -56,13 +55,6 @@ EntityId spawn_mover(SimState& sim, osc::f32 speed) {
     u->set_max_speed(speed);
     u->set_position({0.0f, 0.0f, 0.0f});
     return sim.entity_registry().register_entity(std::move(u));
-}
-
-UnitCommand move_to(osc::f32 x, osc::f32 z) {
-    UnitCommand c;
-    c.type = CommandType::Move;
-    c.target_pos = {x, 0.0f, z};
-    return c;
 }
 
 } // namespace

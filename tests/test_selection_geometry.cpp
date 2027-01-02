@@ -5,6 +5,7 @@
 #include "renderer/selection_renderer.hpp"
 #include "sim/manipulator.hpp"
 #include "sim/unit.hpp"
+#include "support/ids.hpp"
 
 #include <string>
 #include <vector>
@@ -13,6 +14,7 @@ using osc::renderer::bracket_quads;
 using osc::renderer::inside_ground_quad;
 using osc::renderer::SelectionBox;
 using osc::sim::Vector3;
+using osc::test::eid;
 
 TEST_CASE("A selection box's bracket tiles are centred on its corners, along the unit",
           "[selection]") {
@@ -92,7 +94,6 @@ TEST_CASE("A bracket tile is its box's longer half times its thickness, a few pi
 TEST_CASE("A drag box keeps the units of the highest selection priority", "[selection]") {
     using osc::renderer::highest_selection_priority;
     using Ids = std::vector<osc::sim::EntityId>;
-    const auto eid = [](osc::u32 n) { return osc::sim::EntityId::of(n, 1); };
     CHECK(highest_selection_priority({{eid(1), 3}, {eid(2), 1}, {eid(3), 5}}) == Ids{eid(2)});
     CHECK(highest_selection_priority({{eid(1), 3}, {eid(3), 5}, {eid(4), 3}}) ==
           Ids{eid(1), eid(4)});

@@ -19,6 +19,7 @@
 #include "sim/sim_callback_queue.hpp"
 #include "sim/sim_state.hpp"
 #include "sim/unit.hpp"
+#include "support/lua.hpp"
 #include "ui/console.hpp"
 #include "ui/ui_control.hpp"
 
@@ -34,13 +35,9 @@ extern "C" {
 #include <lua.h>
 }
 
-namespace {
+using osc::test::error_of;
 
-/// Run `code` in `lua`, answering its error (empty if none)
-std::string run(osc::lua::LuaState& lua, const char* code) {
-    auto r = lua.do_string(code);
-    return r.ok() ? std::string() : r.error().message;
-}
+namespace {
 
 /// A sim, its state's bindings, and a UI state bound to it in a session
 struct StatsWorld {
@@ -82,34 +79,34 @@ TEST_CASE("ExecLuaInSim sends its call through the command stream; the sim runs 
           "[stats][cheat]") {
     StatsWorld w;
     // Without a session nothing goes
-    REQUIRE(run(w.ui, "ExecLuaInSim('Probe', {x = 5})").empty());
+    REQUIRE(error_of(w.ui, "ExecLuaInSim('Probe', {x = 5})").empty());
     CHECK(w.queue.empty());
     w.start_session();
-    CHECK(run(w.ui, "ExecLuaInSim('Probe')").find("expected 2 args, but got 1") !=
+    CHECK(error_of(w.ui, "ExecLuaInSim('Probe')").find("expected 2 args, but got 1") !=
           std::string::npos);
-    CHECK(run(w.ui, "ExecLuaInSim({}, 1)").find("string expected") != std::string::npos);
+    CHECK(error_of(w.ui, "ExecLuaInSim({}, 1)").find("string expected") != std::string::npos);
     CHECK(w.queue.empty());
 
-    REQUIRE(run(w.ui, "ExecLuaInSim('Probe', {x = 5})").empty());
-    REQUIRE(run(w.ui, "ExecLuaInSim('Broken', 1)").empty());
-    REQUIRE(run(w.ui, "ExecLuaInSim('NoSuchFunction', nil)").empty());
+    REQUIRE(error_of(w.ui, "ExecLuaInSim('Probe', {x = 5})").empty());
+    REQUIRE(error_of(w.ui, "ExecLuaInSim('Broken', 1)").empty());
+    REQUIRE(error_of(w.ui, "ExecLuaInSim('NoSuchFunction', nil)").empty());
     const auto sent = w.queue.drain();
     REQUIRE(sent.size() == 3);
     CHECK(sent[0].func_name == osc::sim::kExecLuaInSimCallback);
     CHECK(std::get<std::string>(sent[0].args.at("Func")) == "Probe");
     REQUIRE(sent[0].lua_args);
 
-    REQUIRE(run(w.sim_lua, "probed = nil "
-                           "function Probe(a) probed = a.x end "
-                           "function Broken(a) error('broken') end")
+    REQUIRE(error_of(w.sim_lua, "probed = nil "
+                                "function Probe(a) probed = a.x end "
+                                "function Broken(a) error('broken') end")
                 .empty());
     // Cheats off: nothing runs
     w.sim.run_sim_callback(sent[0]);
-    CHECK(run(w.sim_lua, "assert(probed == nil)").empty());
+    CHECK(error_of(w.sim_lua, "assert(probed == nil)").empty());
     // On: it runs; an error, or no such function, is logged
     w.sim.set_cheats_enabled(true);
     for (const auto& cb : sent) w.sim.run_sim_callback(cb);
-    CHECK(run(w.sim_lua, "assert(probed == 5)").empty());
+    CHECK(error_of(w.sim_lua, "assert(probed == 5)").empty());
 
     // Never Lua's loaders, by name or another: dofile would run a file from
     // this machine's disk for another player's command
@@ -119,7 +116,7 @@ TEST_CASE("ExecLuaInSim sends its call through the command stream; the sim runs 
         std::ofstream out(file);
         out << "loaded = true\n";
     }
-    REQUIRE(run(w.sim_lua, "loaded = nil load_it = dofile").empty());
+    REQUIRE(error_of(w.sim_lua, "loaded = nil load_it = dofile").empty());
     for (const char* loader : {"dofile", "load_it"}) {
         osc::sim::SimCallbackEntry cb = sent[0];
         cb.args["Func"] = std::string(loader);
@@ -128,16 +125,15 @@ TEST_CASE("ExecLuaInSim sends its call through the command stream; the sim runs 
         lua_pop(w.sim_lua.raw(), 1);
         w.sim.run_sim_callback(cb);
     }
-    CHECK(run(w.sim_lua, "assert(loaded == nil)").empty());
+    CHECK(error_of(w.sim_lua, "assert(loaded == nil)").empty());
     // (The file itself loads)
-    CHECK(run(w.sim_lua, ("load_it('" + file.generic_string() + "') assert(loaded)").c_str())
-              .empty());
+    CHECK(error_of(w.sim_lua, "load_it('" + file.generic_string() + "') assert(loaded)").empty());
     std::filesystem::remove(file);
 
     // A script's SimCallback may not send the engine's own; one of its own goes
-    REQUIRE(run(w.ui, "SimCallback({Func = '__osc_ExecLuaInSim', Args = {}})").empty());
+    REQUIRE(error_of(w.ui, "SimCallback({Func = '__osc_ExecLuaInSim', Args = {}})").empty());
     CHECK(w.queue.empty());
-    REQUIRE(run(w.ui, "SimCallback({Func = 'Probe', Args = {x = 1}})").empty());
+    REQUIRE(error_of(w.ui, "SimCallback({Func = 'Probe', Args = {x = 1}})").empty());
     CHECK(w.queue.drain().size() == 1);
 }
 
@@ -145,11 +141,11 @@ TEST_CASE("SetArmyStatsSyncArmy puts the army's stats in each beat's Sync", "[st
     StatsWorld w;
     lua_State* sim_L = w.sim_lua.raw();
     CHECK(w.sim.sync_army() == -1);
-    CHECK(run(w.sim_lua, "SetArmyStatsSyncArmy()").find("expected 1 args, but got 0") !=
+    CHECK(error_of(w.sim_lua, "SetArmyStatsSyncArmy()").find("expected 1 args, but got 0") !=
           std::string::npos);
-    CHECK(run(w.sim_lua, "SetArmyStatsSyncArmy('1')").find("integer expected") !=
+    CHECK(error_of(w.sim_lua, "SetArmyStatsSyncArmy('1')").find("integer expected") !=
           std::string::npos);
-    REQUIRE(run(w.sim_lua, "SetArmyStatsSyncArmy(1)").empty());
+    REQUIRE(error_of(w.sim_lua, "SetArmyStatsSyncArmy(1)").empty());
     CHECK(w.sim.sync_army() == 1);
 
     osc::sim::ArmyBrain* brain = w.sim.get_army(1);
@@ -158,12 +154,12 @@ TEST_CASE("SetArmyStatsSyncArmy puts the army's stats in each beat's Sync", "[st
     brain->set_stat("Economy_TotalProduced_Mass", 120.5);
     brain->record_enemy_killed("uel0101", 52, 260, false);
     w.sim.get_army(0)->set_stat("Units_Active", 9);
-    REQUIRE(run(w.sim_lua, "Sync = {} function ResetSyncTable() Sync = {} end").empty());
+    REQUIRE(error_of(w.sim_lua, "Sync = {} function ResetSyncTable() Sync = {} end").empty());
 
     osc::lua::SyncQueue sync;
     sync.queue(sim_L, nullptr);
     sync.deliver(sim_L, w.ui.raw());
-    const std::string error = run(w.ui, R"(
+    const std::string error = error_of(w.ui, R"(
         local stats = Sync.__ArmyStats
         assert(stats, 'no stats')
         assert(stats.Name == 'Root' and stats.Tick == 0, 'root')
@@ -182,17 +178,17 @@ TEST_CASE("SetArmyStatsSyncArmy puts the army's stats in each beat's Sync", "[st
     CHECK(error.empty());
 
     // None: the next beat's Sync has none
-    REQUIRE(run(w.sim_lua, "SetArmyStatsSyncArmy(-1)").empty());
+    REQUIRE(error_of(w.sim_lua, "SetArmyStatsSyncArmy(-1)").empty());
     sync.queue(sim_L, nullptr);
     sync.deliver(sim_L, w.ui.raw());
-    CHECK(run(w.ui, "assert(Sync.__ArmyStats == nil)").empty());
+    CHECK(error_of(w.ui, "assert(Sync.__ArmyStats == nil)").empty());
 }
 
 TEST_CASE("Sync.__ArmyStats is built directly on ui_L in both threaded and unqueued modes",
           "[stats][sync]") {
     StatsWorld w;
     lua_State* sim_L = w.sim_lua.raw();
-    REQUIRE(run(w.sim_lua, "SetArmyStatsSyncArmy(1)").empty());
+    REQUIRE(error_of(w.sim_lua, "SetArmyStatsSyncArmy(1)").empty());
 
     osc::sim::ArmyBrain* brain = w.sim.get_army(1);
     REQUIRE(brain);
@@ -201,7 +197,7 @@ TEST_CASE("Sync.__ArmyStats is built directly on ui_L in both threaded and unque
     brain->record_enemy_killed("uel0101", 52, 260, false);
 
     // Record whether sim_L ever saw Sync.__ArmyStats allocated before ResetSyncTable().
-    REQUIRE(run(w.sim_lua, R"(
+    REQUIRE(error_of(w.sim_lua, R"(
         sim_saw_stats = 0
         Sync = {}
         function ResetSyncTable()
@@ -215,7 +211,7 @@ TEST_CASE("Sync.__ArmyStats is built directly on ui_L in both threaded and unque
 
     const auto check_ui_stats = [&w](const char* mode) {
         INFO(mode);
-        const std::string err = run(w.ui, R"(
+        const std::string err = error_of(w.ui, R"(
             local stats = Sync.__ArmyStats
             assert(stats, 'missing __ArmyStats')
             assert(stats.Name == 'Root' and stats.Tick == 0, 'root/tick')
@@ -243,14 +239,14 @@ TEST_CASE("Sync.__ArmyStats is built directly on ui_L in both threaded and unque
     check_ui_stats("unqueued");
 
     // Neither mode should allocate Sync.__ArmyStats in sim_L!
-    CHECK(run(w.sim_lua, "assert(sim_saw_stats == 0)").empty());
+    CHECK(error_of(w.sim_lua, "assert(sim_saw_stats == 0)").empty());
 }
 
 TEST_CASE("ShowArmyStats shows the focus army's stats, or the army asked for", "[stats][console]") {
     StatsWorld w;
     osc::ui::Console console;
     osc::lua::register_session_console_commands(console);
-    REQUIRE(run(w.ui, R"(
+    REQUIRE(error_of(w.ui, R"(
         shown = {}
         modules = { ['/lua/debug/ArmyStats.lua'] = {
             Show = function(army, section) table.insert(shown, army .. ' ' .. section) end } }
@@ -259,14 +255,14 @@ TEST_CASE("ShowArmyStats shows the focus army's stats, or the army asked for", "
                 .empty());
     console.execute(w.ui.raw(), "ShowArmyStats");
     console.execute(w.ui.raw(), "ShowArmyStats 1 units");
-    CHECK(run(w.ui, "assert(table.getn(shown) == 2 and shown[1] == '0 all' and "
-                    "shown[2] == '1 units', tostring(shown[1]))")
+    CHECK(error_of(w.ui, "assert(table.getn(shown) == 2 and shown[1] == '0 all' and "
+                         "shown[2] == '1 units', tostring(shown[1]))")
               .empty());
 
     // An observer has none
     osc::lua::set_focus_army(nullptr, w.ui.raw(), -1);
     console.execute(w.ui.raw(), "ShowArmyStats");
-    CHECK(run(w.ui, "assert(table.getn(shown) == 2)").empty());
+    CHECK(error_of(w.ui, "assert(table.getn(shown) == 2)").empty());
 }
 
 namespace {
@@ -449,23 +445,23 @@ TEST_CASE("SubmitXMLArmyStats has the beat's sync build Moho's GameStats documen
     CHECK(well_formed(kGameStats));
     CHECK(lua_gettop(sim_L) == 0);
 
-    CHECK(run(w.sim_lua, "SubmitXMLArmyStats(1)")
+    CHECK(error_of(w.sim_lua, "SubmitXMLArmyStats(1)")
               .find("Request that we submit xml army stats to gpg.net.\n  expected 0 args, but "
                     "got 1") != std::string::npos);
-    REQUIRE(run(w.sim_lua, "Sync = {} function ResetSyncTable() Sync = {} end").empty());
+    REQUIRE(error_of(w.sim_lua, "Sync = {} function ResetSyncTable() Sync = {} end").empty());
     osc::lua::SyncQueue sync;
     sync.queue(sim_L, nullptr);
     CHECK(sync.deliver(sim_L, w.ui.raw()).empty());
 
     // Asked for in a beat: that beat's sync carries it, and only that one
-    REQUIRE(run(w.sim_lua, "SubmitXMLArmyStats() SubmitXMLArmyStats()").empty());
+    REQUIRE(error_of(w.sim_lua, "SubmitXMLArmyStats() SubmitXMLArmyStats()").empty());
     sync.queue(sim_L, nullptr);
     sync.queue(sim_L, nullptr);
     CHECK(sync.deliver(sim_L, w.ui.raw()) == kGameStats);
     CHECK(sync.deliver(sim_L, w.ui.raw()).empty());
 
     // With no beat queued, the delivery's own sync builds it
-    REQUIRE(run(w.sim_lua, "SubmitXMLArmyStats()").empty());
+    REQUIRE(error_of(w.sim_lua, "SubmitXMLArmyStats()").empty());
     CHECK(sync.deliver(sim_L, w.ui.raw()) == kGameStats);
     CHECK(sync.deliver(sim_L, w.ui.raw()).empty());
     CHECK(lua_gettop(sim_L) == 0);

@@ -11,6 +11,7 @@
 #include "sim/sim_state.hpp"
 #include "sim/unit.hpp"
 #include "sim/weapon.hpp"
+#include "support/lua.hpp"
 #include "ui/ui_control.hpp"
 #include "vfs/mount_point.hpp"
 #include "vfs/virtual_file_system.hpp"
@@ -31,6 +32,9 @@ extern "C" {
 #include <stdexcept>
 
 using namespace osc::lua;
+using osc::test::error_of;
+using osc::test::global_number;
+using osc::test::global_string;
 
 namespace {
 
@@ -43,27 +47,7 @@ bool global_bool(lua_State* L, const char* name) {
     return value;
 }
 
-std::string global_string(lua_State* L, const char* name) {
-    lua_getglobal(L, name);
-    std::string value = lua_type(L, -1) == LUA_TSTRING ? lua_tostring(L, -1) : "";
-    lua_pop(L, 1);
-    return value;
-}
-
-double global_number(lua_State* L, const char* name) {
-    lua_getglobal(L, name);
-    double value = lua_type(L, -1) == LUA_TNUMBER ? lua_tonumber(L, -1) : 0.0;
-    lua_pop(L, 1);
-    return value;
-}
-
 constexpr std::string_view kNoError;
-
-/// Run `code`: its error, or "" if none.
-std::string error_of(LuaState& state, const std::string& code) {
-    const auto result = state.do_string(code);
-    return result.ok() ? std::string() : result.error().message;
-}
 
 bool has(const std::string& text, std::string_view part) {
     return text.find(part) != std::string::npos;

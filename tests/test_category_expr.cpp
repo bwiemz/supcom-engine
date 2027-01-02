@@ -1,6 +1,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "sim/category_expr.hpp"
+#include "support/lua_guard.hpp"
 
 extern "C" {
 #include <lauxlib.h>
@@ -16,6 +17,7 @@ using osc::sim::CategoryExpr;
 using osc::sim::CategoryIds;
 using osc::sim::compile_category;
 using osc::sim::parse_category_list;
+using osc::test::LuaGuard;
 
 namespace {
 
@@ -27,11 +29,6 @@ CategoryBits bits(std::initializer_list<const char*> names) {
     for (const char* name : names) out.set(CategoryIds::intern(name));
     return out;
 }
-
-struct LuaGuard {
-    lua_State* L = lua_open();
-    ~LuaGuard() { lua_close(L); }
-};
 
 CategoryExpr compiled(const char* source) {
     LuaGuard g;

@@ -6,53 +6,23 @@
 
 #include "app/log_bundle.hpp"
 #include "core/log.hpp"
+#include "support/files.hpp"
+#include "support/temp_path.hpp"
 
 #include <minizip/unzip.h>
 
 #include <filesystem>
-#include <fstream>
 #include <map>
 #include <memory>
-#include <random>
-#include <sstream>
 #include <string>
 
 namespace fs = std::filesystem;
 
+using osc::test::read_text_lf;
+using osc::test::TempDir;
+using osc::test::write_file;
+
 namespace {
-
-struct TempDir {
-    fs::path path;
-    TempDir() {
-        std::random_device rd;
-        path = fs::temp_directory_path() /
-               ("osc_logs_test_" + std::to_string(rd()) + std::to_string(rd()));
-        fs::create_directories(path);
-    }
-    ~TempDir() {
-        std::error_code ec;
-        fs::remove_all(path, ec);
-    }
-    TempDir(const TempDir&) = delete;
-    TempDir& operator=(const TempDir&) = delete;
-    TempDir(TempDir&&) = delete;
-    TempDir& operator=(TempDir&&) = delete;
-};
-
-void write_file(const fs::path& p, const std::string& contents) {
-    fs::create_directories(p.parent_path());
-    std::ofstream(p, std::ios::binary) << contents;
-}
-
-/// A file's text, its line ends as "\n" (spdlog writes "\r\n" on Windows).
-std::string read_file(const fs::path& p) {
-    std::ifstream in(p, std::ios::binary);
-    std::ostringstream text;
-    text << in.rdbuf();
-    std::string s = text.str();
-    std::erase(s, '\r');
-    return s;
-}
 
 /// A logger writing its messages alone to `sink`.
 std::shared_ptr<spdlog::logger> logger_to(const std::shared_ptr<osc::log::DeferredFileSink>& sink) {
@@ -87,65 +57,65 @@ std::map<std::string, std::string> read_zip(const fs::path& zip) {
 } // namespace
 
 TEST_CASE("The log's file gets what was logged before it was chosen", "[logs]") {
-    TempDir tmp;
+    TempDir tmp("osc_logs_test");
     auto sink = std::make_shared<osc::log::DeferredFileSink>();
     auto logger = logger_to(sink);
     logger->info("before");
     logger->info("still before");
     CHECK_FALSE(sink->is_open());
 
-    const fs::path file = tmp.path / "logs" / "opensupcom.log";
+    const fs::path file = tmp.path() / "logs" / "opensupcom.log";
     REQUIRE(sink->open(file));
     logger->info("after");
     logger->flush();
-    CHECK(read_file(file) == "before\nstill before\nafter\n");
+    CHECK(read_text_lf(file) == "before\nstill before\nafter\n");
 
     // Opened once: another file changes nothing
-    REQUIRE(sink->open(tmp.path / "other.log"));
+    REQUIRE(sink->open(tmp.path() / "other.log"));
     logger->info("later");
     logger->flush();
-    CHECK_FALSE(fs::exists(tmp.path / "other.log"));
-    CHECK(read_file(file).ends_with("after\nlater\n"));
+    CHECK_FALSE(fs::exists(tmp.path() / "other.log"));
+    CHECK(read_text_lf(file).ends_with("after\nlater\n"));
 }
 
 TEST_CASE("A log file that can't be opened keeps the lines held", "[logs]") {
-    TempDir tmp;
-    write_file(tmp.path / "a_file", "");
+    TempDir tmp("osc_logs_test");
+    write_file(tmp.path() / "a_file", "");
     auto sink = std::make_shared<osc::log::DeferredFileSink>();
     auto logger = logger_to(sink);
     logger->info("held");
-    CHECK_FALSE(sink->open(tmp.path / "a_file" / "opensupcom.log")); // under a file
+    CHECK_FALSE(sink->open(tmp.path() / "a_file" / "opensupcom.log")); // under a file
     CHECK_FALSE(sink->is_open());
-    REQUIRE(sink->open(tmp.path / "opensupcom.log"));
+    REQUIRE(sink->open(tmp.path() / "opensupcom.log"));
     logger->flush();
-    CHECK(read_file(tmp.path / "opensupcom.log") == "held\n");
+    CHECK(read_text_lf(tmp.path() / "opensupcom.log") == "held\n");
 }
 
 TEST_CASE("Earlier runs' logs are kept, the oldest dropped", "[logs]") {
-    TempDir tmp;
-    const fs::path log = tmp.path / "opensupcom.log";
+    TempDir tmp("osc_logs_test");
+    const fs::path log = tmp.path() / "opensupcom.log";
     write_file(log, "run 3");
-    write_file(tmp.path / "opensupcom.1.log", "run 2");
-    write_file(tmp.path / "opensupcom.2.log", "run 1");
+    write_file(tmp.path() / "opensupcom.1.log", "run 2");
+    write_file(tmp.path() / "opensupcom.2.log", "run 1");
 
     osc::log::rotate(log, 2);
     CHECK_FALSE(fs::exists(log));
-    CHECK(read_file(tmp.path / "opensupcom.1.log") == "run 3");
-    CHECK(read_file(tmp.path / "opensupcom.2.log") == "run 2");
-    CHECK_FALSE(fs::exists(tmp.path / "opensupcom.3.log"));
+    CHECK(read_text_lf(tmp.path() / "opensupcom.1.log") == "run 3");
+    CHECK(read_text_lf(tmp.path() / "opensupcom.2.log") == "run 2");
+    CHECK_FALSE(fs::exists(tmp.path() / "opensupcom.3.log"));
 
     // No log yet: nothing moves
     osc::log::rotate(log, 2);
-    CHECK(read_file(tmp.path / "opensupcom.1.log") == "run 3");
-    CHECK(read_file(tmp.path / "opensupcom.2.log") == "run 2");
+    CHECK(read_text_lf(tmp.path() / "opensupcom.1.log") == "run 3");
+    CHECK(read_text_lf(tmp.path() / "opensupcom.2.log") == "run 2");
 }
 
 TEST_CASE("The --collect-logs zip holds the logs, crash reports and settings", "[logs]") {
-    TempDir tmp;
+    TempDir tmp("osc_logs_test");
     osc::app::LogBundleSources sources;
-    sources.logs_dir = tmp.path / "state" / "logs";
-    sources.crash_dir = tmp.path / "state" / "crashes";
-    sources.settings_file = tmp.path / "config" / "settings.json";
+    sources.logs_dir = tmp.path() / "state" / "logs";
+    sources.crash_dir = tmp.path() / "state" / "crashes";
+    sources.settings_file = tmp.path() / "config" / "settings.json";
     sources.system = "OpenSupCom test\n";
     write_file(sources.logs_dir / "opensupcom.log", "[info] Vulkan GPU: Test GPU\n");
     write_file(sources.logs_dir / "opensupcom.1.log", "earlier\n");
@@ -154,7 +124,7 @@ TEST_CASE("The --collect-logs zip holds the logs, crash reports and settings", "
     write_file(sources.crash_dir / "core", "not a report\n");
     write_file(sources.settings_file, R"({"fa_path": "/games/fa"})");
 
-    const fs::path zip = tmp.path / "bundle.zip";
+    const fs::path zip = tmp.path() / "bundle.zip";
     write_file(zip, "an old bundle");
     const auto files = osc::app::write_log_bundle(zip, sources);
     REQUIRE(files == 5);
@@ -175,19 +145,19 @@ TEST_CASE("The --collect-logs zip holds the logs, crash reports and settings", "
     write_file(sources.logs_dir / "opensupcom.1.log", "[info] Vulkan GPU: Earlier GPU\n");
     write_file(sources.logs_dir / "opensupcom.2.log", "[info] Vulkan GPU: Oldest GPU\n");
     CHECK(osc::app::system_report(sources.logs_dir).find("GPU: Earlier GPU") != std::string::npos);
-    CHECK(osc::app::system_report(tmp.path / "none").find("GPU: unknown") != std::string::npos);
+    CHECK(osc::app::system_report(tmp.path() / "none").find("GPU: unknown") != std::string::npos);
 }
 
 TEST_CASE("A bundle with no logs yet still says what the system is", "[logs]") {
-    TempDir tmp;
+    TempDir tmp("osc_logs_test");
     osc::app::LogBundleSources sources;
-    sources.logs_dir = tmp.path / "missing";
-    sources.crash_dir = tmp.path / "missing";
-    sources.settings_file = tmp.path / "missing.json";
+    sources.logs_dir = tmp.path() / "missing";
+    sources.crash_dir = tmp.path() / "missing";
+    sources.settings_file = tmp.path() / "missing.json";
     sources.system = "system\n";
-    const auto files = osc::app::write_log_bundle(tmp.path / "bundle.zip", sources);
+    const auto files = osc::app::write_log_bundle(tmp.path() / "bundle.zip", sources);
     REQUIRE(files == 1);
-    CHECK(read_zip(tmp.path / "bundle.zip").count("system.txt") == 1);
+    CHECK(read_zip(tmp.path() / "bundle.zip").count("system.txt") == 1);
     // An unwritable place fails cleanly
-    CHECK_FALSE(osc::app::write_log_bundle(tmp.path / "missing" / "x" / "b.zip", sources));
+    CHECK_FALSE(osc::app::write_log_bundle(tmp.path() / "missing" / "x" / "b.zip", sources));
 }

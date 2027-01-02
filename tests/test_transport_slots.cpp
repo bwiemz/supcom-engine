@@ -5,6 +5,7 @@
 #include "sim/sim_state.hpp"
 #include "sim/transport_slots.hpp"
 #include "sim/unit.hpp"
+#include "support/ids.hpp"
 
 extern "C" {
 #include <lua.h>
@@ -17,6 +18,7 @@ extern "C" {
 
 using namespace osc;
 using namespace osc::sim;
+using osc::test::eid;
 
 namespace {
 
@@ -57,10 +59,6 @@ TransportLayout t2_layout() {
     TransportLayout layout;
     layout.class3_attach_size = 4;
     return layout;
-}
-
-EntityId eid(u32 n) {
-    return EntityId::of(n, 1);
 }
 
 int fill(TransportSlots& slots, i32 transport_class, u32 first_id) {

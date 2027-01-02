@@ -13,6 +13,7 @@
 #include "sim/socket_platform.hpp"
 #include "sim/unit.hpp"
 #include "sim/unit_command.hpp"
+#include "support/lua_guard.hpp"
 
 extern "C" {
 #include <lua.h>
@@ -34,6 +35,7 @@ extern "C" {
 
 using osc::sim::LobbyEvent;
 using osc::sim::LobbyNet;
+using osc::test::LuaGuard;
 
 namespace {
 
@@ -399,14 +401,6 @@ TEST_CASE("A game's messages come with their senders' sources, and no one's outs
 }
 
 namespace {
-
-struct LuaGuard {
-    lua_State* L = lua_open();
-    ~LuaGuard() { lua_close(L); }
-    LuaGuard() = default;
-    LuaGuard(const LuaGuard&) = delete;
-    LuaGuard& operator=(const LuaGuard&) = delete;
-};
 
 osc::sim::EntityId spawn_mover(osc::sim::SimState& sim, osc::i32 army = 0) {
     auto u = std::make_unique<osc::sim::Unit>();

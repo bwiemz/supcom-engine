@@ -13,6 +13,7 @@
 #include "sim/sim_state.hpp"
 #include "sim/unit.hpp"
 #include "sim/weapon.hpp"
+#include "support/lua_guard.hpp"
 
 extern "C" {
 #include <lua.h>
@@ -25,13 +26,9 @@ using osc::f32;
 using osc::sim::SimState;
 using osc::sim::Unit;
 using osc::sim::Weapon;
+using osc::test::LuaGuard;
 
 namespace {
-
-struct LuaGuard {
-    lua_State* L = lua_open();
-    ~LuaGuard() { lua_close(L); }
-};
 
 /// Ground at 7.8125 everywhere, its water's surface at `water`.
 void ground_under(SimState& sim, f32 water) {

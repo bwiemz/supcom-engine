@@ -13,6 +13,7 @@
 #include "sim/thread_manager.hpp"
 #include "sim/unit.hpp"
 #include "sim/waitable.hpp"
+#include "support/lua.hpp"
 #include "ui/ui_control.hpp"
 
 #include <memory>
@@ -23,6 +24,8 @@ extern "C" {
 #include <lauxlib.h>
 #include <lua.h>
 }
+
+using osc::test::global_text;
 
 namespace {
 
@@ -263,14 +266,6 @@ osc::u32 g_tick = 0;
 int signal(lua_State*) {
     g_manager->wake(*g_wait, g_tick);
     return 0;
-}
-
-std::string global_text(lua_State* L, const char* name) {
-    lua_pushstring(L, name);
-    lua_rawget(L, LUA_GLOBALSINDEX);
-    std::string v = lua_isstring(L, -1) ? lua_tostring(L, -1) : "";
-    lua_pop(L, 1);
-    return v;
 }
 
 } // namespace

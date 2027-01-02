@@ -16,13 +16,13 @@ extern "C" {
 
 namespace {
 
-struct LuaGuard {
+struct BaseLua {
     lua_State* L = lua_open();
-    LuaGuard() {
+    BaseLua() {
         luaopen_base(L); // assert
         lua_settop(L, 0);
     }
-    ~LuaGuard() {
+    ~BaseLua() {
         if (L) lua_close(L);
     }
 };
@@ -55,7 +55,7 @@ void get_into_global(osc::FrontEndData& fed, lua_State* L, const char* key, cons
 TEST_CASE("FrontEndData outlives the Lua state that set it", "[frontend]") {
     osc::FrontEndData fed;
     {
-        LuaGuard lobby;
+        BaseLua lobby;
         REQUIRE(run(lobby.L, R"(
             shared = { team = 2 }
             config = {
@@ -71,7 +71,7 @@ TEST_CASE("FrontEndData outlives the Lua state that set it", "[frontend]") {
         lua_pop(lobby.L, 1);
     } // the lobby's state is gone
 
-    LuaGuard game;
+    BaseLua game;
     get_into_global(fed, game.L, "sessionConfig", "config");
     get_into_global(fed, game.L, "replay_filename", "replay");
     get_into_global(fed, game.L, "missing", "missing");
@@ -88,7 +88,7 @@ TEST_CASE("FrontEndData outlives the Lua state that set it", "[frontend]") {
 
 TEST_CASE("FrontEndData hands out copies; nil removes a key", "[frontend]") {
     osc::FrontEndData fed;
-    LuaGuard L;
+    BaseLua L;
     REQUIRE(run(L.L, "t = { n = 1 }"));
     set_from_global(fed, L.L, "t", "t");
     REQUIRE(run(L.L, "t.n = 2")); // the original changes after the set

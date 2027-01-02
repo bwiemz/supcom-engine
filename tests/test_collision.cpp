@@ -27,6 +27,7 @@
 #include "sim/shield.hpp"
 #include "sim/unit.hpp"
 #include "sim/weapon.hpp"
+#include "support/lua.hpp"
 #include "support/tick_until.hpp"
 
 extern "C" {
@@ -55,6 +56,8 @@ using osc::sim::Projectile;
 using osc::sim::Quaternion;
 using osc::sim::Unit;
 using osc::sim::Vector3;
+using osc::test::global_number;
+using osc::test::global_text;
 using osc::test::tick_until;
 
 namespace {
@@ -1588,21 +1591,6 @@ void run_lua(lua_State* L, const std::string& code) {
     REQUIRE(lua_pcall(L, 0, 0, 0) == 0);
 }
 
-lua_Number global_number(lua_State* L, const char* name) {
-    lua_getglobal(L, name);
-    const lua_Number n = lua_tonumber(L, -1);
-    lua_pop(L, 1);
-    return n;
-}
-
-std::string global_string(lua_State* L, const char* name) {
-    lua_getglobal(L, name);
-    const char* s = lua_tostring(L, -1);
-    std::string out = s ? s : "";
-    lua_pop(L, 1);
-    return out;
-}
-
 } // namespace
 
 TEST_CASE("a shot an entity turned away is asked again the next tick, as Moho asks",
@@ -1921,12 +1909,12 @@ TEST_CASE("a shot its OnImpact leaves alive flies on, and meets what comes after
         reg.advance_coords();
     };
     tick_until(step, "the shot strikes the interceptor", 10,
-               [&] { return !global_string(L, "hits").empty(); });
-    CHECK(global_string(L, "hits") == "Projectile ");
+               [&] { return !global_text(L, "hits").empty(); });
+    CHECK(global_text(L, "hits") == "Projectile ");
     CHECK(shot->position().z == Approx(103.0f));
     tick_until(step, "the shot flies on and strikes the wall", 20,
-               [&] { return global_string(L, "hits") != "Projectile "; });
-    CHECK(global_string(L, "hits") == "Projectile Unit ");
+               [&] { return global_text(L, "hits") != "Projectile "; });
+    CHECK(global_text(L, "hits") == "Projectile Unit ");
     CHECK(shot->position().z == Approx(109.0f));
     CHECK_FALSE(shot->destroyed());
 }
@@ -2015,7 +2003,7 @@ TEST_CASE("a shot's OnImpact is given what it struck, though that was destroyed 
             reg.purge_destroyed();
         }
         shot->update(0.1, reg, L);
-        CHECK(global_string(L, "struck") == (tick_over ? "nil" : "wall"));
+        CHECK(global_text(L, "struck") == (tick_over ? "nil" : "wall"));
     }
 }
 
@@ -2515,7 +2503,7 @@ TEST_CASE("a shot whose detonate band takes the place of what it struck tells On
         CHECK(flak->impact_entity_id == plane);
         reg.advance_coords();
         flak->update(0.1, reg, L, &terrain, 2);
-        CHECK(global_string(L, "struck") == "Air plane");
+        CHECK(global_text(L, "struck") == "Air plane");
     }
 }
 
@@ -2566,7 +2554,7 @@ TEST_CASE("a shot crossing the water's surface hears OnLayerChange before OnEnte
                 OnExitWater = function() heard = heard .. 'out' end,
             })"));
             shot->update(0.1, reg, L, &terrain, 1);
-            CHECK(global_string(L, "heard") ==
+            CHECK(global_text(L, "heard") ==
                   (entering ? "Water from Air; in" : "Air from Water; out"));
         }
     }

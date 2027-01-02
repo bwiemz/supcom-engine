@@ -2,26 +2,14 @@
 
 #include "platform/executable.hpp"
 #include "platform/paths.hpp"
+#include "support/files.hpp"
 #include "support/temp_path.hpp"
 
 #include <filesystem>
-#include <map>
 #include <string>
 
 using namespace osc::platform;
-
-namespace {
-
-/// Build an EnvLookup over a fixed map, so tests never read the real env.
-EnvLookup fake_env(std::map<std::string, std::string> vars) {
-    return [vars = std::move(vars)](const char* key) -> std::optional<std::string> {
-        auto it = vars.find(key);
-        if (it == vars.end()) return std::nullopt;
-        return it->second;
-    };
-}
-
-} // namespace
+using osc::test::fake_env;
 
 #ifndef _WIN32
 

@@ -8,17 +8,13 @@
 #include "lua/arg_count.hpp"
 #include "lua/lua_state.hpp"
 #include "lua/sim_bindings.hpp"
+#include "support/lua.hpp"
 
 #include <string>
 
-namespace {
+using osc::test::error_of;
 
-/// The error `code` raises in `state` (after Lua's position, if it adds
-/// one), or "" when it ran.
-std::string error_of(osc::lua::LuaState& state, const char* code) {
-    auto r = state.do_string(code);
-    return r.ok() ? std::string() : r.error().message;
-}
+namespace {
 
 int takes_two(lua_State* L) {
     if (lua_gettop(L) != 2) return osc::lua::arg_count_error(L, "TakesTwo(a, b)", 2, lua_gettop(L));

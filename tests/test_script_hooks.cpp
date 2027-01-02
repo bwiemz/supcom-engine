@@ -4,6 +4,7 @@
 #include "lua/init_loader.hpp"
 #include "lua/lua_state.hpp"
 #include "lua/script_loader.hpp"
+#include "support/lua.hpp"
 #include "support/memory_mount.hpp"
 #include "support/temp_path.hpp"
 #include "vfs/directory_mount.hpp"
@@ -25,17 +26,12 @@ extern "C" {
 }
 
 using namespace osc::lua;
+using osc::test::global_number;
+using osc::test::global_string;
 using osc::test::MemoryMount;
 namespace fs = std::filesystem;
 
 namespace {
-
-double global_number(lua_State* L, const char* name) {
-    lua_getglobal(L, name);
-    double value = lua_type(L, -1) == LUA_TNUMBER ? lua_tonumber(L, -1) : -1.0;
-    lua_pop(L, 1);
-    return value;
-}
 
 /// VFS with a base script and (optionally) its /schook hook.
 std::unique_ptr<osc::vfs::VirtualFileSystem> make_vfs(bool with_hook) {
@@ -60,7 +56,7 @@ TEST_CASE("run_vfs_script applies hook directories after the base file",
 
     auto result = run_vfs_script(state.raw(), "/lua/a.lua");
     REQUIRE(result.ok());
-    CHECK(global_number(state.raw(), "x") == 11);
+    CHECK(global_number(state.raw(), "x", -1.0) == 11);
     CHECK(lua_gettop(state.raw()) == top);
 }
 
@@ -71,7 +67,7 @@ TEST_CASE("run_vfs_script without hook dirs runs only the base file",
     state.set_vfs(vfs.get());
 
     REQUIRE(run_vfs_script(state.raw(), "/lua/a.lua").ok());
-    CHECK(global_number(state.raw(), "x") == 1);
+    CHECK(global_number(state.raw(), "x", -1.0) == 1);
 }
 
 TEST_CASE("run_vfs_script reports missing files and syntax errors",
@@ -105,18 +101,11 @@ TEST_CASE("doscript runs hooks in the caller-supplied environment",
     )");
     REQUIRE(result.ok());
     // Base file sets env.x = 1, hook adds 10 -- both in env, not globals.
-    CHECK(global_number(state.raw(), "env_x") == 11);
-    CHECK(global_number(state.raw(), "x") == -1.0);
+    CHECK(global_number(state.raw(), "env_x", -1.0) == 11);
+    CHECK(global_number(state.raw(), "x", -1.0) == -1.0);
 }
 
 namespace {
-
-std::string global_string(lua_State* L, const char* name) {
-    lua_getglobal(L, name);
-    std::string value = lua_type(L, -1) == LUA_TSTRING ? lua_tostring(L, -1) : "";
-    lua_pop(L, 1);
-    return value;
-}
 
 /// A VFS of `files` (path -> text), with /schook as its init hook directory.
 std::unique_ptr<osc::vfs::VirtualFileSystem>
@@ -147,8 +136,8 @@ TEST_CASE("a script and its hooks are one chunk: hooks see its locals", "[lua][h
 
     REQUIRE(run_vfs_script(state.raw(), "/lua/m.lua").ok());
     REQUIRE(state.do_string("result = api()").ok());
-    CHECK(global_number(state.raw(), "result") == 12);
-    CHECK(global_number(state.raw(), "secret") == -1.0); // still a local
+    CHECK(global_number(state.raw(), "result", -1.0) == 12);
+    CHECK(global_number(state.raw(), "secret", -1.0) == -1.0); // still a local
 }
 
 TEST_CASE("hooks run after the script: the init directories', then each active mod's",
@@ -240,12 +229,12 @@ TEST_CASE("a script's hook is the file its hook folder and path name as written"
     for (const char* script : {"/lua/a.lua", "/LUA/A.lua", "/lua\\a.lua"}) {
         INFO(script);
         REQUIRE(run_vfs_script(state.raw(), script).ok());
-        CHECK(global_number(state.raw(), "x") == 111);
+        CHECK(global_number(state.raw(), "x", -1.0) == 111);
     }
     for (const char* script : {"/lua/./a.lua", "//lua/a.lua", "/lua/x/../a.lua", "/lua/a.lua."}) {
         INFO(script);
         REQUIRE(run_vfs_script(state.raw(), script).ok());
-        CHECK(global_number(state.raw(), "x") == 101);
+        CHECK(global_number(state.raw(), "x", -1.0) == 101);
     }
 }
 
@@ -269,9 +258,9 @@ TEST_CASE("files are joined with a newline where one doesn't end in one", "[lua]
     auto result = run_vfs_script(state.raw(), "/lua/n.lua");
     REQUIRE(result.ok());
     CHECK(lua_gettop(state.raw()) == top);
-    CHECK(global_number(state.raw(), "x") == 1);
-    CHECK(global_number(state.raw(), "y") == 2);
-    CHECK(global_number(state.raw(), "z") == 3);
+    CHECK(global_number(state.raw(), "x", -1.0) == 1);
+    CHECK(global_number(state.raw(), "y", -1.0) == 2);
+    CHECK(global_number(state.raw(), "z", -1.0) == 3);
 }
 
 TEST_CASE("an error in a hook fails its script, which a return can't be followed by",
@@ -289,7 +278,7 @@ TEST_CASE("an error in a hook fails its script, which a return can't be followed
     auto hooked = run_vfs_script(state.raw(), "/lua/e.lua");
     REQUIRE_FALSE(hooked.ok());
     CHECK(hooked.error().message.find("from the hook") != std::string::npos);
-    CHECK(global_number(state.raw(), "x") == 1); // the chunk ran up to it
+    CHECK(global_number(state.raw(), "x", -1.0) == 1); // the chunk ran up to it
     // One chunk: Lua 5.0 allows nothing after a return, so a hooked script
     // must not return (Moho's rule too).
     auto returned = run_vfs_script(state.raw(), "/lua/r.lua");

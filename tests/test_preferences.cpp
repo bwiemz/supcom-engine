@@ -2,6 +2,7 @@
 #include "core/preferences.hpp"
 #include "lua/lua_state.hpp"
 #include "lua/moho_bindings.hpp"
+#include "support/files.hpp"
 #include "ui/ui_control.hpp"
 #include "support/temp_path.hpp"
 
@@ -12,8 +13,9 @@ extern "C" {
 #include <cmath>
 #include <filesystem>
 #include <fstream>
-#include <sstream>
 #include <string>
+
+using osc::test::read_file;
 
 namespace {
 
@@ -50,13 +52,6 @@ struct Script {
         return v;
     }
 };
-
-std::string read_file(const fs::path& p) {
-    std::ifstream in(p, std::ios::binary);
-    std::stringstream ss;
-    ss << in.rdbuf();
-    return ss.str();
-}
 
 } // namespace
 

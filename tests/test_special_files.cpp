@@ -13,6 +13,8 @@
 #include "sim/saved_game.hpp"
 #include "sim/replay.hpp"
 #include "sim/sim_state.hpp"
+#include "support/lua.hpp"
+#include "support/temp_path.hpp"
 
 extern "C" {
 #include <lua.h>
@@ -21,7 +23,6 @@ extern "C" {
 #include <filesystem>
 #include <fstream>
 #include <iterator>
-#include <random>
 #include <string>
 
 #ifndef _WIN32
@@ -31,22 +32,10 @@ extern "C" {
 
 namespace fs = std::filesystem;
 using osc::lua::SpecialFiles;
+using osc::test::error_of;
+using osc::test::TempDir;
 
 namespace {
-
-/// A fresh folder, removed afterwards.
-struct TempDir {
-    fs::path path;
-    TempDir() {
-        std::random_device rd;
-        path = fs::temp_directory_path() / ("osc-special-files-" + std::to_string(rd()));
-        fs::create_directories(path);
-    }
-    ~TempDir() {
-        std::error_code ec;
-        fs::remove_all(path, ec);
-    }
-};
 
 void touch(const fs::path& path) {
     fs::create_directories(path.parent_path());
@@ -61,24 +50,18 @@ osc::sim::Replay playable_replay() {
     return r;
 }
 
-/// Run Lua; the error message, or empty.
-std::string run(osc::lua::LuaState& lua, const char* code) {
-    auto r = lua.do_string(code);
-    return r ? std::string() : r.error().message;
-}
-
 } // namespace
 
 TEST_CASE("Special files live per profile, with our own extension", "[specialfiles]") {
-    TempDir dir;
-    SpecialFiles files(dir.path);
+    TempDir dir("osc-special-files");
+    SpecialFiles files(dir.path());
     const auto* replay = SpecialFiles::find_type("Replay");
     REQUIRE(replay);
     CHECK(SpecialFiles::find_type("SaveGame"));
     CHECK_FALSE(SpecialFiles::find_type("Screenshot"));
 
     CHECK(files.path(*replay, "Player", "LastGame") ==
-          dir.path / "replays" / "Player" / "LastGame.oscreplay");
+          dir.path() / "replays" / "Player" / "LastGame.oscreplay");
     // No name reaches outside the folder, whoever passes it (a script, or a
     // profile name stored in the preferences).
     for (const char* bad : {"", ".", "..", "a/b", "a\\b", "C:", "/etc/cron.d"}) {
@@ -89,8 +72,8 @@ TEST_CASE("Special files live per profile, with our own extension", "[specialfil
     touch(files.path(*replay, "Player", "b"));
     touch(files.path(*replay, "Player", "a"));
     touch(files.path(*replay, "Other", "c"));
-    touch(dir.path / "replays" / "Player" / "fa.SCFAReplay");  // FA's own: not ours
-    touch(dir.path / "replays" / "FAOnly" / "old.SCFAReplay"); // no profile of ours
+    touch(dir.path() / "replays" / "Player" / "fa.SCFAReplay");  // FA's own: not ours
+    touch(dir.path() / "replays" / "FAOnly" / "old.SCFAReplay"); // no profile of ours
     const auto listed = files.list(*replay);
     REQUIRE(listed.size() == 2);
     CHECK(listed.at("Player") == std::vector<std::string>{"a", "b"});
@@ -99,14 +82,14 @@ TEST_CASE("Special files live per profile, with our own extension", "[specialfil
 
 TEST_CASE("A campaign's saves sit with the others, under their own extension",
           "[specialfiles][savegame]") {
-    TempDir dir;
-    SpecialFiles files(dir.path);
+    TempDir dir("osc-special-files");
+    SpecialFiles files(dir.path());
     const auto* campaign = SpecialFiles::find_type("CampaignSave");
     const auto* skirmish = SpecialFiles::find_type("SaveGame");
     REQUIRE(campaign);
     REQUIRE(skirmish);
     CHECK(files.path(*campaign, "Player", "op1") ==
-          dir.path / "savegames" / "Player" / "op1.osccampaignsave");
+          dir.path() / "savegames" / "Player" / "op1.osccampaignsave");
     // Each type lists its own files from the shared folder.
     touch(files.path(*campaign, "Player", "op1"));
     touch(files.path(*skirmish, "Player", "skirmish"));
@@ -117,14 +100,14 @@ TEST_CASE("A campaign's saves sit with the others, under their own extension",
 }
 
 TEST_CASE("The special-file globals, as retail's file picker uses them", "[specialfiles]") {
-    TempDir dir;
-    SpecialFiles files(dir.path);
+    TempDir dir("osc-special-files");
+    SpecialFiles files(dir.path());
     osc::lua::LuaState lua;
     osc::lua::register_special_file_bindings(lua, &files);
     const auto* type = SpecialFiles::find_type("Replay");
     touch(files.path(*type, "Player", "match"));
 
-    CHECK(run(lua, R"(
+    CHECK(error_of(lua, R"(
         local data = GetSpecialFiles('Replay')
         if data.extension ~= 'oscreplay' then error('extension ' .. data.extension) end
         if string.sub(data.directory, -1) ~= '/' then error('no trailing slash') end
@@ -145,12 +128,12 @@ TEST_CASE("The special-file globals, as retail's file picker uses them", "[speci
         if GetSpecialFileInfo('Player', 'match', 'Replay') then error('not removed') end
     )")
               .empty());
-    CHECK_FALSE(run(lua, "GetSpecialFiles('Screenshot')").empty()); // unknown type
+    CHECK_FALSE(error_of(lua, "GetSpecialFiles('Screenshot')").empty()); // unknown type
 }
 
 TEST_CASE("RemoveProfileDirectories takes a profile's replays and saves", "[specialfiles]") {
-    TempDir dir;
-    SpecialFiles files(dir.path);
+    TempDir dir("osc-special-files");
+    SpecialFiles files(dir.path());
     osc::lua::LuaState lua;
     osc::lua::register_special_file_bindings(lua, &files);
     const auto* replay = SpecialFiles::find_type("Replay");
@@ -158,41 +141,41 @@ TEST_CASE("RemoveProfileDirectories takes a profile's replays and saves", "[spec
     touch(files.path(*replay, "Gone", "match"));
     touch(files.path(*save, "Gone", "quick"));
     touch(files.path(*replay, "Kept", "match"));
-    touch(dir.path / "savegames" / "Other" / "fa.SCFASave");
-    const fs::path fa_own = dir.path / "replays" / "Other" / "fa.SCFAReplay";
+    touch(dir.path() / "savegames" / "Other" / "fa.SCFASave");
+    const fs::path fa_own = dir.path() / "replays" / "Other" / "fa.SCFAReplay";
     touch(fa_own);
     touch(files.path(*replay, "Other", "ours"));
 
-    CHECK(run(lua, "RemoveProfileDirectories('Gone') RemoveProfileDirectories('Other') "
-                   "RemoveProfileDirectories('..')")
+    CHECK(error_of(lua, "RemoveProfileDirectories('Gone') RemoveProfileDirectories('Other') "
+                        "RemoveProfileDirectories('..')")
               .empty());
-    CHECK_FALSE(fs::exists(dir.path / "replays" / "Gone"));
-    CHECK_FALSE(fs::exists(dir.path / "savegames" / "Gone"));
+    CHECK_FALSE(fs::exists(dir.path() / "replays" / "Gone"));
+    CHECK_FALSE(fs::exists(dir.path() / "savegames" / "Gone"));
     CHECK(fs::exists(files.path(*replay, "Kept", "match")));
     CHECK(fs::exists(fa_own));
-    CHECK(fs::exists(dir.path / "savegames" / "Other" / "fa.SCFASave"));
+    CHECK(fs::exists(dir.path() / "savegames" / "Other" / "fa.SCFASave"));
     CHECK_FALSE(fs::exists(files.path(*replay, "Other", "ours")));
 }
 
 TEST_CASE("LaunchReplaySession asks the game loop to play a replay", "[specialfiles][replay]") {
-    TempDir dir;
-    SpecialFiles files(dir.path);
+    TempDir dir("osc-special-files");
+    SpecialFiles files(dir.path());
     osc::lua::LuaState lua;
     osc::lua::register_special_file_bindings(lua, &files);
-    const fs::path good = dir.path / "good.oscreplay";
+    const fs::path good = dir.path() / "good.oscreplay";
     REQUIRE(osc::lua::write_replay_file(playable_replay(), good));
     osc::sim::Replay no_setup = playable_replay();
     no_setup.has_setup = false; // can't start a game
-    const fs::path bare = dir.path / "bare.oscreplay";
+    const fs::path bare = dir.path() / "bare.oscreplay";
     REQUIRE(osc::lua::write_replay_file(no_setup, bare));
-    touch(dir.path / "junk.oscreplay");
+    touch(dir.path() / "junk.oscreplay");
 
     lua_State* L = lua.raw();
-    for (const auto& refused : {dir.path / "junk.oscreplay", bare, dir.path / "none"}) {
+    for (const auto& refused : {dir.path() / "junk.oscreplay", bare, dir.path() / "none"}) {
         lua_pushstring(L, "__f");
         lua_pushstring(L, refused.string().c_str());
         lua_rawset(L, LUA_GLOBALSINDEX);
-        CHECK(run(lua, "if LaunchReplaySession(__f) then error('launched') end").empty());
+        CHECK(error_of(lua, "if LaunchReplaySession(__f) then error('launched') end").empty());
     }
     lua_pushstring(L, "__osc_launch_requested");
     lua_rawget(L, LUA_REGISTRYINDEX);
@@ -202,7 +185,7 @@ TEST_CASE("LaunchReplaySession asks the game loop to play a replay", "[specialfi
     lua_pushstring(L, "__f");
     lua_pushstring(L, good.string().c_str());
     lua_rawset(L, LUA_GLOBALSINDEX);
-    CHECK(run(lua, "if LaunchReplaySession(__f) ~= true then error('refused') end").empty());
+    CHECK(error_of(lua, "if LaunchReplaySession(__f) ~= true then error('refused') end").empty());
     lua_pushstring(L, "__osc_launch_requested");
     lua_rawget(L, LUA_REGISTRYINDEX);
     CHECK(lua_toboolean(L, -1));
@@ -216,8 +199,8 @@ TEST_CASE("LaunchReplaySession asks the game loop to play a replay", "[specialfi
 }
 
 TEST_CASE("Replay files round-trip, and one without a setup is refused", "[specialfiles][replay]") {
-    TempDir dir;
-    const fs::path path = dir.path / "deep" / "folder" / "r.oscreplay"; // folders made
+    TempDir dir("osc-special-files");
+    const fs::path path = dir.path() / "deep" / "folder" / "r.oscreplay"; // folders made
     REQUIRE(osc::lua::write_replay_file(playable_replay(), path));
     const auto back = osc::lua::read_replay_file(path);
     REQUIRE(back);
@@ -225,8 +208,8 @@ TEST_CASE("Replay files round-trip, and one without a setup is refused", "[speci
     CHECK(back->final_beat == 10);
 
     osc::sim::Replay no_setup;
-    REQUIRE(osc::lua::write_replay_file(no_setup, dir.path / "old.oscreplay"));
-    CHECK_FALSE(osc::lua::read_replay_file(dir.path / "old.oscreplay"));
+    REQUIRE(osc::lua::write_replay_file(no_setup, dir.path() / "old.oscreplay"));
+    CHECK_FALSE(osc::lua::read_replay_file(dir.path() / "old.oscreplay"));
 }
 
 #ifndef _WIN32
@@ -254,8 +237,8 @@ struct FileSizeLimit {
 
 TEST_CASE("A replay cut short as it is written leaves the one before it whole",
           "[specialfiles][replay]") {
-    TempDir dir;
-    const fs::path path = dir.path / "LastGame.oscreplay";
+    TempDir dir("osc-special-files");
+    const fs::path path = dir.path() / "LastGame.oscreplay";
     REQUIRE(osc::lua::write_replay_file(playable_replay(), path));
 
     osc::sim::Replay longer = playable_replay();
@@ -273,7 +256,7 @@ TEST_CASE("A replay cut short as it is written leaves the one before it whole",
     const auto kept = osc::lua::read_replay_file(path);
     REQUIRE(kept);
     CHECK(kept->final_beat == 10);
-    CHECK(std::distance(fs::directory_iterator(dir.path), fs::directory_iterator()) == 1);
+    CHECK(std::distance(fs::directory_iterator(dir.path()), fs::directory_iterator()) == 1);
 
     REQUIRE(osc::lua::write_replay_file(longer, path));
     CHECK(osc::lua::read_replay_file(path)->final_beat == 50000);
@@ -282,16 +265,16 @@ TEST_CASE("A replay cut short as it is written leaves the one before it whole",
 
 TEST_CASE("A snapshot is restored only by the installation and binary that took it",
           "[specialfiles][savegame]") {
-    TempDir dir, elsewhere;
+    TempDir dir("osc-special-files"), elsewhere("osc-special-files");
     osc::core::Sha256Digest this_binary{}, other_binary{};
     this_binary.fill(1);
     other_binary.fill(2);
-    const SpecialFiles here(dir.path, this_binary);
+    const SpecialFiles here(dir.path(), this_binary);
     // Another build of the same build id (a dirty build, Debug for Release)
     // in the same installation, sharing its key
-    const SpecialFiles rebuilt(dir.path, other_binary);
-    const SpecialFiles other_installation(elsewhere.path, this_binary);
-    const SpecialFiles unknown(dir.path, std::nullopt);
+    const SpecialFiles rebuilt(dir.path(), other_binary);
+    const SpecialFiles other_installation(elsewhere.path(), this_binary);
+    const SpecialFiles unknown(dir.path(), std::nullopt);
 
     osc::sim::SavedGame save;
     save.snapshot = {1, 2, 3, 4};
@@ -337,8 +320,8 @@ TEST_CASE("The running binary knows itself", "[specialfiles][savegame]") {
 
 TEST_CASE("A saved network game is found as a lobby resuming it asks (OE-128)",
           "[specialfiles][savegame]") {
-    TempDir dir;
-    SpecialFiles files(dir.path);
+    TempDir dir("osc-special-files");
+    SpecialFiles files(dir.path());
     osc::lua::LuaState lua;
     osc::lua::register_special_file_bindings(lua, &files);
     lua_State* L = lua.raw();
@@ -366,8 +349,8 @@ TEST_CASE("A saved network game is found as a lobby resuming it asks (OE-128)",
 TEST_CASE("InternalSaveGame raises with no session", "[specialfiles][savegame]") {
     // Moho's cfunc_InternalSaveGameL raises "No session to save!" with no sim
     // driver; the callback goes only into the save it queues.
-    TempDir dir;
-    SpecialFiles files(dir.path);
+    TempDir dir("osc-special-files");
+    SpecialFiles files(dir.path());
     osc::lua::LuaState lua;
     osc::lua::register_special_file_bindings(lua, &files);
     lua_State* L = lua.raw();
@@ -381,13 +364,13 @@ TEST_CASE("InternalSaveGame raises with no session", "[specialfiles][savegame]")
                                 "assert(not called, 'it called back')\n";
 
     // No game: the front end.
-    CHECK(run(lua, refused.c_str()).empty());
+    CHECK(error_of(lua, refused).empty());
 
     // A sim, but no session yet: a --map game's userInit.lua runs before it.
     osc::sim::SimState sim(L, nullptr);
     sim.set_recording(true);
     osc::sim::set_sim(L, &sim);
-    CHECK(run(lua, refused.c_str()).empty());
+    CHECK(error_of(lua, refused).empty());
     CHECK_FALSE(fs::exists(file));
 
     // In a game, the callback has the outcome: here a refusal of its own.
@@ -398,7 +381,7 @@ TEST_CASE("InternalSaveGame raises with no session", "[specialfiles][savegame]")
     lua_rawset(L, LUA_REGISTRYINDEX);
     const std::string outside = "local result\n"
                                 "InternalSaveGame('" +
-                                (dir.path / "outside.oscsave").generic_string() +
+                                (dir.path() / "outside.oscsave").generic_string() +
                                 "', 'probe', function(worked, errmsg)\n"
                                 "    result = {worked = worked, errmsg = errmsg}\n"
                                 "end)\n"
@@ -406,13 +389,13 @@ TEST_CASE("InternalSaveGame raises with no session", "[specialfiles][savegame]")
                                 "assert(result.worked == false, 'saved')\n"
                                 "assert(result.errmsg == 'Games are saved only in the savegames "
                                 "folder.', result.errmsg)\n";
-    CHECK(run(lua, outside.c_str()).empty());
+    CHECK(error_of(lua, outside).empty());
 }
 
 TEST_CASE("Other players' saves replace only this game's own (OE-128)",
           "[specialfiles][savegame]") {
-    TempDir dir;
-    const fs::path folder = dir.path;
+    TempDir dir("osc-special-files");
+    const fs::path& folder = dir.path();
     const auto write = [](const fs::path& path, const std::string& text) {
         std::ofstream(path, std::ios::binary) << text;
     };

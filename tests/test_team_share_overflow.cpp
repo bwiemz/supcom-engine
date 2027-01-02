@@ -9,6 +9,7 @@
 #include "sim/shield.hpp"
 #include "sim/sim_state.hpp"
 #include "sim/unit.hpp"
+#include "support/lua_guard.hpp"
 
 extern "C" {
 #include <lua.h>
@@ -23,13 +24,9 @@ using osc::sim::ArmyBrain;
 using osc::sim::BrainState;
 using osc::sim::SimState;
 using osc::sim::Unit;
+using osc::test::LuaGuard;
 
 namespace {
-
-struct LuaGuard {
-    lua_State* L = lua_open();
-    ~LuaGuard() { lua_close(L); }
-};
 
 struct Armies {
     LuaGuard g;

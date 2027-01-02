@@ -14,6 +14,7 @@
 #include "sim/projectile.hpp"
 #include "sim/prop.hpp"
 #include "sim/unit.hpp"
+#include "support/lua.hpp"
 #include "ui/console.hpp"
 
 #include <memory>
@@ -26,16 +27,7 @@ extern "C" {
 using Catch::Approx;
 using osc::lua::EngineStats;
 using osc::lua::format_byte_size;
-
-namespace {
-
-/// Run `code` in L, answering its error (empty if none)
-std::string run(osc::lua::LuaState& lua, const char* code) {
-    auto r = lua.do_string(code);
-    return r.ok() ? std::string() : r.error().message;
-}
-
-} // namespace
+using osc::test::error_of;
 
 TEST_CASE("The stats tree splits its paths at '_', its items in the order they were made",
           "[stats]") {
@@ -53,7 +45,7 @@ TEST_CASE("The stats tree splits its paths at '_', its items in the order they w
 
     osc::lua::LuaState lua;
     stats.publish(lua.raw());
-    const std::string error = run(lua, R"(
+    const std::string error = error_of(lua, R"(
         local root = __EngineStats
         assert(root.Name == 'Root' and root.Type == nil and root.Value == nil, 'root')
         local camera, count, heap = root.Children[1], root.Children[2], root.Children[3]
@@ -78,14 +70,14 @@ TEST_CASE("The stats tree splits its paths at '_', its items in the order they w
     CHECK(error.empty());
 
     // Made afresh: a script's changes to the last frame's are gone
-    REQUIRE(run(lua, "__EngineStats.Children = nil").empty());
+    REQUIRE(error_of(lua, "__EngineStats.Children = nil").empty());
     stats.publish(lua.raw());
-    CHECK(run(lua, "assert(table.getn(__EngineStats.Children) == 3)").empty());
+    CHECK(error_of(lua, "assert(table.getn(__EngineStats.Children) == 3)").empty());
 
     // Before any stat, the root's list is there, empty
     EngineStats none;
     none.publish(lua.raw());
-    CHECK(run(lua, "assert(table.getn(__EngineStats.Children) == 0)").empty());
+    CHECK(error_of(lua, "assert(table.getn(__EngineStats.Children) == 0)").empty());
 }
 
 TEST_CASE("Byte sizes read as Moho's func_FmtByteSize writes them", "[stats]") {
@@ -180,7 +172,7 @@ TEST_CASE("ShowStats toggles retail's engine statistics window on a section, or 
     osc::lua::LuaState lua;
     osc::ui::Console console;
     osc::lua::register_console_commands(console);
-    REQUIRE(run(lua, R"(
+    REQUIRE(error_of(lua, R"(
         toggled = {}
         modules = { ['/lua/debug/EngineStats.lua'] = {
             Toggle = function(section) table.insert(toggled, section) end } }
@@ -189,7 +181,7 @@ TEST_CASE("ShowStats toggles retail's engine statistics window on a section, or 
                 .empty());
     console.execute(lua.raw(), "ShowStats");
     console.execute(lua.raw(), "ShowStats frame");
-    CHECK(run(lua, "assert(table.getn(toggled) == 2 and toggled[1] == 'all' and "
-                   "toggled[2] == 'frame')")
+    CHECK(error_of(lua, "assert(table.getn(toggled) == 2 and toggled[1] == 'all' and "
+                        "toggled[2] == 'frame')")
               .empty());
 }

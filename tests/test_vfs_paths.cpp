@@ -2,6 +2,9 @@
 
 #include "lua/engine_bindings.hpp"
 #include "lua/lua_state.hpp"
+#include "support/files.hpp"
+#include "support/lua.hpp"
+#include "support/temp_path.hpp"
 #include "vfs/directory_mount.hpp"
 #include "vfs/path_utils.hpp"
 #include "vfs/virtual_file_system.hpp"
@@ -13,7 +16,6 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
-#include <random>
 #include <string>
 #include <vector>
 
@@ -22,31 +24,12 @@ extern "C" {
 }
 
 using namespace osc::vfs;
+using osc::test::global_text;
+using osc::test::TempDir;
+using osc::test::write_file;
 namespace fs = std::filesystem;
 
 namespace {
-
-/// Self-deleting scratch directory under the system temp dir.
-struct TempDir {
-    fs::path path;
-    TempDir() {
-        std::random_device rd;
-        path = fs::temp_directory_path() /
-               ("osc_vfs_test_" + std::to_string(rd()) + std::to_string(rd()));
-        fs::create_directories(path);
-    }
-    ~TempDir() {
-        std::error_code ec;
-        fs::remove_all(path, ec);
-    }
-    TempDir(const TempDir&) = delete;
-    TempDir& operator=(const TempDir&) = delete;
-};
-
-void write_file(const fs::path& p, const std::string& contents) {
-    fs::create_directories(p.parent_path());
-    std::ofstream(p, std::ios::binary) << contents;
-}
 
 std::string to_string(const std::vector<char>& v) {
     return {v.begin(), v.end()};
@@ -61,14 +44,6 @@ void write_zip(const fs::path& archive, const std::string& name, const std::stri
     REQUIRE(zipWriteInFileInZip(zip, body.data(), static_cast<unsigned>(body.size())) == ZIP_OK);
     REQUIRE(zipCloseFileInZip(zip) == ZIP_OK);
     REQUIRE(zipClose(zip, nullptr) == ZIP_OK);
-}
-
-std::string global_string(lua_State* L, const char* name) {
-    lua_getglobal(L, name);
-    const char* s = lua_tostring(L, -1);
-    std::string out = s ? s : "";
-    lua_pop(L, 1);
-    return out;
 }
 
 } // namespace
@@ -95,62 +70,61 @@ TEST_CASE("has_wildcard detects glob characters", "[vfs][paths]") {
 }
 
 TEST_CASE("resolve_case_insensitive finds real on-disk casing", "[vfs][paths]") {
-    TempDir tmp;
-    write_file(tmp.path / "Maps" / "SCMP_009" / "SCMP_009_scenario.lua", "x");
+    TempDir tmp("osc_vfs_test");
+    write_file(tmp.path() / "Maps" / "SCMP_009" / "SCMP_009_scenario.lua", "x");
 
-    auto resolved = resolve_case_insensitive(tmp.path / "maps" / "scmp_009" /
-                                             "scmp_009_SCENARIO.lua");
+    auto resolved =
+        resolve_case_insensitive(tmp.path() / "maps" / "scmp_009" / "scmp_009_SCENARIO.lua");
     REQUIRE(resolved.has_value());
     // On case-sensitive filesystems the on-disk spelling comes back; on
     // Windows the lowercase path already exists and is returned as given.
-    CHECK(fs::equivalent(*resolved,
-                         tmp.path / "Maps" / "SCMP_009" / "SCMP_009_scenario.lua"));
+    CHECK(fs::equivalent(*resolved, tmp.path() / "Maps" / "SCMP_009" / "SCMP_009_scenario.lua"));
 
     // Exact paths resolve to themselves.
-    auto exact = resolve_case_insensitive(tmp.path / "Maps");
+    auto exact = resolve_case_insensitive(tmp.path() / "Maps");
     REQUIRE(exact.has_value());
-    CHECK(*exact == tmp.path / "Maps");
+    CHECK(*exact == tmp.path() / "Maps");
 
     // '..' components are honoured.
-    auto dotdot = resolve_case_insensitive(tmp.path / "maps" / ".." / "MAPS");
+    auto dotdot = resolve_case_insensitive(tmp.path() / "maps" / ".." / "MAPS");
     REQUIRE(dotdot.has_value());
-    CHECK(fs::equivalent(*dotdot, tmp.path / "Maps"));
+    CHECK(fs::equivalent(*dotdot, tmp.path() / "Maps"));
 
-    CHECK_FALSE(resolve_case_insensitive(tmp.path / "nope" / "x.lua").has_value());
+    CHECK_FALSE(resolve_case_insensitive(tmp.path() / "nope" / "x.lua").has_value());
 }
 
 TEST_CASE("expand_glob lists matches sorted case-insensitively", "[vfs][paths]") {
-    TempDir tmp;
-    write_file(tmp.path / "GameData" / "units.scd", "u");
-    write_file(tmp.path / "GameData" / "Lua.scd", "l");
-    write_file(tmp.path / "GameData" / "effects.SCD", "e");
-    write_file(tmp.path / "GameData" / "readme.txt", "r");
-    fs::create_directories(tmp.path / "GameData" / "dir.scd"); // directories match too
+    TempDir tmp("osc_vfs_test");
+    write_file(tmp.path() / "GameData" / "units.scd", "u");
+    write_file(tmp.path() / "GameData" / "Lua.scd", "l");
+    write_file(tmp.path() / "GameData" / "effects.SCD", "e");
+    write_file(tmp.path() / "GameData" / "readme.txt", "r");
+    fs::create_directories(tmp.path() / "GameData" / "dir.scd"); // directories match too
 
-    auto matches = expand_glob(tmp.path / "gamedata" / "*.scd");
+    auto matches = expand_glob(tmp.path() / "gamedata" / "*.scd");
     REQUIRE(matches.size() == 4);
     CHECK(matches[0].filename() == "dir.scd");
     CHECK(matches[1].filename() == "effects.SCD");
     CHECK(matches[2].filename() == "Lua.scd");
     CHECK(matches[3].filename() == "units.scd");
 
-    CHECK(expand_glob(tmp.path / "missing" / "*.scd").empty());
+    CHECK(expand_glob(tmp.path() / "missing" / "*.scd").empty());
 
     // Win32 "*.*" matches extensionless folders too (FAF init_faf.lua scans mods with "/*.*").
-    fs::create_directories(tmp.path / "mods" / "BlackOpsFAF-Unleashed");
-    fs::create_directories(tmp.path / "mods" / "TotalMayhem");
-    auto mods = expand_glob(tmp.path / "mods" / "*.*");
+    fs::create_directories(tmp.path() / "mods" / "BlackOpsFAF-Unleashed");
+    fs::create_directories(tmp.path() / "mods" / "TotalMayhem");
+    auto mods = expand_glob(tmp.path() / "mods" / "*.*");
     REQUIRE(mods.size() == 2);
     CHECK(mods[0].filename() == "BlackOpsFAF-Unleashed");
     CHECK(mods[1].filename() == "TotalMayhem");
 }
 
 TEST_CASE("DirectoryMount resolves virtual paths case-insensitively", "[vfs][paths]") {
-    TempDir tmp;
-    write_file(tmp.path / "Maps" / "SCMP_009" / "SCMP_009_scenario.lua", "scenario");
-    write_file(tmp.path / "Sounds" / "Music.xwb", "music");
+    TempDir tmp("osc_vfs_test");
+    write_file(tmp.path() / "Maps" / "SCMP_009" / "SCMP_009_scenario.lua", "scenario");
+    write_file(tmp.path() / "Sounds" / "Music.xwb", "music");
 
-    DirectoryMount mount(tmp.path);
+    DirectoryMount mount(tmp.path());
 
     // VirtualFileSystem lowercases paths before they reach the mount.
     auto data = mount.read_file("/maps/scmp_009/scmp_009_scenario.lua");
@@ -172,23 +146,23 @@ TEST_CASE("DirectoryMount resolves virtual paths case-insensitively", "[vfs][pat
 
 TEST_CASE("DirectoryMount sees exact-spelled files created after indexing",
           "[vfs][paths]") {
-    TempDir tmp;
-    write_file(tmp.path / "a.txt", "a");
-    DirectoryMount mount(tmp.path);
+    TempDir tmp("osc_vfs_test");
+    write_file(tmp.path() / "a.txt", "a");
+    DirectoryMount mount(tmp.path());
     REQUIRE(mount.file_exists("/a.txt")); // forces the index to build
 
-    write_file(tmp.path / "later" / "b.txt", "b");
+    write_file(tmp.path() / "later" / "b.txt", "b");
     auto data = mount.read_file("/later/b.txt");
     REQUIRE(data.has_value());
     CHECK(to_string(*data) == "b");
 }
 
 TEST_CASE("VFS reads through a mixed-case directory mount", "[vfs][paths]") {
-    TempDir tmp;
-    write_file(tmp.path / "Lua" / "System" / "Config.lua", "cfg");
+    TempDir tmp("osc_vfs_test");
+    write_file(tmp.path() / "Lua" / "System" / "Config.lua", "cfg");
 
     VirtualFileSystem vfs;
-    vfs.mount("/", std::make_unique<DirectoryMount>(tmp.path));
+    vfs.mount("/", std::make_unique<DirectoryMount>(tmp.path()));
 
     auto data = vfs.read_file("/lua/system/config.lua");
     REQUIRE(data.has_value());
@@ -199,17 +173,17 @@ TEST_CASE("find_files searches mounts below the directory too", "[vfs][paths]") 
     // Retail's init file mounts each of the player's mods at /mods/<name>
     // (and maps at /maps/<name>); DiskFindFiles('/mods', '*mod_info.lua')
     // must find them beside those an archive mounted at / holds.
-    TempDir tmp;
-    write_file(tmp.path / "base" / "mods" / "Shipped" / "mod_info.lua", "a");
-    write_file(tmp.path / "user" / "MyMod" / "mod_info.lua", "b");
-    write_file(tmp.path / "user" / "MyMod" / "hook" / "lua" / "x.lua", "c");
-    write_file(tmp.path / "modsextra" / "mod_info.lua", "d");
+    TempDir tmp("osc_vfs_test");
+    write_file(tmp.path() / "base" / "mods" / "Shipped" / "mod_info.lua", "a");
+    write_file(tmp.path() / "user" / "MyMod" / "mod_info.lua", "b");
+    write_file(tmp.path() / "user" / "MyMod" / "hook" / "lua" / "x.lua", "c");
+    write_file(tmp.path() / "modsextra" / "mod_info.lua", "d");
 
     VirtualFileSystem vfs;
-    vfs.mount("/", std::make_unique<DirectoryMount>(tmp.path / "base"));
-    vfs.mount("/mods/mymod", std::make_unique<DirectoryMount>(tmp.path / "user" / "MyMod"));
+    vfs.mount("/", std::make_unique<DirectoryMount>(tmp.path() / "base"));
+    vfs.mount("/mods/mymod", std::make_unique<DirectoryMount>(tmp.path() / "user" / "MyMod"));
     // Not below /mods: /modsextra only shares its first letters
-    vfs.mount("/modsextra", std::make_unique<DirectoryMount>(tmp.path / "modsextra"));
+    vfs.mount("/modsextra", std::make_unique<DirectoryMount>(tmp.path() / "modsextra"));
 
     auto found = vfs.find_files("/mods", "*mod_info.lua");
     std::sort(found.begin(), found.end());
@@ -226,8 +200,8 @@ TEST_CASE("find_files searches mounts below the directory too", "[vfs][paths]") 
 }
 
 TEST_CASE("ZipMount reads a file without searching the archive", "[vfs][zip]") {
-    TempDir tmp;
-    const fs::path archive = tmp.path / "many.scd";
+    TempDir tmp("osc_vfs_test");
+    const fs::path archive = tmp.path() / "many.scd";
     const int count = 500;
     zipFile zip = zipOpen64(archive.string().c_str(), 0);
     REQUIRE(zip);
@@ -293,13 +267,13 @@ TEST_CASE("ZipMount reads a file without searching the archive", "[vfs][zip]") {
 }
 
 TEST_CASE("A path not from the root names no file", "[vfs][paths]") {
-    TempDir tmp;
-    write_file(tmp.path / "game" / "lua" / "a.lua", "a");
-    write_zip(tmp.path / "lua.scd", "lua/b.lua", "b");
+    TempDir tmp("osc_vfs_test");
+    write_file(tmp.path() / "game" / "lua" / "a.lua", "a");
+    write_zip(tmp.path() / "lua.scd", "lua/b.lua", "b");
 
     VirtualFileSystem vfs;
-    vfs.mount("/", std::make_unique<ZipMount>(tmp.path / "lua.scd"));
-    vfs.mount("/", std::make_unique<DirectoryMount>(tmp.path / "game"));
+    vfs.mount("/", std::make_unique<ZipMount>(tmp.path() / "lua.scd"));
+    vfs.mount("/", std::make_unique<DirectoryMount>(tmp.path() / "game"));
     for (const char* path : {"lua/a.lua", "lua/b.lua", "\\lua\\a.lua", "\\lua\\b.lua", "", "."}) {
         INFO(path);
         CHECK_FALSE(vfs.file_exists(path));
@@ -314,11 +288,11 @@ TEST_CASE("A path not from the root names no file", "[vfs][paths]") {
 }
 
 TEST_CASE("An archive answers only its entries' names as written", "[vfs][zip]") {
-    TempDir tmp;
-    write_zip(tmp.path / "lua.scd", "Lua/System/Import.lua", "import");
+    TempDir tmp("osc_vfs_test");
+    write_zip(tmp.path() / "lua.scd", "Lua/System/Import.lua", "import");
 
     VirtualFileSystem vfs;
-    vfs.mount("/", std::make_unique<ZipMount>(tmp.path / "lua.scd"));
+    vfs.mount("/", std::make_unique<ZipMount>(tmp.path() / "lua.scd"));
     for (const char* path :
          {"/lua/system/import.lua", "/LUA/System/Import.lua", "/lua\\system\\import.lua"}) {
         INFO(path);
@@ -348,13 +322,13 @@ TEST_CASE("An archive answers only its entries' names as written", "[vfs][zip]")
 }
 
 TEST_CASE("A folder answers a path as Windows resolves it, inside the folder", "[vfs][paths]") {
-    TempDir tmp;
-    write_file(tmp.path / "game" / "rpvfs" / "a.lua", "a");
-    write_file(tmp.path / "game" / "rpvfs" / "sub" / "b.lua", "b");
-    write_file(tmp.path / "secret.lua", "outside");
+    TempDir tmp("osc_vfs_test");
+    write_file(tmp.path() / "game" / "rpvfs" / "a.lua", "a");
+    write_file(tmp.path() / "game" / "rpvfs" / "sub" / "b.lua", "b");
+    write_file(tmp.path() / "secret.lua", "outside");
 
     VirtualFileSystem vfs;
-    vfs.mount("/", std::make_unique<DirectoryMount>(tmp.path / "game"));
+    vfs.mount("/", std::make_unique<DirectoryMount>(tmp.path() / "game"));
     for (const char* path : {"/rpvfs/sub/../a.lua", "/rpvfs/nope/../a.lua", "/rpvfs/./a.lua",
                              "/./rpvfs/a.lua", "//rpvfs/a.lua", "/rpvfs//a.lua", "/rpvfs\\a.lua",
                              "/RPVFS/A.LUA", "/rpvfs/a.lua.", "/rpvfs/a.lua ", "/rpvfs/a.lua. .",
@@ -366,7 +340,7 @@ TEST_CASE("A folder answers a path as Windows resolves it, inside the folder", "
         const auto info = vfs.get_file_info(path);
         REQUIRE(info.has_value());
         CHECK_FALSE(info->is_folder);
-        CHECK(vfs.disk_path(path) == tmp.path / "game" / "rpvfs" / "a.lua");
+        CHECK(vfs.disk_path(path) == tmp.path() / "game" / "rpvfs" / "a.lua");
     }
     CHECK(vfs.file_exists("/rpvfs/sub./b.lua"));
     for (const char* path :
@@ -400,15 +374,15 @@ TEST_CASE("A folder answers a path as Windows resolves it, inside the folder", "
 }
 
 TEST_CASE("A mount answers the paths below its mount point and a '/'", "[vfs][paths]") {
-    TempDir tmp;
-    write_file(tmp.path / "runner" / "run.sh", "run");
-    write_file(tmp.path / "runner" / "x" / "y.sh", "y");
-    write_file(tmp.path / "init.lua", "outside");
-    write_file(tmp.path / "hook" / "a.lua", "a");
+    TempDir tmp("osc_vfs_test");
+    write_file(tmp.path() / "runner" / "run.sh", "run");
+    write_file(tmp.path() / "runner" / "x" / "y.sh", "y");
+    write_file(tmp.path() / "init.lua", "outside");
+    write_file(tmp.path() / "hook" / "a.lua", "a");
 
     VirtualFileSystem vfs;
-    vfs.mount("/rpm", std::make_unique<DirectoryMount>(tmp.path / "runner"));
-    vfs.mount("/", std::make_unique<DirectoryMount>(tmp.path / "hook"));
+    vfs.mount("/rpm", std::make_unique<DirectoryMount>(tmp.path() / "runner"));
+    vfs.mount("/", std::make_unique<DirectoryMount>(tmp.path() / "hook"));
     for (const char* path :
          {"/rpm/run.sh", "/RPM/Run.sh", "/rpm/./run.sh", "/rpm//run.sh", "/rpm/x/../run.sh"}) {
         INFO(path);
@@ -478,22 +452,22 @@ TEST_CASE("FileCollapsePath gives the path and whether it stayed below its start
     osc::lua::register_blueprint_bindings(state);
     lua_State* L = state.raw();
     REQUIRE(state.do_string("p, ok = FileCollapsePath('/Maps/X/../Y.lua')").ok());
-    CHECK(global_string(L, "p") == "/Maps/Y.lua");
+    CHECK(global_text(L, "p") == "/Maps/Y.lua");
     lua_getglobal(L, "ok");
     CHECK(lua_toboolean(L, -1) == 1);
     lua_pop(L, 1);
     REQUIRE(state.do_string("p, ok = FileCollapsePath('a/../../x')").ok());
-    CHECK(global_string(L, "p") == "../x");
+    CHECK(global_text(L, "p") == "../x");
     lua_getglobal(L, "ok");
     CHECK(lua_isboolean(L, -1));
     CHECK(lua_toboolean(L, -1) == 0);
     lua_pop(L, 1);
 
     REQUIRE(state.do_string("empty, empty_error = pcall(FileCollapsePath, '')").ok());
-    CHECK(global_string(L, "empty_error").find("Moho::FILE_CollapsePath: Null argument.") !=
+    CHECK(global_text(L, "empty_error").find("Moho::FILE_CollapsePath: Null argument.") !=
           std::string::npos);
     REQUIRE(state.do_string("two, two_error = pcall(FileCollapsePath, '/a', '/b')").ok());
-    CHECK(global_string(L, "two_error").find("expected 1 args, but got 2") != std::string::npos);
+    CHECK(global_text(L, "two_error").find("expected 1 args, but got 2") != std::string::npos);
     for (const char* flag : {"empty", "two"}) {
         lua_getglobal(L, flag);
         CHECK(lua_toboolean(L, -1) == 0);

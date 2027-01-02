@@ -12,6 +12,7 @@
 #include "sim/sim_random.hpp"
 #include "sim/sim_state.hpp"
 #include "sim/unit.hpp"
+#include "support/lua_guard.hpp"
 
 extern "C" {
 #include <lua.h>
@@ -24,12 +25,9 @@ extern "C" {
 #include <unordered_set>
 #include <vector>
 
-namespace {
+using osc::test::LuaGuard;
 
-struct LuaGuard {
-    lua_State* L = lua_open();
-    ~LuaGuard() { lua_close(L); }
-};
+namespace {
 
 /// The walk the matcher replaced, as it was.
 bool reference_match(lua_State* L, int cat_idx, const std::unordered_set<std::string>& cats,
