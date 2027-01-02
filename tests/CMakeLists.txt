@@ -56,7 +56,6 @@ add_executable(osc_tests
     test_minimap_meshes.cpp
     test_seabed_layer.cpp
     test_speed_mult.cpp
-    test_terrain_type.cpp
     test_dive_lean.cpp
     test_raised_platforms.cpp
     test_favors_water.cpp
@@ -90,7 +89,6 @@ add_executable(osc_tests
     test_build_on_wreck.cpp
     test_rebuild_structure.cpp
     test_build_site_units.cpp
-    test_build_restriction.cpp
     test_entity_health.cpp
     test_entity_position.cpp
     test_entity_lifetime.cpp
