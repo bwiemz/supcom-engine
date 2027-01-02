@@ -2308,6 +2308,9 @@ public:
     /// Whether its step is against its facing.
     bool moves_backward() const;
     void set_creator_id(EntityId id) { creator_id_ = id; }
+    /// mSelectionInheritorId.
+    EntityId selection_inheritor() const { return selection_inheritor_; }
+    void set_selection_inheritor(EntityId id) { selection_inheritor_ = id; }
     bool auto_overcharge() const { return auto_overcharge_; }
     void set_auto_overcharge(bool b) { auto_overcharge_ = b; }
     bool overcharge_paused() const { return overcharge_paused_; }
@@ -4112,6 +4115,7 @@ private:
     EntityId shield_entity_id_{}; // entity ID of shield (set by _c_CreateShield)
     EntityId last_attacker_id_{};
     EntityId creator_id_{};
+    EntityId selection_inheritor_{};
     EntityId ferry_for_{};      // the beacon the cycle runs from: a new route starts afresh
     u32 command_caps_bits_ = 0;
     u32 original_command_caps_bits_ = 0;

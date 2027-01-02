@@ -46,6 +46,7 @@ Its cost is load time, which grows with the game. On SCMP_009 with four AIs, the
 - **The UI during catch-up.** Retail's UI learns about the sim through `Sync`, some of which is events. Catch-up therefore runs the sim-to-UI sync on every tick, as a played game does. M208b measures what this costs.
 - **Headless:** `--load <file>` with `--ticks` or `--ai-skirmish` catches a save up (exit 1 on a divergence) and plays on. `--save <file> --save-at <tick>` saves a game mid-run. Without them, `--load` opens the save in the window, as the Load dialog does.
 - **Not saved:** the camera, the selection, control groups, chat, and pause state. The game loads unpaused, with the camera on the player's start. These are presentation, and can come later.
+  *Done (2027-01-02): control groups. The save carries each unit's selection sets, as Moho's SSessionSaveData does, and the load puts them back on the units and gives them to `selection.lua`'s `ResetSelectionSets` before the game interface is built.*
 - **Multiplayer:** no. `InternalSaveGame` refuses while a lockstep session is active, as the UI already stops it.
 
 ## M208b — measured (2026-09-25)

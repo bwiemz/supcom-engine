@@ -8,6 +8,7 @@
 #include "core/game_state.hpp"
 #include "lua/lua_state.hpp"
 #include "lua/moho_bindings.hpp"
+#include "lua/selection_sets.hpp"
 #include "lua/session_clients.hpp"
 #include "lua/sim_bindings.hpp"
 #include "lua/sim_sync.hpp"
@@ -1176,6 +1177,42 @@ TEST_CASE("A save keeps what few entities have: a beam's setup, sounds, children
     CHECK(differs_at(osc::sim::save_sim_state(loaded), bytes) == -1);
 }
 
+TEST_CASE("A save keeps the successor an upgrading structure hands its selection to",
+          "[savegame][save]") {
+    const auto boot = [](SimState& sim) {
+        sim.set_seed(9);
+        std::vector<osc::u16> heights(129 * 129, 1024);
+        osc::map::Heightmap hm(128, 128, 1.0f / 128.0f, std::move(heights));
+        sim.set_terrain(std::make_unique<osc::map::Terrain>(std::move(hm), 0.0f, false));
+        sim.build_pathfinding_grid();
+        sim.add_army("ARMY_1", "ARMY_1");
+        sim.set_fog_of_war("none");
+        sim.set_victory_condition("sandbox");
+    };
+    LuaGuard ga;
+    SimState orig(ga.L, nullptr);
+    boot(orig);
+    std::vector<osc::sim::EntityId> ids;
+    for (const float x : {20.0f, 40.0f}) {
+        auto u = std::make_unique<Unit>();
+        u->set_army(0);
+        u->set_position({x, 8.0f, 30.0f});
+        ids.push_back(orig.entity_registry().register_entity(std::move(u)));
+    }
+    static_cast<Unit*>(orig.entity_registry().find(ids[0]))->set_selection_inheritor(ids[1]);
+
+    const std::vector<osc::u8> bytes = osc::sim::save_sim_state(orig);
+    LuaGuard gb;
+    SimState loaded(gb.L, nullptr);
+    boot(loaded);
+    REQUIRE(osc::sim::load_sim_state(loaded, bytes).empty());
+    const auto* upgrading = static_cast<const Unit*>(loaded.entity_registry().find(ids[0]));
+    const auto* next = static_cast<const Unit*>(loaded.entity_registry().find(ids[1]));
+    REQUIRE((upgrading && next));
+    CHECK(upgrading->selection_inheritor() == ids[1]);
+    CHECK_FALSE(next->selection_inheritor());
+}
+
 TEST_CASE("What an army remembers of a blip outlives a new army's coming, and a save",
           "[savegame][save][fow]") {
     const auto boot = [](SimState& sim) {
@@ -1231,4 +1268,116 @@ TEST_CASE("What an army remembers of a blip outlives a new army's coming, and a 
         CHECK(blip_of_tower(*sim, 900) == nullptr); // no such army
     }
     CHECK(blip_of_tower(orig, 2) == nullptr); // the new one has seen nothing
+}
+
+namespace {
+
+/// A UI state bound to `sim`, as the player of its first army holds it.
+struct PlayerUi {
+    osc::lua::LuaState ui;
+
+    PlayerUi(SimState& sim, lua_State* sim_lua) {
+        osc::lua::register_moho_bindings(ui, sim);
+        osc::lua::set_focus_army(sim_lua, ui.raw(), 0);
+    }
+
+    void run(const std::string& code) {
+        auto r = ui.do_string(code);
+        INFO((r.ok() ? std::string() : r.error().message));
+        REQUIRE(r.ok());
+    }
+};
+
+std::string lua_id(osc::sim::EntityId id) {
+    return std::to_string(id.moho());
+}
+
+} // namespace
+
+TEST_CASE("A save carries the selection sets of the units still in the game, by unit then name",
+          "[savegame][lua]") {
+    LuaGuard g;
+    SimState sim(g.L, nullptr);
+    const std::vector<osc::sim::EntityId> ids = setup(sim);
+    auto gone = std::make_unique<Unit>();
+    gone->set_army(0);
+    const osc::sim::EntityId gone_id = sim.entity_registry().register_entity(std::move(gone));
+    PlayerUi player(sim, g.L);
+    osc::lua::push_units_for_ui(player.ui.raw(), {ids[2], ids[0], gone_id});
+    lua_setglobal(player.ui.raw(), "units");
+    player.run(R"(
+        units[1]:AddSelectionSet('1')
+        units[2]:AddSelectionSet('abc')
+        units[2]:AddSelectionSet('1')
+        units[2]:AddSelectionSet('2')
+        units[2]:RemoveSelectionSet('2')
+        units[3]:AddSelectionSet('1')
+    )");
+    sim.entity_registry().unregister_entity(gone_id);
+
+    SavedGame save = sample_save();
+    save.selection_sets = osc::lua::selection_sets(player.ui.raw())->saved(sim.entity_registry());
+    const osc::sim::SelectionSetLabels expected = {{ids[0], "1"}, {ids[0], "abc"}, {ids[2], "1"}};
+    CHECK(save.selection_sets == expected);
+    SavedGame out;
+    REQUIRE(SavedGame::deserialize(save.serialize(), out) == SaveLoadError::None);
+    CHECK(out.selection_sets == expected);
+}
+
+TEST_CASE("A loaded game's selection sets go back on its units and to selection.lua, as Moho's "
+          "ApplyPendingSaveData",
+          "[savegame][lua]") {
+    LuaGuard g;
+    SimState sim(g.L, nullptr);
+    const std::vector<osc::sim::EntityId> ids = setup(sim);
+    const osc::sim::SelectionSetLabels labels = {
+        {ids[0], "1"}, {ids[0], "abc"}, {ids[2], "1"}, {osc::sim::EntityId::of(900, 1), "3"}};
+    PlayerUi player(sim, g.L);
+    lua_State* L = player.ui.raw();
+    const bool faf = GENERATE(false, true);
+    CAPTURE(faf);
+    player.run(std::string(faf ? "selection = {}" : R"(
+        selection = {}
+        function selection.ResetSelectionSets(sets)
+            reset = sets
+        end
+    )") + R"(
+        function import(path)
+            if path == '/lua/ui/game/selection.lua' then
+                return selection
+            end
+        end
+    )");
+    osc::lua::restore_selection_sets(L, labels);
+    lua_pushstring(L, "first");
+    lua_pushstring(L, lua_id(ids[0]).c_str());
+    lua_rawset(L, LUA_GLOBALSINDEX);
+    lua_pushstring(L, "third");
+    lua_pushstring(L, lua_id(ids[2]).c_str());
+    lua_rawset(L, LUA_GLOBALSINDEX);
+    player.run(R"(
+        local function expect(what, got, want)
+            if got ~= want then
+                error(what .. ': ' .. tostring(got) .. ', ' .. tostring(want) .. ' expected')
+            end
+        end
+        local function ids(units)
+            local out = {}
+            for _, u in units do
+                table.insert(out, u:GetEntityId())
+            end
+            return table.concat(out, ',')
+        end
+        if reset then
+            expect('set 1', ids(reset['1']), first .. ',' .. third)
+            expect('set abc', ids(reset['abc']), first)
+            expect('set 3', reset['3'], nil)
+            units = reset['abc']
+        end
+    )");
+    if (faf) {
+        osc::lua::push_units_for_ui(L, {ids[0]});
+        lua_setglobal(L, "units");
+    }
+    player.run("assert(table.concat(units[1]:GetSelectionSets(), ',') == '1,abc')");
 }

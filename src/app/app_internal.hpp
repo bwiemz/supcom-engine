@@ -23,6 +23,7 @@
 #include "lua/lua_state.hpp"
 #include "lua/network_saves.hpp"
 #include "lua/scenario_loader.hpp"
+#include "lua/selection_sets.hpp"
 #include "lua/sim_sync.hpp"
 #include "lua/special_files.hpp"
 #include "lua/url_bindings.hpp"
@@ -524,6 +525,8 @@ private:
     /// The profile whose saves a network game's go in: the UI's when the
     /// game began (the sim's thread can't ask it).
     std::string network_profile;
+    /// The game's UI's selection sets, which a network save carries.
+    std::shared_ptr<lua::SelectionSets> network_selection_sets;
     std::mutex network_saves_mutex;
     std::vector<std::pair<std::string, bool>> network_save_notices; ///< name, worked
     lua::NetworkSaves network_saves;                                ///< which files they may take

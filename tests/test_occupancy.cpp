@@ -431,6 +431,27 @@ TEST_CASE("An upgrade's unit keeps the ground its old one leaves; a cancelled on
     CHECK(grid.ground_at(40, 10));
 }
 
+TEST_CASE("An upgrade names its unit as its structure's successor, and a cancelled one none, as "
+          "Moho's CUnitUpgradeTask",
+          "[upgrade][selection]") {
+    UnitWorld w;
+    REQUIRE(w.state.do_string("old = CreateUnit('mex1', 1, 40, 10, 10) IssueUpgrade({old}, 'mex2')")
+                .ok());
+    osc::sim::Unit* old = nullptr;
+    w.sim.entity_registry().for_each_unit(
+        [&](osc::sim::Entity& e) { old = static_cast<osc::sim::Unit*>(&e); });
+    REQUIRE(old);
+    CHECK_FALSE(old->selection_inheritor());
+    w.sim.tick();
+    w.sim.tick();
+    REQUIRE(old->is_building());
+    CHECK(old->selection_inheritor() == old->build_target_id());
+    REQUIRE(w.state.do_string("IssueClearCommands({old})").ok());
+    w.sim.tick();
+    CHECK_FALSE(old->is_building());
+    CHECK_FALSE(old->selection_inheritor());
+}
+
 TEST_CASE("A structure given to another army keeps its ground under its replacement",
           "[occupancy]") {
     UnitWorld w;

@@ -239,6 +239,8 @@ void App::Window::write_due_saves() {
             path.replace(at, 6, std::to_string(tick));
         const auto start = std::chrono::steady_clock::now();
         auto save = osc::sim::save_game(*sim_state, fmt::format("tick {}", tick));
+        save.selection_sets =
+            osc::lua::selection_sets(ui_lua_state.raw())->saved(sim_state->entity_registry());
         if (app.special_files) (void)app.special_files->sign_snapshot(save);
         if (osc::lua::write_saved_game(save, path))
             spdlog::info(
@@ -736,7 +738,9 @@ void App::Window::finish_world_ui_after_post_load() {
     if (sim_state->post_loads_run() <= *world_ui_after_post_load) return;
     world_ui_after_post_load.reset();
     finish_world_ui(ui_lua_state.raw(), wld_provider, active_playback.has_value(),
-                    sim_lua_state.get(), sim_state.get(), world_interp.sync);
+                    sim_lua_state.get(), sim_state.get(), world_interp.sync,
+                    saved_selection_sets ? &*saved_selection_sets : nullptr);
+    saved_selection_sets.reset();
 }
 
 void App::Window::run_beats() {

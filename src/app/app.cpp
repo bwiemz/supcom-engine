@@ -255,6 +255,9 @@ void App::save_network_game(sim::SimState& sim, const std::string& name) {
         spdlog::warn("Network game: not saved as '{}': {}", name, why);
     } else {
         sim::SavedGame save = sim::save_game(sim, name);
+        if (network_selection_sets) {
+            save.selection_sets = network_selection_sets->saved(sim.entity_registry());
+        }
         (void)special_files->sign_snapshot(save);
         worked = lua::write_saved_game(save, path);
         if (worked) {

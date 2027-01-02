@@ -5,6 +5,7 @@
 #include "lua/lua_state.hpp"
 #include "lua/moho_bindings.hpp"
 #include "lua/mp_net_state.hpp"
+#include "lua/selection_sets.hpp"
 #include "platform/executable.hpp"
 #include "platform/paths.hpp"
 #include "platform/secrets.hpp"
@@ -411,6 +412,7 @@ int l_InternalSaveGame(lua_State* L) {
                      fs::path(file).stem().string());
     } else {
         sim::SavedGame save = sim::save_game(*sim, name);
+        save.selection_sets = selection_sets(L)->saved(sim->entity_registry());
         (void)files->sign_snapshot(save);
         worked = write_saved_game(save, file);
         errmsg = worked ? name : "nowrite"; // retail's dialog words "nowrite"

@@ -41,6 +41,11 @@ std::vector<u8> SavedGame::serialize() const {
     w.str(build);
     w.str(name);
     w.u32v(beat);
+    w.u32v(static_cast<u32>(selection_sets.size()));
+    for (const auto& [unit, set_name] : selection_sets) {
+        w.u64v(unit.key());
+        w.str(set_name);
+    }
     // The snapshot, deflated (zlib, fastest: the late game's 60 MB is mostly
     // repeated structure)
     std::vector<u8> packed;
@@ -75,6 +80,12 @@ SaveLoadError SavedGame::deserialize(const std::vector<u8>& bytes, SavedGame& ou
     save.build = r.str();
     save.name = r.str();
     save.beat = r.u32v();
+    const u32 labels = r.u32v();
+    for (u32 i = 0; i < labels && r.ok(); ++i) {
+        const EntityId unit(r.u64v());
+        std::string set_name = r.str();
+        save.selection_sets.emplace_back(unit, std::move(set_name));
+    }
     if (!r.ok()) return SaveLoadError::InvalidFormat;
     // The build first: another build's recording may not even parse.
     if (save.build != build_id()) return SaveLoadError::WrongVersion;

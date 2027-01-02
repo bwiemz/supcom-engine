@@ -402,6 +402,7 @@ void capture_unit(const Unit& u, EntityRecord& r, SideLists& out) {
     r.attached = u.attached();
     r.build_rate = u.build_rate();
     r.creator_id = u.creator_id();
+    r.selection_inheritor = u.selection_inheritor();
     const auto& econ = u.economy();
     r.mass_produced = static_cast<f32>(econ.produced_mass);
     r.energy_produced = static_cast<f32>(econ.produced_energy);

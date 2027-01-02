@@ -1934,3 +1934,110 @@ TEST_CASE("A world sound reaches the audio side's events with its names", "[user
     CHECK(events.sounds[2].cue.str() == std::string("a\0b", 3));
     CHECK(events.sounds[0].entity_id == id);
 }
+
+namespace {
+
+void hear_selection_sets(UiWorld& w) {
+    REQUIRE(w.ui.do_string(R"(
+        heard = ''
+        local selection = {
+            AddUnitToSelectionSet = function(name, unit)
+                heard = heard .. name .. ' ' .. unit:GetEntityId() .. '; '
+            end,
+        }
+        function import(path)
+            if path == '/lua/ui/game/selection.lua' then
+                return selection
+            end
+        end
+    )")
+                .ok());
+}
+
+void check_heirs(UiWorld& w, osc::sim::EntityId heir, const std::string& heard,
+                 const std::string& sets) {
+    lua_State* L = w.ui.raw();
+    osc::lua::push_units_for_ui(L, {heir});
+    lua_setglobal(L, "heir");
+    lua_pushstring(L, heard.c_str());
+    lua_setglobal(L, "want_heard");
+    lua_pushstring(L, sets.c_str());
+    lua_setglobal(L, "want_sets");
+    auto r = w.ui.do_string(R"(
+        assert(heard == want_heard, heard)
+        local sets = table.concat(heir[1]:GetSelectionSets(), ',')
+        assert(sets == want_sets, sets)
+    )");
+    INFO((r.ok() ? std::string() : r.error().message));
+    CHECK(r.ok());
+}
+
+} // namespace
+
+TEST_CASE("A unit whose creator is a factory joins the factory's selection sets as the UI first "
+          "sees it, as Moho's FinishUnitDataLinks",
+          "[userunit][selection]") {
+    const bool factory = GENERATE(true, false);
+    CAPTURE(factory);
+    UiWorld w;
+    lua_State* L = w.ui.raw();
+    REQUIRE(w.ui.do_string(std::string("return {BlueprintId = 'maker', CategoriesHash = {") +
+                           (factory ? "FACTORY" : "ENGINEER") + " = true}}")
+                .ok());
+    w.store.register_blueprint(L, osc::blueprints::BlueprintType::Unit, lua_gettop(L));
+    lua_pop(L, 1);
+    w.unit().set_blueprint_id("maker");
+    hear_selection_sets(w);
+    REQUIRE(w.ui.do_string("units[1]:AddSelectionSet('fac') units[1]:AddSelectionSet('2')").ok());
+    auto made = std::make_unique<osc::sim::Unit>();
+    made->set_army(0);
+    made->set_blueprint_id("uel0001");
+    made->set_creator_id(w.id);
+    const osc::sim::EntityId made_id = w.sim.entity_registry().register_entity(std::move(made));
+    w.sim.tick();
+
+    osc::lua::SyncQueue sync;
+    osc::app::world_beat(nullptr, &w.sim, L, sync);
+    osc::app::world_beat(nullptr, &w.sim, L, sync);
+    const std::string id = std::to_string(made_id.moho());
+    check_heirs(w, made_id, factory ? "2 " + id + "; fac " + id + "; " : "",
+                factory ? "2,fac" : "");
+}
+
+TEST_CASE("A selected unit gone from the game hands its successor its place in the selection and "
+          "its selection sets, as Moho's ~UserUnit",
+          "[userunit][selection]") {
+    const bool selected = GENERATE(true, false);
+    CAPTURE(selected);
+    UiWorld w;
+    lua_State* L = w.ui.raw();
+    osc::renderer::InputHandler input;
+    lua_pushstring(L, "__osc_input_handler");
+    lua_pushlightuserdata(L, &input);
+    lua_rawset(L, LUA_REGISTRYINDEX);
+    auto next = std::make_unique<osc::sim::Unit>();
+    next->set_army(0);
+    next->set_blueprint_id("uel0001");
+    next->add_category("SELECTABLE");
+    const osc::sim::EntityId next_id = w.sim.entity_registry().register_entity(std::move(next));
+    w.unit().set_selection_inheritor(next_id);
+    hear_selection_sets(w);
+    REQUIRE(w.ui.do_string("units[1]:AddSelectionSet('mex') units[1]:AddSelectionSet('4')").ok());
+    if (selected) {
+        input.set_selected({w.id});
+    }
+    std::unordered_set<osc::sim::EntityId> prev;
+    std::vector<std::pair<osc::sim::EntityId, osc::u32>> prev_upgrades;
+    const auto refresh = [&] { osc::app::refresh_selection(L, input, w.sim, prev, prev_upgrades); };
+    osc::lua::SyncQueue sync;
+    osc::app::world_beat(nullptr, &w.sim, L, sync, refresh);
+    w.sim.entity_registry().destroy(w.unit());
+    w.sim.tick();
+
+    osc::app::world_beat(nullptr, &w.sim, L, sync, refresh);
+    const std::string id = std::to_string(next_id.moho());
+    check_heirs(w, next_id, selected ? "4 " + id + "; mex " + id + "; " : "",
+                selected ? "4,mex" : "");
+    CHECK(input.selected() == (selected ? std::unordered_set<osc::sim::EntityId>{next_id}
+                                        : std::unordered_set<osc::sim::EntityId>{}));
+}

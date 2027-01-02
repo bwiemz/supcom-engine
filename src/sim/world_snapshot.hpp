@@ -271,6 +271,7 @@ struct EntityRecord {
     bool attached = false;       ///< Unit::attached, Moho's mIsBusy
     f32 build_rate = 0;
     EntityId creator_id{};
+    EntityId selection_inheritor{};
     f32 mass_produced = 0, energy_produced = 0;   ///< per second, when producing
     f32 mass_consumed = 0, energy_consumed = 0;   ///< per second, when consuming
     f32 mass_requested = 0, energy_requested = 0; ///< per second, asked

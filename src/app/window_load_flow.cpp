@@ -1,8 +1,9 @@
 // --load-flow-test's frame (M208a, M191 step 4): App::Window.
 //  0. the listed save loads from the front end, catches up (never a
-//     replay meanwhile), plays on, and is saved again;
+//     replay meanwhile), plays on, and is saved again with two selection
+//     sets;
 //  1. that save loads from inside the game, as the game menu's Load
-//     dialog loads it, into a fresh UI state;
+//     dialog loads it, into a fresh UI state, and its sets are back;
 //  2. back to the front end (ReturnToLobby), a fresh state again;
 //  3. the first save loads from there once more.
 
@@ -13,7 +14,8 @@ namespace osc::app {
 void App::Window::load_flow_globals() {
     lua_State* uL = ui_lua_state.raw();
     for (const auto& [name, value] : {std::pair{"__osc_load_profile", &load_flow_profile},
-                                      std::pair{"__osc_load_file", &load_flow_file}}) {
+                                      std::pair{"__osc_load_file", &load_flow_file},
+                                      std::pair{"__osc_load_group", &load_flow_group}}) {
         lua_pushstring(uL, name);
         lua_pushstring(uL, value->c_str());
         lua_rawset(uL, LUA_GLOBALSINDEX);
@@ -80,6 +82,7 @@ void App::Window::load_flow_frame() {
             next_load();
             load_flow_phase = 1;
         } else if (load_flow_phase == 1 && played_on) {
+            check_groups_in_load_flow();
             run("ReturnToLobby()");
             load_flow_front_end_frames = 0;
             load_flow_phase = 2;
@@ -103,6 +106,18 @@ void App::Window::save_again_in_load_flow() {
     load_flow_globals();
     auto saved = ui_lua_state.do_string(R"(
         if SessionIsReplay() then error('a loaded game is a replay') end
+        local own = {}
+        for id = 0, 1000 do
+            local unit = GetUnitById(tostring(id))
+            if unit and unit:GetArmy() == GetFocusArmy() then
+                table.insert(own, unit)
+            end
+        end
+        if table.getn(own) < 2 then error('the player has ' .. table.getn(own) .. ' units') end
+        local selection = import('/lua/ui/game/selection.lua')
+        selection.AddSelectionSet('1', {own[2], own[1]})
+        selection.AddSelectionSet('abc', {own[1]})
+        __osc_load_group = own[1]:GetEntityId() .. ',' .. own[2]:GetEntityId()
         local data = GetSpecialFiles('SaveGame')
         local folder = data.directory .. __osc_load_profile .. '/'
         __osc_again_file = folder .. 'again.' .. data.extension
@@ -132,6 +147,10 @@ void App::Window::save_again_in_load_flow() {
     lua_rawget(uL, LUA_GLOBALSINDEX);
     const std::string again = lua_type(uL, -1) == LUA_TSTRING ? lua_tostring(uL, -1) : "";
     lua_pop(uL, 1);
+    lua_pushstring(uL, "__osc_load_group");
+    lua_rawget(uL, LUA_GLOBALSINDEX);
+    load_flow_group = lua_type(uL, -1) == LUA_TSTRING ? lua_tostring(uL, -1) : "";
+    lua_pop(uL, 1);
     osc::sim::SavedGame save;
     const osc::u32 beat = sim_state->beat_count();
     if (osc::lua::read_saved_game(again, save) != osc::sim::SaveLoadError::None) {
@@ -143,6 +162,35 @@ void App::Window::save_again_in_load_flow() {
     }
     if (osc::fs::exists(special_files->root() / "outside.oscsave"))
         osc::test_status::fail("[FAIL] load-flow: a save was written outside its folder");
+}
+
+void App::Window::check_groups_in_load_flow() {
+    load_flow_globals();
+    auto r = ui_lua_state.do_string(R"(
+        local sets = import('/lua/ui/game/selection.lua').selectionSets
+        local function ids(units)
+            local out = {}
+            for _, u in units or {} do
+                table.insert(out, u:GetEntityId())
+            end
+            return table.concat(out, ',')
+        end
+        if ids(sets['1']) ~= __osc_load_group then
+            error('group 1 after the load: ' .. ids(sets['1']) .. ', ' .. __osc_load_group ..
+                  ' expected')
+        end
+        local first = sets['abc'] and sets['abc'][1]
+        local names = first and table.concat(first:GetSelectionSets(), ',')
+        if names ~= '1,abc' then
+            error('the first unit\'s sets after the load: ' .. tostring(names))
+        end
+        if not import('/lua/ui/game/controlgroups.lua').controls.groups['1'] then
+            error('the control group panel has no group 1 after the load')
+        end
+    )");
+    if (!r) {
+        osc::test_status::fail("[FAIL] load-flow: {}", r.error().message);
+    }
 }
 
 int App::Window::finish_load_flow() {

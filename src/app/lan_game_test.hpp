@@ -30,7 +30,9 @@
 // chat and speed change. Both runs log their checksum at kEndTick, which
 // must be the same (the players give no orders, so the resumed game must
 // arrive where the saved one did). The host pings in the saved beat: the
-// resumed game's interface must hear nothing of it.
+// resumed game's interface must hear nothing of it. Each side puts its
+// commander in group 1 before the save: its copy holds the group, and the
+// resumed game has it back.
 
 #include "core/types.hpp"
 #include "sim/entity_id.hpp"
@@ -112,6 +114,7 @@ private:
     std::string save_as_;           ///< the host saves the game as this (none: no save)
     bool save_sent_ = false;        ///< it asked to
     bool pinged_ = false;           ///< the host's ping in the saved beat went
+    bool grouped_ = false;          ///< this side's commander went into group 1 before the save
     std::string resume_;            ///< the host's lobby resumes this saved game (none: new)
     /// The game pauses, chats and changes its speed at the check, unless it
     /// saves or resumes: a pause's beats are part of a game (each beat's

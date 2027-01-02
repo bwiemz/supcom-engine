@@ -185,6 +185,8 @@ private:
     /// Once the loaded game has played on: save it again as retail's Save
     /// dialog does, and check what saving refuses.
     void save_again_in_load_flow();
+    /// The groups the game saved in phase 0 are back in phase 1's load.
+    void check_groups_in_load_flow();
     /// The loads' resume ticks against the plan.
     int finish_load_flow();
 
@@ -408,6 +410,7 @@ private:
     osc::u32 load_flow_front_end_frames = 0;
     std::string load_flow_profile;
     std::string load_flow_file;
+    std::string load_flow_group; ///< the units of the group saved in phase 0, by id
     /// --lan-game-host / --lan-game-join: retail's LAN lobby, from here to
     /// a game in lockstep with the other process (M218c).
     std::optional<osc::app::LanGameTest> lan_game;
@@ -430,6 +433,8 @@ private:
     /// OnFirstUpdate, once after the game's first tick (each game's).
     bool first_update_fired = false;
     std::optional<osc::u32>& world_ui_after_post_load = app.world_ui_after_post_load;
+    /// The loaded game's selection sets, for its interface's first beat.
+    std::optional<sim::SelectionSetLabels> saved_selection_sets;
     /// Build the waiting interface once the post-load has run.
     void finish_world_ui_after_post_load();
 };
