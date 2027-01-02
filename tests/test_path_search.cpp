@@ -15,6 +15,7 @@
 #include "sim/path_finder.hpp"
 #include "sim/path_search.hpp"
 #include "sim/path_tables.hpp"
+#include "support/terrain.hpp"
 
 #include <algorithm>
 #include <array>
@@ -42,18 +43,14 @@ using osc::sim::path::PathFinder;
 using osc::sim::path::PathQueue;
 using osc::sim::path::PathWorld;
 using osc::sim::path::SearchType;
+using osc::test::flat_terrain;
+using osc::test::land_class;
 namespace oc = osc::blueprints::occupancy;
 namespace path = osc::sim::path;
 
 namespace {
 
 constexpr u32 kMap = 256;
-
-std::unique_ptr<osc::map::Terrain> flat_terrain(u32 size) {
-    std::vector<osc::u16> heights(static_cast<size_t>(size + 1) * (size + 1), 1280);
-    osc::map::Heightmap hm(size, size, 1.0f / 128.0f, std::move(heights));
-    return std::make_unique<osc::map::Terrain>(std::move(hm), 0.0f, false);
-}
 
 /// A lake 5 deep over vertices [100, 200] each way, with an island over
 /// [140, 160]: no land unit reaches the island.
@@ -69,17 +66,6 @@ std::unique_ptr<osc::map::Terrain> lake_terrain(u32 size) {
     }
     osc::map::Heightmap hm(size, size, 1.0f / 128.0f, std::move(heights));
     return std::make_unique<osc::map::Terrain>(std::move(hm), 5.0f, true);
-}
-
-NamedFootprint land_class(int size) {
-    NamedFootprint f;
-    f.name = "Land";
-    f.size_x = static_cast<u8>(size);
-    f.size_z = static_cast<u8>(size);
-    f.caps = oc::kLand;
-    f.max_water_depth = 0.05f;
-    f.max_slope = 0.75f;
-    return f;
 }
 
 /// A 256 x 256 flat map with land classes 1x1, 3x3 and 5x5.

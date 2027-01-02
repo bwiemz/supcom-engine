@@ -8,15 +8,16 @@
 
 #include "map/heightmap.hpp"
 #include "renderer/camera.hpp"
+#include "support/terrain.hpp"
 
 #include <array>
 #include <cmath>
-#include <vector>
 
 using namespace osc;
 using namespace osc::renderer;
 using Catch::Matchers::WithinAbs;
 using Catch::Matchers::WithinRel;
+using osc::test::flat_heightmap;
 
 namespace {
 
@@ -24,11 +25,6 @@ constexpr f32 kW = 1024.0f;
 constexpr f32 kH = 768.0f;
 constexpr f32 kAspect = kW / kH;
 constexpr f32 kGround = 10.0f;
-
-map::Heightmap flat() {
-    return {256, 256, 1.0f / 128.0f,
-            std::vector<u16>(257 * 257, static_cast<u16>(kGround * 128.0f))};
-}
 
 /// A camera over the flat map, its view held at (x, z), `zoom` wide.
 Camera camera_at(const map::Heightmap& ground, f32 x, f32 z, f32 zoom) {
@@ -77,7 +73,7 @@ TEST_CASE("Moho's orthographic projection, flipped for Vulkan, with its shift", 
 }
 
 TEST_CASE("Ortho, the view is from straight above the focus, -z at the top", "[camera]") {
-    const auto ground = flat();
+    const auto ground = flat_heightmap(kGround);
     Camera cam = camera_at(ground, 128.0f, 128.0f, 80.0f);
     const std::array<f32, 3> focus = {cam.focus_x(), cam.focus_y(), cam.focus_z()};
     const auto before = cam.view_proj(kAspect);
@@ -133,7 +129,7 @@ TEST_CASE("Ortho, the view is from straight above the focus, -z at the top", "[c
 }
 
 TEST_CASE("Ortho, the view doesn't shake (CanShake)", "[camera]") {
-    const auto ground = flat();
+    const auto ground = flat_heightmap(kGround);
     Camera cam = camera_at(ground, 100.0f, 140.0f, 60.0f);
     cam.set_ortho(true);
     const auto still = cam.view_proj(kAspect);
@@ -145,7 +141,7 @@ TEST_CASE("Ortho, the view doesn't shake (CanShake)", "[camera]") {
 }
 
 TEST_CASE("Ortho, a pixel's ray is straight down from over the point it shows", "[camera]") {
-    const auto ground = flat();
+    const auto ground = flat_heightmap(kGround);
     Camera cam = camera_at(ground, 120.0f, 90.0f, 70.0f);
     cam.set_ortho(true);
     const auto vp = cam.view_proj(kAspect);
@@ -176,7 +172,7 @@ TEST_CASE("Ortho, a pixel's ray is straight down from over the point it shows", 
 }
 
 TEST_CASE("Ortho, zoom and pan go on as in perspective", "[camera]") {
-    const auto ground = flat();
+    const auto ground = flat_heightmap(kGround);
     Camera cam = camera_at(ground, 128.0f, 128.0f, 100.0f);
     Camera ortho = camera_at(ground, 128.0f, 128.0f, 100.0f);
     ortho.set_ortho(true);

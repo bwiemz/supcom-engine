@@ -2,6 +2,7 @@
 
 #include "blueprints/blueprint_store.hpp"
 #include "sim/blueprint_categories.hpp"
+#include "support/lua_guard.hpp"
 
 extern "C" {
 #include <lauxlib.h>
@@ -11,12 +12,9 @@ extern "C" {
 #include <string>
 #include <unordered_set>
 
-namespace {
+using osc::test::LuaGuard;
 
-struct LuaGuard {
-    lua_State* L = lua_open();
-    ~LuaGuard() { lua_close(L); }
-};
+namespace {
 
 std::unordered_set<std::string> categories_of(const char* bp_source) {
     LuaGuard g;

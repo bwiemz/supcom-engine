@@ -2,6 +2,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "renderer/range_overlays.hpp"
+#include "support/lua_guard.hpp"
 
 extern "C" {
 #include <lauxlib.h>
@@ -30,13 +31,9 @@ using osc::renderer::RangeUnit;
 using osc::renderer::WeaponRangeCategory;
 using osc::sim::CategoryExpr;
 using osc::sim::WeaponRangeRecord;
+using osc::test::LuaGuard;
 
 namespace {
-
-struct LuaGuard {
-    lua_State* L = lua_open();
-    ~LuaGuard() { lua_close(L); }
-};
 
 /// A tank: a direct-fire gun (blueprint weapon 0, 3 to 20), an anti-air one
 /// (1, 0 to 30), and a death weapon (2, uncategorised)

@@ -2,6 +2,7 @@
 
 #include "renderer/recon_view.hpp"
 #include "sim/world_snapshot.hpp"
+#include "support/ids.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -12,6 +13,7 @@
 #include <vector>
 
 using namespace osc;
+using osc::test::eid;
 using renderer::ReconView;
 using renderer::Sight;
 
@@ -19,10 +21,6 @@ namespace {
 
 /// Army 0's senses in these tests.
 enum class VisFlag : u8 { None = 0, Vision = 1, Radar = 2, Sonar = 4, Omni = 8 };
-
-sim::EntityId eid(u32 moho) {
-    return sim::EntityId::of(moho, 1);
-}
 
 /// A 256 x 256 world of three armies (0 the player's), whose snapshot the
 /// tests edit between ticks.

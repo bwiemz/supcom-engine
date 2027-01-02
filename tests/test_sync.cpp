@@ -11,6 +11,7 @@
 #include "sim/sim_state.hpp"
 #include "sim/unit.hpp"
 #include "sim/unit_command.hpp"
+#include "support/lua_guard.hpp"
 
 extern "C" {
 #include <lua.h>
@@ -22,13 +23,9 @@ extern "C" {
 
 using osc::sim::SimState;
 using osc::sim::Unit;
+using osc::test::LuaGuard;
 
 namespace {
-
-struct LuaGuard {
-    lua_State* L = lua_open();
-    ~LuaGuard() { lua_close(L); }
-};
 
 // Populate a sim with an identical starting layout; the commanders' ids.
 std::vector<osc::sim::EntityId> populate(SimState& sim) {

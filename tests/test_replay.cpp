@@ -16,6 +16,8 @@
 #include "sim/sim_state.hpp"
 #include "sim/unit.hpp"
 #include "sim/unit_command.hpp"
+#include "support/lua_guard.hpp"
+#include "support/orders.hpp"
 #include "support/tick_until.hpp"
 
 extern "C" {
@@ -34,14 +36,11 @@ using osc::sim::ScheduledCommand;
 using osc::sim::SimState;
 using osc::sim::Unit;
 using osc::sim::UnitCommand;
+using osc::test::LuaGuard;
+using osc::test::move_to;
 using osc::test::tick_until;
 
 namespace {
-
-struct LuaGuard {
-    lua_State* L = lua_open();
-    ~LuaGuard() { lua_close(L); }
-};
 
 // Identical initial world in both the recorded and replayed sims (a real replay
 // gets this from the deterministic map/scenario setup).
@@ -57,13 +56,6 @@ std::vector<EntityId> setup(SimState& sim) {
         ids.push_back(sim.entity_registry().register_entity(std::move(u)));
     }
     return ids;
-}
-
-UnitCommand move_to(osc::f32 x, osc::f32 z) {
-    UnitCommand c;
-    c.type = CommandType::Move;
-    c.target_pos = {x, 0.0f, z};
-    return c;
 }
 
 } // namespace

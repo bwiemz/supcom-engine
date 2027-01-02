@@ -9,6 +9,7 @@
 #include "sim/shield.hpp"
 #include "sim/sim_state.hpp"
 #include "sim/unit.hpp"
+#include "support/lua_guard.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -24,13 +25,9 @@ using osc::app::busiest_battle;
 using osc::app::RenderBench;
 using osc::sim::SimState;
 using osc::sim::Unit;
+using osc::test::LuaGuard;
 
 namespace {
-
-struct LuaGuard {
-    lua_State* L = lua_open();
-    ~LuaGuard() { lua_close(L); }
-};
 
 void unit_at(SimState& sim, osc::i32 army, osc::f32 x, osc::f32 z) {
     auto u = std::make_unique<Unit>();

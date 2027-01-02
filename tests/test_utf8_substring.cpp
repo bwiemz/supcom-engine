@@ -4,10 +4,12 @@
 #include "lua/lua_state.hpp"
 #include "lua/sim_bindings.hpp"
 #include "sim/sim_state.hpp"
+#include "support/lua.hpp"
 
 #include <string>
 
 using osc::lua::utf8_substring;
+using osc::test::error_of;
 
 TEST_CASE("STR_Utf8SubString counts characters from 1", "[lua][strings]") {
     CHECK(utf8_substring("Gunship.", 1, 4) == "Guns");
@@ -23,14 +25,9 @@ TEST_CASE("STR_Utf8SubString counts characters from 1", "[lua][strings]") {
 
 namespace {
 
-std::string error_of(osc::lua::LuaState& state, const char* code) {
-    auto r = state.do_string(code);
-    return r.ok() ? std::string() : r.error().message;
-}
-
 void check_hex(osc::lua::LuaState& state) {
     const auto itox = [&](const char* arg) {
-        return error_of(state, ("error(STR_itox(" + std::string(arg) + "), 0)").c_str());
+        return error_of(state, "error(STR_itox(" + std::string(arg) + "), 0)");
     };
     CHECK(itox("255") == "FF");
     CHECK(itox("0") == "0");
@@ -42,7 +39,7 @@ void check_hex(osc::lua::LuaState& state) {
     CHECK(itox("").ends_with("expected 1 args, but got 0"));
 
     const auto xtoi = [&](const char* arg) {
-        return error_of(state, ("error(tostring(STR_xtoi(" + std::string(arg) + ")), 0)").c_str());
+        return error_of(state, "error(tostring(STR_xtoi(" + std::string(arg) + ")), 0)");
     };
     CHECK(xtoi("'1F'") == "31");
     CHECK(xtoi("'1f'") == "31");

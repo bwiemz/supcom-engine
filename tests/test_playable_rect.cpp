@@ -2,8 +2,10 @@
 
 #include "renderer/playable_rect.hpp"
 #include "sim/world_snapshot.hpp"
+#include "support/ids.hpp"
 
 using namespace osc;
+using osc::test::eid;
 using renderer::clamp_playable_rect;
 using renderer::PlayableRect;
 using renderer::UserPlayableRect;
@@ -12,10 +14,6 @@ namespace {
 
 bool same(const std::optional<PlayableRect>& r, i32 x0, i32 z0, i32 x1, i32 z1) {
     return r && r->x0 == x0 && r->z0 == z0 && r->x1 == x1 && r->z1 == z1;
-}
-
-sim::EntityId eid(u32 moho) {
-    return sim::EntityId::of(moho, 1);
 }
 
 void add(sim::WorldSnapshot& snap, u32 id, f32 x, f32 z) {

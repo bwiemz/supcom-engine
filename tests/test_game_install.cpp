@@ -2,46 +2,20 @@
 
 #include "platform/game_install.hpp"
 #include "platform/steam_library.hpp"
+#include "support/files.hpp"
+#include "support/temp_path.hpp"
 
 #include <filesystem>
-#include <fstream>
 #include <map>
-#include <random>
 #include <string>
 
 using namespace osc::platform;
+using osc::test::fake_env;
+using osc::test::TempDir;
+using osc::test::write_file;
 namespace fs = std::filesystem;
 
 namespace {
-
-struct TempDir {
-    fs::path path;
-    TempDir() {
-        std::random_device rd;
-        path = fs::temp_directory_path() /
-               ("osc_install_test_" + std::to_string(rd()) + std::to_string(rd()));
-        fs::create_directories(path);
-    }
-    ~TempDir() {
-        std::error_code ec;
-        fs::remove_all(path, ec);
-    }
-    TempDir(const TempDir&) = delete;
-    TempDir& operator=(const TempDir&) = delete;
-};
-
-void write_file(const fs::path& p, const std::string& contents) {
-    fs::create_directories(p.parent_path());
-    std::ofstream(p, std::ios::binary) << contents;
-}
-
-EnvLookup fake_env(std::map<std::string, std::string> vars) {
-    return [vars = std::move(vars)](const char* key) -> std::optional<std::string> {
-        auto it = vars.find(key);
-        if (it == vars.end()) return std::nullopt;
-        return it->second;
-    };
-}
 
 // Shaped like a real Linux Steam libraryfolders.vdf with two libraries.
 std::string library_folders_vdf(const fs::path& lib0, const fs::path& lib1) {
@@ -137,16 +111,16 @@ TEST_CASE("appmanifest installdir is extracted", "[platform][install]") {
 }
 
 TEST_CASE("find_steam_app finds FA in a secondary library", "[platform][install]") {
-    TempDir tmp;
-    fs::path fa = make_steam_tree(tmp.path);
-    auto found = find_steam_app(
-        kForgedAllianceAppId, {tmp.path / "home" / ".local" / "share" / "Steam"});
+    TempDir tmp("osc_install_test");
+    fs::path fa = make_steam_tree(tmp.path());
+    auto found =
+        find_steam_app(kForgedAllianceAppId, {tmp.path() / "home" / ".local" / "share" / "Steam"});
     REQUIRE(found.has_value());
     CHECK(fs::equivalent(*found, fa));
 
-    CHECK_FALSE(find_steam_app(12345, {tmp.path / "home" / ".local" / "share" / "Steam"})
-                    .has_value());
-    CHECK_FALSE(find_steam_app(kForgedAllianceAppId, {tmp.path / "nowhere"}).has_value());
+    CHECK_FALSE(
+        find_steam_app(12345, {tmp.path() / "home" / ".local" / "share" / "Steam"}).has_value());
+    CHECK_FALSE(find_steam_app(kForgedAllianceAppId, {tmp.path() / "nowhere"}).has_value());
 }
 
 TEST_CASE("fa_path.lua parser handles escaped Windows paths", "[platform][install]") {
@@ -158,9 +132,9 @@ TEST_CASE("fa_path.lua parser handles escaped Windows paths", "[platform][instal
 #ifndef _WIN32
 
 TEST_CASE("locate_game_install falls back to Steam retail FA", "[platform][install]") {
-    TempDir tmp;
-    fs::path fa = make_steam_tree(tmp.path);
-    auto env = fake_env({{"HOME", (tmp.path / "home").string()}});
+    TempDir tmp("osc_install_test");
+    fs::path fa = make_steam_tree(tmp.path());
+    auto env = fake_env({{"HOME", (tmp.path() / "home").string()}});
 
     auto result = locate_game_install({}, env);
     REQUIRE(result.install.has_value());
@@ -171,14 +145,14 @@ TEST_CASE("locate_game_install falls back to Steam retail FA", "[platform][insta
 
 #ifdef __APPLE__
     // macOS: Windows Steam in a CrossOver bottle
-    TempDir mac;
-    const fs::path steam = mac.path / "home" / "Library" / "Application Support" / "CrossOver" /
+    TempDir mac("osc_install_test");
+    const fs::path steam = mac.path() / "home" / "Library" / "Application Support" / "CrossOver" /
                            "Bottles" / "Steam" / "drive_c" / "Program Files (x86)" / "Steam";
     write_file(steam / "steamapps" / "appmanifest_9420.acf", kFaManifest);
     const fs::path bottled = steam / "steamapps" / "common" / "Supreme Commander Forged Alliance";
     write_file(bottled / "bin" / "SupComDataPath.lua", "path = {}\n");
     auto bottle_result =
-        locate_game_install({}, fake_env({{"HOME", (mac.path / "home").string()}}));
+        locate_game_install({}, fake_env({{"HOME", (mac.path() / "home").string()}}));
     REQUIRE(bottle_result.install.has_value());
     CHECK(bottle_result.install->source == "steam");
     CHECK(fs::equivalent(bottle_result.install->fa_path, bottled));
@@ -186,11 +160,11 @@ TEST_CASE("locate_game_install falls back to Steam retail FA", "[platform][insta
 }
 
 TEST_CASE("locate_game_install prefers FAF when its init exists", "[platform][install]") {
-    TempDir tmp;
-    fs::path fa = make_steam_tree(tmp.path);
-    fs::path faf = tmp.path / "home" / ".faforever";
+    TempDir tmp("osc_install_test");
+    fs::path fa = make_steam_tree(tmp.path());
+    fs::path faf = tmp.path() / "home" / ".faforever";
     write_file(faf / "bin" / "init_faf.lua", "-- faf\n");
-    auto env = fake_env({{"HOME", (tmp.path / "home").string()}});
+    auto env = fake_env({{"HOME", (tmp.path() / "home").string()}});
 
     auto result = locate_game_install({}, env);
     REQUIRE(result.install.has_value());
@@ -202,11 +176,11 @@ TEST_CASE("locate_game_install prefers FAF when its init exists", "[platform][in
 }
 
 TEST_CASE("CLI hints and env override discovery", "[platform][install]") {
-    TempDir tmp;
-    make_steam_tree(tmp.path);
-    fs::path custom = tmp.path / "custom_fa";
+    TempDir tmp("osc_install_test");
+    make_steam_tree(tmp.path());
+    fs::path custom = tmp.path() / "custom_fa";
     write_file(custom / "bin" / "SupComDataPath.lua", "path = {}\n");
-    auto env = fake_env({{"HOME", (tmp.path / "home").string()}});
+    auto env = fake_env({{"HOME", (tmp.path() / "home").string()}});
 
     GameInstallHints hints;
     hints.fa_path = custom;
@@ -216,8 +190,8 @@ TEST_CASE("CLI hints and env override discovery", "[platform][install]") {
     CHECK(from_cli.install->fa_path == custom);
     CHECK(from_cli.install->init_file == custom / "bin" / "SupComDataPath.lua");
 
-    auto env2 = fake_env({{"HOME", (tmp.path / "home").string()},
-                          {"OSC_FA_PATH", custom.string()}});
+    auto env2 =
+        fake_env({{"HOME", (tmp.path() / "home").string()}, {"OSC_FA_PATH", custom.string()}});
     auto from_env = locate_game_install({}, env2);
     REQUIRE(from_env.install.has_value());
     CHECK(from_env.install->source == "env");
@@ -227,13 +201,13 @@ TEST_CASE("CLI hints and env override discovery", "[platform][install]") {
 TEST_CASE("FAF data given with an FA path runs FAF's init over that FA", "[platform][install]") {
     // --faf-data <dir> --fa-path <fa>: FAF's bin/init_faf.lua, over the FA
     // install named (it had run retail's init, while logging the FAF data).
-    TempDir tmp;
-    make_steam_tree(tmp.path);
-    fs::path custom = tmp.path / "custom_fa";
+    TempDir tmp("osc_install_test");
+    make_steam_tree(tmp.path());
+    fs::path custom = tmp.path() / "custom_fa";
     write_file(custom / "bin" / "SupComDataPath.lua", "path = {}\n");
-    fs::path faf = tmp.path / "fafdata";
+    fs::path faf = tmp.path() / "fafdata";
     write_file(faf / "bin" / "init_faf.lua", "-- faf\n");
-    auto env = fake_env({{"HOME", (tmp.path / "home").string()}});
+    auto env = fake_env({{"HOME", (tmp.path() / "home").string()}});
 
     GameInstallHints hints;
     hints.fa_path = custom;
@@ -247,8 +221,8 @@ TEST_CASE("FAF data given with an FA path runs FAF's init over that FA", "[platf
 }
 
 TEST_CASE("locate_game_install explains a failed search", "[platform][install]") {
-    TempDir tmp;
-    auto env = fake_env({{"HOME", (tmp.path / "empty_home").string()}});
+    TempDir tmp("osc_install_test");
+    auto env = fake_env({{"HOME", (tmp.path() / "empty_home").string()}});
     auto result = locate_game_install({}, env);
     CHECK_FALSE(result.install.has_value());
     CHECK_FALSE(result.searched.empty());
@@ -257,20 +231,20 @@ TEST_CASE("locate_game_install explains a failed search", "[platform][install]")
 TEST_CASE(
     "OSC_RETAIL_ONLY=1 runs retail's init, never FAF's, and finds FA through FAF's fa_path.lua",
     "[platform][install]") {
-    TempDir tmp;
-    fs::path faf = tmp.path / "home" / ".faforever";
+    TempDir tmp("osc_install_test");
+    fs::path faf = tmp.path() / "home" / ".faforever";
     write_file(faf / "bin" / "init_faf.lua", "-- faf\n");
-    std::map<std::string, std::string> vars{{"HOME", (tmp.path / "home").string()},
+    std::map<std::string, std::string> vars{{"HOME", (tmp.path() / "home").string()},
                                             {"OSC_RETAIL_ONLY", "1"},
                                             {"OSC_FAF_DATA", faf.string()}};
     CHECK_FALSE(locate_game_install({}, fake_env(vars)).install.has_value());
 
-    make_steam_tree(tmp.path);
+    make_steam_tree(tmp.path());
     auto steam = locate_game_install({}, fake_env(vars));
     REQUIRE(steam.install.has_value());
     CHECK(steam.install->source == "steam");
 
-    fs::path elsewhere = tmp.path / "elsewhere";
+    fs::path elsewhere = tmp.path() / "elsewhere";
     write_file(elsewhere / "bin" / "SupComDataPath.lua", "-- retail\n");
     write_file(faf / "fa_path.lua", "fa_path = \"" + elsewhere.generic_string() + "\"\n");
     auto named = locate_game_install({}, fake_env(vars));
@@ -282,7 +256,7 @@ TEST_CASE(
     CHECK(locate_game_install({}, fake_env(vars)).install->source == "env");
 
     // The gate on a Mac that names its game only through OSC_FA_PATH.
-    fs::path pinned = tmp.path / "pinned";
+    fs::path pinned = tmp.path() / "pinned";
     write_file(pinned / "bin" / "SupComDataPath.lua", "-- retail\n");
     vars["OSC_RETAIL_ONLY"] = "1";
     vars["OSC_FA_PATH"] = pinned.string();

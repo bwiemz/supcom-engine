@@ -21,6 +21,7 @@
 #include "sim/unit_command.hpp"
 #include "sim/weapon.hpp"
 #include "sim/world_snapshot.hpp"
+#include "support/lua_guard.hpp"
 
 extern "C" {
 #include <lauxlib.h>
@@ -41,13 +42,9 @@ using osc::sim::CommandType;
 using osc::sim::SimState;
 using osc::sim::Unit;
 using osc::sim::UnitCommand;
+using osc::test::LuaGuard;
 
 namespace {
-
-struct LuaGuard {
-    lua_State* L = lua_open();
-    ~LuaGuard() { lua_close(L); }
-};
 
 /// Two armies, a gunned tank each, as every sim here starts.
 std::vector<osc::sim::EntityId> setup(SimState& sim) {

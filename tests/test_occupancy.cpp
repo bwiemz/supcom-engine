@@ -19,6 +19,7 @@
 #include "sim/sim_snapshot.hpp"
 #include "sim/sim_state.hpp"
 #include "sim/unit.hpp"
+#include "support/lua_guard.hpp"
 
 #include <algorithm>
 
@@ -41,6 +42,7 @@ using osc::sim::EntityId;
 using osc::sim::GroundOccupant;
 using osc::sim::OccupancyGrid;
 using osc::sim::OccupancyRect;
+using osc::test::LuaGuard;
 namespace oc = osc::blueprints::occupancy;
 
 namespace {
@@ -78,11 +80,6 @@ constexpr Footprint kVehicle2x2 = fp(2, oc::kLand, 0.05f, 0, 0.75f);
 constexpr Footprint kAmphibious3x3 = fp(3, oc::kLand | oc::kSeabed, 25, 0, 0.75f);
 constexpr Footprint kWaterLand1x1 = fp(1, oc::kLand | oc::kWater, 1, 0.1f, 0.75f);
 constexpr Footprint kWater3x3 = fp(3, oc::kWater, 0, 0.25f, 0);
-
-struct LuaGuard {
-    lua_State* L = lua_open();
-    ~LuaGuard() { lua_close(L); }
-};
 
 } // namespace
 

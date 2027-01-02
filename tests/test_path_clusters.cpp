@@ -19,6 +19,8 @@
 #include "sim/saved_game.hpp"
 #include "sim/sim_snapshot.hpp"
 #include "sim/sim_state.hpp"
+#include "support/lua_guard.hpp"
+#include "support/terrain.hpp"
 #include "support/tick_until.hpp"
 
 extern "C" {
@@ -49,6 +51,9 @@ using osc::sim::path::ClusterMap;
 using osc::sim::path::ClusterNode;
 using osc::sim::path::ClusterRef;
 using osc::sim::path::OccupationWindow;
+using osc::test::flat_terrain;
+using osc::test::land_class;
+using osc::test::LuaGuard;
 namespace oc = osc::blueprints::occupancy;
 namespace path = osc::sim::path;
 
@@ -115,24 +120,6 @@ double reference_cost(const OccupationWindow& w, ClusterNode from, ClusterNode t
     return dist[static_cast<size_t>(to.z * 9 + to.x)];
 }
 
-/// A flat, dry `size` x `size` map.
-std::unique_ptr<osc::map::Terrain> flat_terrain(u32 size) {
-    std::vector<u16> heights(static_cast<size_t>(size + 1) * (size + 1), 1280);
-    osc::map::Heightmap hm(size, size, 1.0f / 128.0f, std::move(heights));
-    return std::make_unique<osc::map::Terrain>(std::move(hm), 0.0f, false);
-}
-
-NamedFootprint land_class(int size, const char* name) {
-    NamedFootprint f;
-    f.name = name;
-    f.size_x = static_cast<u8>(size);
-    f.size_z = static_cast<u8>(size);
-    f.caps = oc::kLand;
-    f.max_water_depth = 0.05f;
-    f.max_slope = 0.75f;
-    return f;
-}
-
 /// Every cluster of `a` and `b` alike: built, and the same content.
 bool same_clusters(const ClusterMap& a, const ClusterMap& b) {
     for (u32 level = 1; level <= path::kClusterLevels; ++level) {
@@ -146,11 +133,6 @@ bool same_clusters(const ClusterMap& a, const ClusterMap& b) {
     }
     return true;
 }
-
-struct LuaGuard {
-    lua_State* L = lua_open();
-    ~LuaGuard() { lua_close(L); }
-};
 
 /// A stand-in source: every window open, counting the windows it is asked
 /// for.

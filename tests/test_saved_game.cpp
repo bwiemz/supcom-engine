@@ -25,6 +25,8 @@
 #include "sim/state_io.hpp"
 #include "sim/unit.hpp"
 #include "sim/unit_command.hpp"
+#include "support/lua_guard.hpp"
+#include "support/orders.hpp"
 #include "support/tick_until.hpp"
 #include "ui/ui_control.hpp"
 
@@ -49,14 +51,11 @@ using osc::sim::SaveLoadError;
 using osc::sim::SimState;
 using osc::sim::Unit;
 using osc::sim::UnitCommand;
+using osc::test::LuaGuard;
+using osc::test::move_to;
 using osc::test::tick_until;
 
 namespace {
-
-struct LuaGuard {
-    lua_State* L = lua_open();
-    ~LuaGuard() { lua_close(L); }
-};
 
 /// The same world in every sim, as a scenario would build it.
 std::vector<osc::sim::EntityId> setup(SimState& sim) {
@@ -97,13 +96,6 @@ bool ui_says_recorded(SimState& sim) {
     const bool recorded = lua_toboolean(ui.raw(), -1) != 0;
     lua_pop(ui.raw(), 1);
     return recorded;
-}
-
-UnitCommand move_to(osc::f32 x, osc::f32 z) {
-    UnitCommand c;
-    c.type = CommandType::Move;
-    c.target_pos = {x, 0.0f, z};
-    return c;
 }
 
 /// A player's order, as the UI gives one between ticks.

@@ -11,6 +11,7 @@
 #include "renderer/map_border.hpp"
 #include "renderer/mesh_cache.hpp"
 #include "renderer/shadow_camera.hpp"
+#include "support/lua_guard.hpp"
 
 extern "C" {
 #include <lua.h>
@@ -23,13 +24,9 @@ extern "C" {
 using namespace osc;
 using namespace osc::renderer;
 using Catch::Matchers::WithinAbs;
+using osc::test::LuaGuard;
 
 namespace {
-
-struct LuaGuard {
-    lua_State* L = lua_open();
-    ~LuaGuard() { lua_close(L); }
-};
 
 /// MapBorderAdd's list in the registry, as l_MapBorderAdd keeps it.
 void set_border_list(lua_State* L, const std::vector<const char*>& meshes) {
