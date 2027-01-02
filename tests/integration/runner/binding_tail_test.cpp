@@ -319,12 +319,22 @@ void test_binding_tail(TestContext& ctx) {
                                     "end return false end)()",
                                     unit));
     };
+    const auto counted = [&](int tanks) {
+        return lua_true(
+            ctx.lua_state,
+            fmt::format("ArmyBrains[1]:GetCurrentUnits(categories.uel0201) == {}", tanks));
+    };
+    t.check(counted(2), "GetCurrentUnits counts the finished tanks, not the one being built");
     run_lua(ctx, "__osc_bt_killed:Kill() __osc_bt_destroyed:Destroy()");
     t.check(listed("__osc_bt_killed") && listed("__osc_bt_destroyed"),
             "GetListOfUnits lists a unit killed and one destroyed this tick");
+    t.check(counted(2), "GetCurrentUnits counts a unit killed and one destroyed this tick");
     tick_for(ctx, 1);
     t.check(listed("__osc_bt_killed") && !listed("__osc_bt_destroyed"),
             "GetListOfUnits lists a dying unit, not one destroyed a tick ago");
+    t.check(counted(1), "GetCurrentUnits counts a dying unit, not one destroyed a tick ago");
+    t.check(!lua_true(ctx.lua_state, "pcall(ArmyBrains[1].GetCurrentUnits, ArmyBrains[1])"),
+            "GetCurrentUnits takes a category");
 
     (void)spawn_unit(ctx, "__osc_bt_builder", "uel0105", "ARMY_3", {sx + 10, sz - 15});
     (void)spawn_unit(ctx, "__osc_bt_quitter", "uel0105", "ARMY_3", {sx + 25, sz - 15});

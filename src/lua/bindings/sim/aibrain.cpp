@@ -492,23 +492,34 @@ static int brain_IsDefeated(lua_State* L) {
     return 1;
 }
 
-static int brain_GetCurrentUnits(lua_State* L) {
-    auto* brain = check_brain(L);
+static f64 category_stat(lua_State* L, const sim::ArmyBrain& brain, const char* stat, int cat_idx) {
+    const auto* per_bp = brain.blueprint_stats(stat);
     auto* sim = get_sim(L);
-    if (!brain || !sim) { lua_pushnumber(L, 0); return 1; }
-
-    // Optional category filter (arg 2 — EntityCategory userdata or legacy table)
-    if (is_category_arg(L, 2)) {
-        const osc::lua::CategoryMatcher category(L, 2);
-        i32 count = 0;
-        sim->entity_registry().for_each_army_unit(brain->index(), [&](const sim::Unit& u) {
-            if (!u.destroyed() && category.matches(u.category_bits())) count++;
-        });
-        lua_pushnumber(L, count);
-    } else {
-        // No category filter — return total unit count
-        lua_pushnumber(L, brain->get_unit_cost_total(sim->entity_registry()));
+    const auto* store = sim ? sim->blueprint_store() : nullptr;
+    f64 total = 0.0;
+    if (per_bp && is_category_arg(L, cat_idx)) {
+        if (const auto* index = sim::get_blueprint_category_index(L, store)) {
+            const CategoryMatcher category(L, cat_idx);
+            for (const auto& [bp_id, value] : *per_bp) {
+                if (const auto* entry = index->find(bp_id);
+                    entry && category.matches(entry->bits, true)) {
+                    total += value;
+                }
+            }
+        }
     }
+    return total;
+}
+
+// Moho's cfunc_CAiBrainGetCurrentUnitsL
+static int brain_GetCurrentUnits(lua_State* L) {
+    const int n = lua_gettop(L);
+    if (n != 2) {
+        return arg_count_error(L, "Return how many units of the given categories exist", 2, n);
+    }
+    const auto* brain = check_brain(L);
+    const f64 active = brain ? category_stat(L, *brain, "Units_Active", 2) : 0.0;
+    lua_pushnumber(L, static_cast<i32>(active));
     return 1;
 }
 
@@ -815,22 +826,7 @@ static int brain_GetBlueprintStat(lua_State* L) {
     auto* brain = check_brain(L);
     if (!brain) { lua_pushnumber(L, 0); return 1; }
     const char* stat_name = luaL_checkstring(L, 2);
-    const auto* per_bp = brain->blueprint_stats(stat_name);
-    auto* sim = get_sim(L);
-    const auto* store = sim ? sim->blueprint_store() : nullptr;
-    f64 total = 0.0;
-    if (per_bp && is_category_arg(L, 3)) {
-        if (const auto* index = sim::get_blueprint_category_index(L, store)) {
-            const CategoryMatcher category(L, 3);
-            for (const auto& [bp_id, value] : *per_bp) {
-                if (const auto* entry = index->find(bp_id);
-                    entry && category.matches(entry->bits, true)) {
-                    total += value;
-                }
-            }
-        }
-    }
-    lua_pushnumber(L, total);
+    lua_pushnumber(L, category_stat(L, *brain, stat_name, 3));
     return 1;
 }
 
