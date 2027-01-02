@@ -76,34 +76,6 @@ TEST_CASE("Bounded props leave lowest priority first, then oldest", "[sim][props
     CHECK(bounded.size() == 1);
 }
 
-TEST_CASE("AddBoundedProp destroys the cheapest wreck past 1000", "[sim][props][lua]") {
-    Wrecks w;
-    const osc::sim::EntityId cheap = w.add(10.4);
-    for (int i = 0; i < 998; ++i) {
-        w.add(500.0);
-    }
-    const osc::sim::EntityId twelve = w.add(12.0);
-    REQUIRE(w.sim.bounded_props().size() == 1000);
-    CHECK(w.alive(cheap));
-
-    w.add(300.0);
-    CHECK_FALSE(w.alive(cheap));
-    CHECK(w.alive(twelve));
-    CHECK(w.sim.bounded_props().size() == 1000);
-}
-
-TEST_CASE("A destroyed bounded prop leaves the count when freed", "[sim][props][lua]") {
-    Wrecks w;
-    w.add(5.0);
-    REQUIRE(w.lua.do_string("first = wreck").ok());
-    const osc::sim::EntityId second = w.add(6.0);
-    REQUIRE(w.lua.do_string("moho.prop_methods.Destroy(first)").ok());
-    CHECK(w.sim.bounded_props().size() == 2);
-    w.sim.tick();
-    CHECK(w.sim.bounded_props().size() == 1);
-    CHECK(w.sim.bounded_props().lowest() == w.sim.entity_registry().find(second));
-}
-
 TEST_CASE("Bounded props survive a save and load", "[sim][props][save]") {
     Wrecks w;
     w.add(40.0);

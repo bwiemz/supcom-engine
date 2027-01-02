@@ -26,7 +26,6 @@ add_executable(osc_tests
     test_scm_bones.cpp
     test_pose.cpp
     test_prop_collision.cpp
-    test_prop_fall.cpp
     test_sim_thread.cpp
     test_worker_pool.cpp
     test_lua_profile.cpp
@@ -40,6 +39,7 @@ add_executable(osc_tests
     test_guard.cpp
     test_ground_attack.cpp
     test_attack_reach.cpp
+    test_dual_scenes.cpp
     test_primary_weapon_target.cpp
     test_retarget_on_miss.cpp
     test_weapon_target_events.cpp

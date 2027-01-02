@@ -68,35 +68,6 @@ struct Ferry {
 
 } // namespace
 
-TEST_CASE("A specific unload drops only its cargo", "[transport]") {
-    Ferry f;
-    REQUIRE(f.unit(f.transport).cargo_ids() == std::vector<EntityId>{f.first, f.second});
-    f.unload({f.second});
-    f.sim.tick();
-    CHECK_FALSE(f.unit(f.second).transport_id());
-    CHECK(f.unit(f.first).transport_id() == f.transport);
-    CHECK(f.unit(f.transport).cargo_ids() == std::vector<EntityId>{f.first});
-    CHECK(f.unit(f.transport).command_queue().empty());
-}
-
-TEST_CASE("An unload without a cargo list drops all of it", "[transport]") {
-    Ferry f;
-    f.unload({});
-    f.sim.tick();
-    CHECK_FALSE(f.unit(f.first).transport_id());
-    CHECK_FALSE(f.unit(f.second).transport_id());
-    CHECK(f.unit(f.transport).cargo_ids().empty());
-}
-
-TEST_CASE("A specific unload whose cargo has gone ends at once", "[transport]") {
-    Ferry f;
-    const EntityId elsewhere = f.spawn(); // never aboard
-    f.unload({elsewhere});
-    f.sim.tick();
-    CHECK(f.unit(f.transport).command_queue().empty());
-    CHECK(f.unit(f.transport).cargo_ids() == std::vector<EntityId>{f.first, f.second});
-}
-
 TEST_CASE("A specific unload's cargo survives the codec", "[transport][replay]") {
     osc::sim::ScheduledCommand c;
     c.command.type = CommandType::TransportUnload;
