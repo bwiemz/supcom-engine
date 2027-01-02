@@ -5720,7 +5720,7 @@ void Unit::donate_sacrifice(Unit& target, lua_State* L) {
                      blueprint_economy_number(L, blueprint_id(), "SacrificeMassMult", 0.0f);
     const f32 energy = blueprint_economy_number(L, blueprint_id(), "BuildCostEnergy", 0.0f) *
                        blueprint_economy_number(L, blueprint_id(), "SacrificeEnergyMult", 0.0f);
-    if (target.is_enhancing()) {
+    if (target.enhances()) {
         // An enhancing unit banks it in its script's work item.
         const f32 step =
             std::min(cost_fraction(mass, unit_lua_number(L, target, "WorkItemBuildCostMass")),
@@ -5843,7 +5843,7 @@ OrderStep Unit::order_sacrifice(UnitCommand& cmd, SimContext& ctx) {
         if (work_gap(*this, target->position(), footprint_extent(*target)) > max_build_distance_) {
             return give_up();
         }
-        if (target->is_enhancing()) {
+        if (target->enhances()) {
             const EconValue& asked = target->economy_ro().consumption_request.requested;
             if (target->is_paused() || std::max(asked.mass, asked.energy) <= 0.0f) {
                 return give_up();

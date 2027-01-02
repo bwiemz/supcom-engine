@@ -2109,20 +2109,24 @@ TEST_CASE("A sacrifice to an enhancing unit begins only while the unit asks for 
           "[guard][sacrifice]") {
     struct Case {
         const char* what;
-        bool enhancing;
+        bool order;
+        bool state;
         bool asks;
         bool begins;
     };
-    const Case c = GENERATE(Case{"enhancing, asking", true, true, true},
-                            Case{"enhancing, its consumption off", true, false, false},
-                            Case{"not enhancing", false, false, true});
+    const Case c = GENERATE(Case{"enhancing order, asking", true, false, true, true},
+                            Case{"enhancing order, its consumption off", true, false, false, false},
+                            Case{"Enhancing state, asking", false, true, true, true},
+                            Case{"Enhancing state, its consumption off", false, true, false, false},
+                            Case{"not enhancing", false, false, false, true});
     CAPTURE(c.what);
     LuaGuard g;
     SimState sim(g.L, nullptr);
     flat(sim);
     Unit* to = generator(sim, 30.0f, 30.0f);
     to->set_health(50.0f);
-    to->set_enhancing(c.enhancing);
+    to->set_enhancing(c.order);
+    to->set_unit_state("Enhancing", c.state);
     to->economy().consumption_mass = 10.0;
     to->economy().consumption_energy = 100.0;
     to->economy().consumption_active = c.asks;
