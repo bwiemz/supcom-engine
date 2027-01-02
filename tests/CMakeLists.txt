@@ -113,6 +113,9 @@ add_executable(osc_tests
     test_sim_callbacks.cpp
     test_order_editing.cpp
     test_user_unit.cpp
+    test_user_unit_economy.cpp
+    test_selection_picking.cpp
+    test_selection_sync.cpp
     test_verify_script_command.cpp
     test_command_issued.cpp
     test_ui_blip_names.cpp
@@ -278,6 +281,9 @@ add_executable(osc_tests
     test_vulkan_layer.cpp
     test_window_system.cpp
     test_gpu_uploads.cpp
+    test_unit_renderer.cpp
+    test_renderer_frame.cpp
+    test_ui_renderer.cpp
 )
 
 target_link_libraries(osc_tests PRIVATE

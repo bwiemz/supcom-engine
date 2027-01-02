@@ -4,12 +4,17 @@
 #include "core/utf8.hpp"
 #include "renderer/font_cache.hpp"
 #include "renderer/gpu_uploads.hpp"
+#include "renderer/renderer.hpp"
 #include "ui/font_metrics_provider.hpp"
 #include "vfs/directory_mount.hpp"
 #include "vfs/virtual_file_system.hpp"
+#include "support/memory_mount.hpp"
 #include "support/temp_path.hpp"
+#include "support/vulkan_device.hpp"
 
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <memory>
 #include <string>
 #include <utility>
@@ -266,4 +271,47 @@ TEST_CASE("Text laid out for the HUD stands on its font's baseline", "[font]") {
     }
     CHECK(advance == cache.string_advance("Arial", 13, "HI"));
     fs::remove_all(root);
+}
+
+TEST_CASE("Wave C: FontCache grows descriptor pools past 64 font sizes", "[renderer][font]") {
+    if (!osc::test::vulkan_device()) SKIP("no Vulkan device");
+
+    std::filesystem::path ttf;
+    for (const char* dir :
+         {"/usr/share/fonts", "/usr/local/share/fonts", "/System/Library/Fonts/Supplemental"}) {
+        std::error_code ec;
+        for (auto it = std::filesystem::recursive_directory_iterator(dir, ec);
+             !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
+            const auto ext = it->path().extension().string();
+            if (ext == ".ttf" || ext == ".TTF") {
+                ttf = it->path();
+                break;
+            }
+        }
+        if (!ttf.empty()) break;
+    }
+    if (ttf.empty()) SKIP("no TrueType font installed");
+
+    std::ifstream in(ttf, std::ios::binary);
+    REQUIRE(in.good());
+    std::vector<char> ttf_bytes((std::istreambuf_iterator<char>(in)),
+                                std::istreambuf_iterator<char>());
+    REQUIRE(!ttf_bytes.empty());
+
+    auto files = std::make_unique<osc::test::MemoryMount>();
+    files->add("/fonts/arial.ttf", std::move(ttf_bytes));
+    osc::vfs::VirtualFileSystem vfs;
+    vfs.mount("/", std::move(files));
+
+    osc::renderer::Renderer r;
+    REQUIRE(r.init(64, 64, "wave_c_font_pools", /*offscreen=*/true));
+    r.init_ui_caches(&vfs);
+
+    // Previously a single 64-set pool silently failed after the 64th font size.
+    for (osc::i32 pt = 8; pt < 80; ++pt) {
+        CAPTURE(pt);
+        const osc::renderer::FontAtlas* atlas = r.font_cache().get("Arial", pt);
+        REQUIRE(atlas != nullptr);
+        CHECK(atlas->descriptor_set != VK_NULL_HANDLE);
+    }
 }
