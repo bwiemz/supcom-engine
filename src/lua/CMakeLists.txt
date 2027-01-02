@@ -39,6 +39,7 @@ add_library(osc_lua STATIC
     command_line_mods.cpp
     scenario_loader.cpp
     session_manager.cpp
+    selection_sets.cpp
     special_files.cpp
     lua_thread_check.cpp
     match_records.cpp

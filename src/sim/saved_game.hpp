@@ -2,11 +2,13 @@
 
 #include "core/sha256.hpp"
 #include "core/types.hpp"
+#include "sim/entity_id.hpp"
 #include "sim/replay.hpp"
 
 #include <array>
 
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace osc::sim {
@@ -26,6 +28,9 @@ enum class SaveLoadError {
 /// The name retail's dialog looks the error up by ("CantOpen", ...).
 const char* save_load_error_name(SaveLoadError error);
 
+/// Each unit's selection sets, by unit then name (Moho's SSessionSaveData).
+using SelectionSetLabels = std::vector<std::pair<EntityId, std::string>>;
+
 /// A saved game (M208a): the game's history, not its state. The recording
 /// holds the setup, every order the sim applied with the beat it ran in,
 /// the checksum after every beat, and the orders given before the save that
@@ -33,8 +38,9 @@ const char* save_load_error_name(SaveLoadError error);
 /// SimState::start_resume); since a replay plays back identically on the
 /// build that recorded it, the loaded game is the saved one.
 struct SavedGame {
-    /// 2: the game's snapshot (M208c); 3: its signature; 4: its binary
-    static constexpr u32 kVersion = 4;
+    /// 2: the game's snapshot (M208c); 3: its signature; 4: its binary; 5:
+    /// the selection sets
+    static constexpr u32 kVersion = 5;
 
     u32 version = kVersion;
     /// The build that saved it: only that build is known to replay it as it
@@ -43,6 +49,7 @@ struct SavedGame {
     std::string build;
     std::string name; ///< the name the player gave it
     u32 beat = 0;     ///< the beat it was saved on: the game resumes after it
+    SelectionSetLabels selection_sets; ///< the player's, as the UI had them
     /// The game's state at `beat` (sim_snapshot.hpp; M208c): a load restores
     /// it at once, where the history would take as long as the game did.
     /// Empty when it couldn't be taken: the load catches up instead.

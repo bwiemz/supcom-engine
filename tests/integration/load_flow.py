@@ -10,7 +10,9 @@ the save; the UI never takes it for a replay), plays on, and is saved again
 with InternalSaveGame;
 the new save must hold the whole game, and a save outside the folder is
 refused. Then, as a player might go on: the new save loads from inside the
-game, as the game menu's Load dialog loads it; the game returns to the lobby
+game, as the game menu's Load dialog loads it, with the two selection sets
+made before it was saved (their units by id, the control group panel's
+group, a unit's sets by name); the game returns to the lobby
 (ReturnToLobby); and the first save loads from the front end again. Each
 game starts in a fresh UI Lua state, and no Lua error may happen.
 
@@ -217,6 +219,11 @@ def damage_snapshot(save: bytes, key: bytes) -> bytes:
     for _ in range(2):  # build, name
         pos += 4 + int.from_bytes(save[pos : pos + 4], "little")
     pos += 4  # beat
+    labels = int.from_bytes(save[pos : pos + 4], "little")
+    pos += 4
+    for _ in range(labels):  # the selection sets: a unit, then a name
+        pos += 8
+        pos += 4 + int.from_bytes(save[pos : pos + 4], "little")
     raw_size = int.from_bytes(save[pos : pos + 8], "little")
     packed_size = int.from_bytes(save[pos + 8 : pos + 16], "little")
     pos += 16

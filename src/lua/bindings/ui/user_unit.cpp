@@ -10,6 +10,7 @@
 #include "lua/category_utils.hpp"
 #include "lua/lua_state.hpp"
 #include "lua/moho_bindings_internal.hpp"
+#include "lua/selection_sets.hpp"
 #include "lua/sim_sync.hpp"
 #include "blueprints/blueprint_store.hpp"
 #include "sim/blueprint_categories.hpp"
@@ -37,7 +38,6 @@ namespace {
 
 constexpr const char* kUiWorldKey = "__osc_ui_world";
 constexpr const char* kUiWorldSourceKey = "__osc_ui_world_source";
-constexpr const char* kSelectionSetsKey = "__osc_selection_sets";
 
 /// The UI's copy of the world, and the tick it shows.
 struct UiWorld {
@@ -132,30 +132,6 @@ void queue_process_info(lua_State* L, sim::EntityId id, const std::string& actio
     if (value) entry.args["Value"] = std::string(value);
     entry.unit_ids.push_back(id);
     queue->push(std::move(entry));
-}
-
-/// This unit's selection-set table (name -> true), made if `create`; else
-/// nil when it has none. The UI's own bookkeeping.
-void push_selection_sets(lua_State* L, sim::EntityId id, bool create) {
-    lua_pushstring(L, kSelectionSetsKey);
-    lua_rawget(L, LUA_REGISTRYINDEX);
-    if (!lua_istable(L, -1)) {
-        lua_pop(L, 1);
-        lua_newtable(L);
-        lua_pushstring(L, kSelectionSetsKey);
-        lua_pushvalue(L, -2);
-        lua_rawset(L, LUA_REGISTRYINDEX);
-    }
-    sim::push_entity_key(L, id);
-    lua_rawget(L, -2);
-    if (!lua_istable(L, -1) && create) {
-        lua_pop(L, 1);
-        lua_newtable(L);
-        sim::push_entity_key(L, id);
-        lua_pushvalue(L, -2);
-        lua_rawset(L, -4);
-    }
-    lua_remove(L, -2);
 }
 
 template <typename T> int push_number_of(lua_State* L, T(sim::EntityRecord::* field), T absent) {
@@ -503,45 +479,24 @@ int uu_GetCreator(lua_State* L) {
 
 int uu_AddSelectionSet(lua_State* L) {
     const sim::EntityId id = user_unit_id(L);
-    if (!id || lua_type(L, 2) != LUA_TSTRING) {
-        return 0;
+    if (id && lua_type(L, 2) == LUA_TSTRING) {
+        selection_sets(L)->add(id, lua_tostring(L, 2));
     }
-    push_selection_sets(L, id, true);
-    lua_pushvalue(L, 2);
-    lua_pushboolean(L, 1);
-    lua_rawset(L, -3);
-    lua_pop(L, 1);
     return 0;
 }
 
 int uu_RemoveSelectionSet(lua_State* L) {
     const sim::EntityId id = user_unit_id(L);
-    if (!id || lua_type(L, 2) != LUA_TSTRING) {
-        return 0;
+    if (id && lua_type(L, 2) == LUA_TSTRING) {
+        selection_sets(L)->remove(id, lua_tostring(L, 2));
     }
-    push_selection_sets(L, id, false);
-    if (lua_istable(L, -1)) {
-        lua_pushvalue(L, 2);
-        lua_pushnil(L);
-        lua_rawset(L, -3);
-    }
-    lua_pop(L, 1);
     return 0;
 }
 
 int uu_HasSelectionSet(lua_State* L) {
     const sim::EntityId id = user_unit_id(L);
-    bool has = false;
-    if (id && lua_type(L, 2) == LUA_TSTRING) {
-        push_selection_sets(L, id, false);
-        if (lua_istable(L, -1)) {
-            lua_pushvalue(L, 2);
-            lua_rawget(L, -2);
-            has = lua_toboolean(L, -1) != 0;
-            lua_pop(L, 1);
-        }
-        lua_pop(L, 1);
-    }
+    const bool has =
+        id && lua_type(L, 2) == LUA_TSTRING && selection_sets(L)->has(id, lua_tostring(L, 2));
     lua_pushboolean(L, has ? 1 : 0);
     return 1;
 }
@@ -552,20 +507,11 @@ int uu_GetSelectionSets(lua_State* L) {
     if (!id) {
         return 1;
     }
-    const int out = lua_gettop(L);
-    push_selection_sets(L, id, false);
-    if (lua_istable(L, -1)) {
-        int n = 1;
-        lua_pushnil(L);
-        while (lua_next(L, -2) != 0) {
-            lua_pop(L, 1); // the value
-            if (lua_type(L, -1) == LUA_TSTRING) {
-                lua_pushvalue(L, -1);
-                lua_rawseti(L, out, n++);
-            }
-        }
+    int n = 1;
+    for (const std::string& name : selection_sets(L)->names(id)) {
+        lua_pushlstring(L, name.data(), name.size());
+        lua_rawseti(L, -2, n++);
     }
-    lua_pop(L, 1);
     return 1;
 }
 

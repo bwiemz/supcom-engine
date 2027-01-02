@@ -270,7 +270,9 @@ void App::Window::finish_launch() {
         watch_replay(*active_playback, *sim_state, uiL);
     }
     const bool loading_save = l.launch_save && sim_state;
+    saved_selection_sets.reset();
     if (loading_save) {
+        saved_selection_sets = l.launch_save->selection_sets;
         // Not restored: caught up from its history, recorded from its
         // start (once its orders and command delay are queued), so it saves
         // again whole.
@@ -306,6 +308,7 @@ void App::Window::finish_launch() {
     // Each player's copy of a save the players agree to
     // (OE-128), as this player's profile keeps its saves
     app.network_profile = osc::lua::current_profile(uiL);
+    app.network_selection_sets = osc::lua::selection_sets(uiL);
     app.network_saves.begin_game(session_launch ? session_launch->save_file : "");
     osc::lua::mp_set_save_handler([this](osc::sim::SimState& sim, const std::string& name) {
         app.save_network_game(sim, name);
