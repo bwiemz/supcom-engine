@@ -8,7 +8,6 @@
 #include "sim/sim_state.hpp"
 
 extern "C" {
-#include <lauxlib.h>
 #include <lua.h>
 }
 
@@ -259,72 +258,4 @@ TEST_CASE("Economy getters and TakeResource read a resource's name as GiveResour
     CHECK(economy.energy.stored == 45.0f);
     CHECK(w.sim.get_army(1)->economy().mass.stored == 15.0f);
     CHECK(w.sim.get_army(1)->economy().energy.stored == 15.0f);
-}
-
-TEST_CASE("ChangeUnitArmy raises Moho's error for an army that isn't there", "[army]") {
-    World w;
-    REQUIRE(w.state.do_string("tank = CreateUnit('tank', 1, 0, 0, 0, 0, 0, 0, 1)").ok());
-    CHECK(says(w.error_of("ChangeUnitArmy(tank, @)", "'NOSUCH'"), "Unknown army: NOSUCH"));
-    CHECK(says(w.error_of("ChangeUnitArmy(tank, @)", "3"), "Invalid army 2"));
-    CHECK(
-        says(w.error_of("ChangeUnitArmy(tank, @)", "0"), "Invalid army 0. (Use a 1-based index)"));
-    CHECK(says(w.error_of("ChangeUnitArmy(tank, @)", "nil"), "Unexpected type for army object"));
-}
-
-TEST_CASE("CreateUnit and CreateUnit2 take their army as a 1-based number", "[army]") {
-    World w;
-    for (const std::string call : {"CreateUnit('tank', @, 0, 0, 0, 0, 0, 0, 1)",
-                                   "CreateUnit2('tank', @, 'Land', 0, 0, 0)"}) {
-        INFO(call);
-        CHECK(says(w.error_of(call, "'ARMY_1'"), "attempt to use as integer a string value"));
-        CHECK(says(w.error_of(call, "nil"), "attempt to use as integer a nil value"));
-        CHECK(says(w.error_of(call, "0"), "Invalid army index; must be >= 1 and < 2 but got 0."));
-        CHECK(says(w.error_of(call, "3"), "Invalid army index; must be >= 1 and < 2 but got 3."));
-        CHECK(w.error_of(call, "2").empty());
-    }
-}
-
-TEST_CASE("A decal's or a splat's army reads as Moho's ARMY_IndexFromLuaState", "[army]") {
-    World w;
-    for (const std::string call :
-         {"CreateDecal({0, 0, 0}, 0, 'a.dds', '', 'Albedo', 2, 2, 100, 10, @, 0)",
-          "CreateSplat({0, 0, 0}, 0, 'a.dds', 2, 2, 100, 10, @, 0)"}) {
-        INFO(call);
-        CHECK(says(w.error_of(call, "'NOSUCH'"), "Unknown army: NOSUCH"));
-        CHECK(says(w.error_of(call, "0"), "Invalid army 0, (Use a 1-based index)"));
-        for (const std::string army : {"-1", "3", "nil", "{}", "1", "'ARMY_2'"}) {
-            INFO(army);
-            CHECK(w.error_of(call, army).empty());
-        }
-    }
-}
-
-TEST_CASE("SetAlliedVictory sets the army brain's RequestingAlliedVictory, as Moho's", "[army]") {
-    World w;
-    lua_State* L = w.state.raw();
-    for (int i = 0; i < 2; ++i) {
-        lua_newtable(L);
-        w.sim.get_army(i)->set_lua_table_ref(luaL_ref(L, LUA_REGISTRYINDEX));
-    }
-    const auto requesting = [&](const char* army) {
-        REQUIRE(w.state
-                    .do_string(std::string("answer = tostring(GetArmyBrain(") + army +
-                               ").RequestingAlliedVictory)")
-                    .ok());
-        lua_getglobal(L, "answer");
-        std::string out = lua_tostring(L, -1);
-        lua_pop(L, 1);
-        return out;
-    };
-    CHECK(w.error_of("SetAlliedVictory(@, true)", "'ARMY_2'").empty());
-    CHECK(requesting("'ARMY_2'") == "true");
-    CHECK(requesting("'ARMY_1'") == "nil");
-    CHECK(w.error_of("SetAlliedVictory(@, false)", "2").empty());
-    CHECK(requesting("'ARMY_2'") == "false");
-    CHECK(w.error_of("SetAlliedVictory(@, nil)", "1").empty());
-    CHECK(requesting("'ARMY_1'") == "false");
-    CHECK(says(w.error_of("SetAlliedVictory(@)", "1"),
-               "SetAlliedVictory(army,bool)\n  expected 2 args, but got 1"));
-    CHECK(says(w.error_of("SetAlliedVictory(@, 1)", "1"),
-               "attempt to use as boolean a number value"));
 }

@@ -458,6 +458,8 @@ std::string IntegrationModes::usage() const {
               << "  --feedback-render-test An order's mark, drawn as CommandFeedback\n"
               << "  --hull-facing-test Slaved weapons and AttackAngle turn the hull\n"
               << "  --attack-reach-test An attack closes to the range of its target weapon\n"
+              << "  --dual-test <dir>  The scenes under <dir> (tests/dual), which Moho can play too\n"
+              << "  --dual-lint <dir>  Those scenes' Lua 5.0 traps (no game data)\n"
               << "  --footfall-test    Collision detectors: walkers' footfalls, terrain checks\n"
               << "  --trail-render-test FA's trails: segments, ages, offsets, intel catch-up, blends\n"
               << "  --particle-render-test FA's particles: emission, motion, quads, water, intel\n"
@@ -661,8 +663,9 @@ std::vector<app::CommandLineOption> IntegrationModes::options() const {
                              "--mp-host", "--mp-desync"}) {
         options.push_back({flag});
     }
-    for (const char* flag : {"--render-dump", "--count-marks", "--mp-join", "--mp-port",
-                             "--mp-frames", "--mp-drop-at", "--mp-slow", "--mp-freeze-at"}) {
+    for (const char* flag :
+         {"--render-dump", "--count-marks", "--dual-test", "--dual-lint", "--mp-join", "--mp-port",
+          "--mp-frames", "--mp-drop-at", "--mp-slow", "--mp-freeze-at"}) {
         options.push_back({flag, true});
     }
     return options;
@@ -680,6 +683,10 @@ app::TestRequest IntegrationModes::parse(int argc, char* argv[]) {
         attack_move_click_.emplace();
     }
     render_dump_path_ = parse_string_arg(argc, argv, "--render-dump", "");
+    dual_dir_ = parse_string_arg(argc, argv, "--dual-test", "");
+    if (!dual_dir_.empty()) {
+        given_.insert("--dual-test");
+    }
     mouse_scene_ = parse_flag(argc, argv, "--mouse-scene");
     count_marks_frames_ = static_cast<u32>(
         std::strtoul(parse_string_arg(argc, argv, "--count-marks", "0").c_str(), nullptr, 10));
@@ -705,6 +712,14 @@ app::TestRequest IntegrationModes::parse(int argc, char* argv[]) {
 }
 
 std::optional<int> IntegrationModes::before_boot(int argc, char* argv[]) {
+    if (const std::string dir = parse_string_arg(argc, argv, "--dual-lint", ""); !dir.empty()) {
+        const auto problems = dual_lint(dir);
+        for (const std::string& problem : problems) {
+            spdlog::error("{}", problem);
+        }
+        spdlog::info("--dual-lint {}: {} problem(s)", dir, problems.size());
+        return problems.empty() ? 0 : 1;
+    }
     // Multiplayer: two processes (host + join) play a lockstep game over a
     // lobby's real TCP connections and self-report sync. Handled before any
     // engine init since it needs no FA data / window.
@@ -730,7 +745,10 @@ std::optional<int> IntegrationModes::before_boot(int argc, char* argv[]) {
     return std::nullopt;
 }
 
-std::optional<int> IntegrationModes::before_init(const lua::InitConfig& /*config*/) {
+std::optional<int> IntegrationModes::before_init(lua::InitConfig& config) {
+    if (!dual_dir_.empty() && !dual_test_init(config, dual_dir_)) {
+        return 1;
+    }
     return std::nullopt;
 }
 
@@ -1438,6 +1456,9 @@ void IntegrationModes::headless(Engine& e) {
     const bool have_map = !e.map_path.empty();
 
     if (has("--dispatch-matrix-test") && have_map) test_dispatch_matrix(test_ctx, ui_test_ctx);
+    if (has("--dual-test") && have_map) {
+        test_dual(test_ctx, dual_dir_);
+    }
     for (const Mode& m : kModesBefore)
         if (has(m.flag) && have_map) m.run(m.ui ? ui_test_ctx : test_ctx);
     const auto& map_path = e.map_path;
