@@ -5,6 +5,7 @@
 
 #include <fstream>
 #include <string>
+#include <vector>
 
 using namespace osc::test;
 
@@ -44,4 +45,15 @@ TEST_CASE("The dual-test lint reads the scenes in the folders under lua/dualtest
     const auto found = dual::lint_dir(dir.path().string());
     REQUIRE(found.size() == 1);
     CHECK(found[0].rfind("lua/dualtest/theme/group.lua:2: ", 0) == 0);
+}
+
+TEST_CASE("A dual scene's expected script error counts only if a logged line holds it",
+          "[dual-test]") {
+    const std::vector<dual::ExpectedError> expected = {{"a", "no class Nope"}, {"b", "boom"}};
+    const auto unseen = dual::unseen_errors(
+        expected, {"Thread error: /lua/sim/ScriptTask.lua:9: no class Nope [forked at ?]"});
+    REQUIRE(unseen.size() == 1);
+    CHECK(unseen[0].scene == "b");
+    CHECK(dual::unseen_errors(expected, {}).size() == 2);
+    CHECK(dual::unseen_errors({}, {"boom"}).empty());
 }

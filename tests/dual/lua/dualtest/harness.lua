@@ -3,6 +3,13 @@ DT = {scenes = {}, results = {}, done = false, fails = 0, checks = 0, vision = 1
 function DT.Blueprint()
 end
 
+function DT.Projectile()
+end
+
+function DT.ProjectileId(id)
+    return '/projectiles/' .. id .. '/' .. id .. '_proj.bp'
+end
+
 function DT.Scene(def)
     def.group = DT.group
     table.insert(DT.scenes, def)
@@ -15,7 +22,8 @@ local function fmt(v)
         end
         return string.format('%.3f', v)
     end
-    return tostring(v)
+    local text = string.gsub(string.gsub(tostring(v), '\r', '\\r'), '\n', '\\n')
+    return text
 end
 
 local function xz(x, z)
@@ -71,7 +79,22 @@ local function expect_text(e)
 end
 
 local S = {}
-S.__index = S
+local state = {}
+
+local Scene = {}
+function Scene.__index(s, k)
+    local v = state[s].pub[k]
+    if v ~= nil then
+        return v
+    end
+    return S[k]
+end
+function Scene.__newindex(s, k, v)
+    if state[s].pub[k] ~= nil or S[k] ~= nil then
+        error('S.' .. tostring(k) .. ' is the harness\'s: a scene keeps its own values under other names', 2)
+    end
+    rawset(s, k, v)
+end
 
 function S:t()
     return GetGameTick() - self.start
@@ -93,6 +116,11 @@ end
 function S:at(x, z)
     local ax, az = self.ox + x, self.oz + z
     return {ax, GetSurfaceHeight(ax, az), az}
+end
+
+function S:depth(x, z)
+    local ax, az = self.ox + x, self.oz + z
+    return GetSurfaceHeight(ax, az) - GetTerrainHeight(ax, az)
 end
 
 function S:xz(label)
@@ -164,6 +192,17 @@ function S:label_of(e)
     return 'other'
 end
 
+function S:adopt(label, e)
+    if not e then
+        return nil
+    end
+    if not self.units[label] then
+        table.insert(self.order, label)
+    end
+    self.units[label] = e
+    return e
+end
+
 local function weapon_of(u, k)
     if type(k) == 'string' then
         return u:GetWeaponByLabel(k)
@@ -207,7 +246,7 @@ end
 local kinds = {got = 'aim', lost = 'aim', on = 'switch', off = 'switch', fire = 'fire'}
 
 function S:heard(label, i, kind)
-    local h = self.events[label .. i]
+    local h = state[self].events[label .. i]
     if not h then
         return ''
     end
@@ -215,7 +254,7 @@ function S:heard(label, i, kind)
 end
 
 function S:fired(label, i)
-    local h = self.events[label .. i]
+    local h = state[self].events[label .. i]
     if not h then
         return 0
     end
@@ -236,10 +275,27 @@ function S:bearing(a, b)
     return math.abs(d) * 180 / math.pi
 end
 
+local function kind_of(e)
+    if IsUnit(e) then
+        return 'unit'
+    elseif IsProp(e) then
+        return 'prop'
+    elseif IsProjectile(e) then
+        return 'projectile'
+    end
+    return 'entity'
+end
+
 function S:dump(why)
     for _, label in self.order do
         local u = self.units[label]
-        if u and not u:BeenDestroyed() then
+        if not u or u:BeenDestroyed() then
+            LOG(string.format('OSCDT D %s %s t=%d %s gone', self.name, why, self:t(), label))
+        elseif not IsUnit(u) then
+            local p = u:GetPosition()
+            LOG(string.format('OSCDT D %s %s t=%d %s pos=%s y=%.3f kind=%s', self.name, why, self:t(), label,
+                self:pos(label), p[2], kind_of(u)))
+        else
             local ws = {}
             for i = 1, u:GetWeaponCount() do
                 local okw, t = pcall(self.target, self, label, i)
@@ -249,15 +305,14 @@ function S:dump(why)
             LOG(string.format('OSCDT D %s %s t=%d %s pos=%s q=%s w=%s spd=%.3f layer=%s dead=%s', self.name, why,
                 self:t(), label, self:pos(label), okq and q or '?', table.concat(ws, ','), self:speed(label),
                 u:GetCurrentLayer(), tostring(u:IsDead())))
-        else
-            LOG(string.format('OSCDT D %s %s t=%d %s gone', self.name, why, self:t(), label))
         end
     end
 end
 
 function S:record(name, value, ok, expect)
-    local n = (self.named[name] or 0) + 1
-    self.named[name] = n
+    local named = state[self].named
+    local n = (named[name] or 0) + 1
+    named[name] = n
     if n > 1 then
         name = name .. '#' .. n
     end
@@ -277,9 +332,8 @@ end
 
 function S:listen(label, i)
     local w = weapon_of(self.units[label], i)
-    local key = label .. i
     local h = {aim = '', switch = '', fire = '', shots = 0}
-    self.events[key] = h
+    state[self].events[label .. i] = h
     for _, ev in {{'OnGotTarget', 'got'}, {'OnLostTarget', 'lost'}, {'OnEnableWeapon', 'on'},
                   {'OnDisableWeapon', 'off'}, {'OnFire', 'fire'}} do
         local method, word = ev[1], ev[2]
@@ -297,16 +351,38 @@ function S:listen(label, i)
     end
 end
 
+local function die(u, how)
+    if how == 'game' and u.DTBase then
+        u.OnKilled = u.DTBase.OnKilled
+        u.OnImpact = u.DTBase.OnImpact
+    elseif how == 'still' then
+        local chassis = import('/lua/dualtest/chassis.lua')
+        u.OnKilled = chassis.Still
+        if EntityCategoryContains(categories.AIR, u) then
+            u.OnImpact = chassis.Landed
+        end
+    end
+end
+
 function S:spawn(d)
     local label, bp, army, x, z = d[1], d[2], d[3], d[4], d[5]
     local ax, az = self.ox + x, self.oz + z
+    if string.find(bp, '/') then
+        local p = CreatePropHPR(bp, ax, GetTerrainHeight(ax, az), az, d.heading or 0, 0, 0)
+        if not p then
+            error('no prop ' .. bp)
+        end
+        self:adopt(label, p)
+        self.born[label] = {x, z}
+        LOG(string.format('OSCDT U %s %s id=%s bp=%s prop at=%s', self.name, label, p:GetEntityId(), bp, xz(x, z)))
+        return p
+    end
     local yaw = (d.heading or 0) * math.pi / 180
     local u = CreateUnitHPR(bp, self.armies[army], ax, GetSurfaceHeight(ax, az), az, 0, yaw, 0)
     if not u then
         error('no unit ' .. bp)
     end
-    self.units[label] = u
-    table.insert(self.order, label)
+    self:adopt(label, u)
     if army == 1 and DT.vision then
         u:SetIntelRadius('Vision', DT.vision)
     end
@@ -314,6 +390,7 @@ function S:spawn(d)
         u:SetCanTakeDamage(false)
         u:SetFireState(1)
     end
+    die(u, d.death)
     for _, l in d.enable or {} do
         u:SetWeaponEnabledByLabel(l, true)
     end
@@ -357,6 +434,9 @@ function Act.warp(S, st)
     if st.keep_y then
         p[2] = u:GetPosition()[2]
     end
+    if st.up then
+        p[2] = p[2] + st.up
+    end
     Warp(u, p)
 end
 function Act.kill(S, st)
@@ -373,6 +453,25 @@ function Act.weapon(S, st)
 end
 function Act.spawn(S, st)
     S:spawn(st[2])
+end
+function Act.projectile(S, st)
+    local label, id, by, x, z = st[2], st[3], st[4], st[5], st[6]
+    local path = DT.ProjectileId(id)
+    local p
+    if st.dir then
+        p = S.units[by]:CreateProjectile(path, 0, 0, 0, st.dir[1], st.dir[2], st.dir[3])
+    else
+        p = S.units[by]:CreateProjectile(path)
+    end
+    if not p then
+        error('no projectile ' .. path)
+    end
+    if x then
+        local at = S:at(x, z)
+        at[2] = at[2] + (st.up or 0)
+        Warp(p, at)
+    end
+    S:adopt(label, p)
 end
 function Act.run(S, st)
     st[2](S)
@@ -417,6 +516,13 @@ function Block.watch(S, st, b)
     end
     return false
 end
+function Block.each(S, st, b)
+    local n = S:t() - b.from
+    if n > 0 then
+        st[2](S)
+    end
+    return n >= st[3]
+end
 function Block.ends_entering(S, st, b)
     local label, x, z, r, limit = st[2], st[3], st[4], st[5], st[6]
     local slack = st.slack or 0
@@ -455,20 +561,21 @@ local function trace(S)
 end
 
 local function advance(S)
+    local run = state[S]
     trace(S)
     while true do
-        local st = S.steps[S.pc]
+        local st = run.steps[run.pc]
         if not st then
             return true
         end
         local kind = st[1]
         if Block[kind] then
-            if not S.block then
-                S.block = {from = S:t()}
+            if not run.block then
+                run.block = {from = S:t()}
             end
-            local ok, r = pcall(Block[kind], S, st, S.block)
+            local ok, r = pcall(Block[kind], S, st, run.block)
             if not ok then
-                S:record('error.' .. S.pc, r, false, '-')
+                S:record('error.' .. run.pc, r, false, '-')
                 return true
             end
             if r == 'abort' then
@@ -477,7 +584,7 @@ local function advance(S)
             if not r then
                 return false
             end
-            S.block = nil
+            run.block = nil
         else
             local f = Act[kind]
             local ok, r = pcall(function()
@@ -487,12 +594,16 @@ local function advance(S)
                 f(S, st)
             end)
             if not ok then
-                S:record('error.' .. S.pc, r, false, '-')
+                S:record('error.' .. run.pc, r, false, '-')
                 return true
             end
         end
-        S.pc = S.pc + 1
+        run.pc = run.pc + 1
     end
+end
+
+local function wet(x, z)
+    return GetSurfaceHeight(x, z) > GetTerrainHeight(x, z)
 end
 
 local function site_at(cx, cz, water)
@@ -516,46 +627,97 @@ local function site_at(cx, cz, water)
     return hi - lo
 end
 
+local function shore_at(cx, cz)
+    if wet(cx - 25, cz) or not wet(cx + 45, cz) then
+        return nil
+    end
+    local x = -20
+    while x < 40 and not wet(cx + x, cz) do
+        x = x + 0.5
+    end
+    if x >= 40 then
+        return nil
+    end
+    local ox = cx + x
+    local lo, hi, bend = 1e9, -1e9, 0
+    for dz = -25, 25, 5 do
+        for dx = -35, -15, 5 do
+            if wet(ox + dx, cz + dz) then
+                return nil
+            end
+            local t = GetTerrainHeight(ox + dx, cz + dz)
+            lo, hi = math.min(lo, t), math.max(hi, t)
+        end
+        for dx = 15, 65, 5 do
+            if not wet(ox + dx, cz + dz) then
+                return nil
+            end
+            if dx >= 35 and GetSurfaceHeight(ox + dx, cz + dz) - GetTerrainHeight(ox + dx, cz + dz) < 2 then
+                return nil
+            end
+        end
+        local e = -15
+        while not wet(ox + e, cz + dz) do
+            e = e + 0.5
+        end
+        bend = math.max(bend, math.abs(e))
+    end
+    if hi - lo > 8 then
+        return nil
+    end
+    return {ox, cz, hi - lo, bend}
+end
+
+local function far(c, starts)
+    for _, s in starts do
+        if math.abs(s[1] - c[1]) < 100 and math.abs(s[2] - c[2]) < 100 then
+            return false
+        end
+    end
+    return true
+end
+
+local function free(c, taken)
+    for _, s in taken do
+        if math.abs(c[1] - s[1]) < 140 and math.abs(c[2] - s[2]) < 100 then
+            return false
+        end
+    end
+    return true
+end
+
+local function empty(x, z)
+    local around = GetUnitsInRect(Rect(x - 55, z - 45, x + 85, z + 45))
+    return not around or table.getn(around) == 0
+end
+
+local function by_spread(a, b)
+    if a[3] ~= b[3] then
+        return a[3] < b[3]
+    end
+    if a[1] ~= b[1] then
+        return a[1] < b[1]
+    end
+    return a[2] < b[2]
+end
+
 local function find_sites(n, water, starts, taken)
     local w, h = ScenarioInfo.size[1], ScenarioInfo.size[2]
     local cands = {}
     for cx = 80, w - 120, 16 do
         for cz = 80, h - 90, 16 do
-            local far = true
-            for _, s in starts do
-                if math.abs(s[1] - cx) < 100 and math.abs(s[2] - cz) < 100 then
-                    far = false
-                end
-            end
-            if far then
+            if far({cx, cz}, starts) then
                 local sp = site_at(cx + 0.5, cz + 0.5, water)
-                if sp and sp <= (water and 30 or 8) then
-                    local around = GetUnitsInRect(Rect(cx - 55, cz - 45, cx + 85, cz + 45))
-                    if not around or table.getn(around) == 0 then
-                        table.insert(cands, {cx + 0.5, cz + 0.5, sp})
-                    end
+                if sp and sp <= (water and 30 or 8) and empty(cx, cz) then
+                    table.insert(cands, {cx + 0.5, cz + 0.5, sp})
                 end
             end
         end
     end
-    table.sort(cands, function(a, b)
-        if a[3] ~= b[3] then
-            return a[3] < b[3]
-        end
-        if a[1] ~= b[1] then
-            return a[1] < b[1]
-        end
-        return a[2] < b[2]
-    end)
+    table.sort(cands, by_spread)
     local sites = {}
     for _, c in cands do
-        local free = true
-        for _, s in taken do
-            if math.abs(c[1] - s[1]) < 140 and math.abs(c[2] - s[2]) < 100 then
-                free = false
-            end
-        end
-        if free and table.getn(sites) < n then
+        if free(c, taken) and table.getn(sites) < n then
             table.insert(sites, c)
             table.insert(taken, c)
             LOG(string.format('OSCDT P %s site %d %.1f %.1f spread=%.2f', water and 'water' or 'land',
@@ -563,6 +725,34 @@ local function find_sites(n, water, starts, taken)
         end
     end
     return sites
+end
+
+local function find_shores(lanes, start_of, taken)
+    local w, h = ScenarioInfo.size[1], ScenarioInfo.size[2]
+    local cands = {}
+    for cx = 80, w - 80, 8 do
+        for cz = 80, h - 80, 8 do
+            local c = shore_at(cx + 0.5, cz + 0.5)
+            if c and empty(c[1], c[2]) then
+                table.insert(cands, c)
+            end
+        end
+    end
+    table.sort(cands, by_spread)
+    for i, lane in lanes do
+        local starts = {}
+        for _, a in lane.armies do
+            table.insert(starts, start_of[a])
+        end
+        for _, c in cands do
+            if not lane.shore and far(c, starts) and free(c, taken) then
+                lane.shore = c
+                table.insert(taken, c)
+                LOG(string.format('OSCDT P shore site lane %d %.1f %.1f spread=%.2f bend=%.1f depth65=%.2f', i, c[1],
+                    c[2], c[3], c[4], GetSurfaceHeight(c[1] + 65, c[2]) - GetTerrainHeight(c[1] + 65, c[2])))
+            end
+        end
+    end
 end
 
 local function clear_site(site)
@@ -574,21 +764,121 @@ local function clear_site(site)
     end
 end
 
-local function start_scene(def, lane)
-    local site = def.site == 'water' and lane.water or lane.land
-    local S = setmetatable({name = def.name, def = def, steps = def.steps, pc = 1, units = {}, order = {}, events = {},
-        born = {}, named = {}, ox = site[1], oz = site[2], start = GetGameTick(), armies = lane.armies,
-        brain = ArmyBrains[lane.armies[1]], site = site}, S)
+local function scalars(t)
+    local kept = {}
+    for k, v in t do
+        local kind = type(v)
+        if kind == 'number' or kind == 'string' or kind == 'boolean' then
+            kept[k] = v
+        end
+    end
+    return kept
+end
+
+local function open_armies(S, def)
+    local run = state[S]
+    run.brains = {}
+    for _, a in S.armies do
+        local brain = ArmyBrains[a]
+        run.brains[a] = scalars(brain)
+        for _, k in {'MASS', 'ENERGY'} do
+            local now, was = brain:GetEconomyStored(k), DT.stored[a][k]
+            if def.income == false then
+                brain:TakeResource(k, now)
+            elseif now > was then
+                brain:TakeResource(k, now - was)
+            elseif now < was then
+                brain:GiveResource(k, was - now)
+            end
+        end
+        if def.income == false then
+            for _, u in DT.starters[a] do
+                if not u:BeenDestroyed() then
+                    u:SetProductionActive(false)
+                end
+            end
+        end
+    end
+end
+
+local function close_armies(S)
+    local run = state[S]
+    for _, a in S.armies do
+        local brain = ArmyBrains[a]
+        SetArmyUnitCap(a, DT.caps[a])
+        for _, cat in DT.restricted[a] do
+            DT.lift(a, cat)
+        end
+        DT.restricted[a] = {}
+        brain:GiveStorage('MASS', 0)
+        local was, now = run.brains[a], scalars(brain)
+        for k in now do
+            if was[k] == nil then
+                brain[k] = nil
+            end
+        end
+        for k, v in was do
+            if now[k] ~= v then
+                brain[k] = v
+            end
+        end
+        if S.def.income == false then
+            for _, u in DT.starters[a] do
+                if not u:BeenDestroyed() then
+                    u:SetProductionActive(true)
+                end
+            end
+        end
+    end
+end
+
+local function sweep_lane(lane)
+    for _, a in lane.armies do
+        for _, u in ArmyBrains[a]:GetListOfUnits(categories.ALLUNITS, false, false) or {} do
+            if not u:BeenDestroyed() and not DT.kept[u:GetEntityId()] then
+                u:Destroy()
+            end
+        end
+    end
+    local module = import('/lua/sim/Projectile.lua')
+    local made = rawget(module, 'DTMade')
+    if not made then
+        return
+    end
+    local mine = {}
+    for _, a in lane.armies do
+        mine[a] = true
+    end
+    local left = {}
+    for _, p in made do
+        if not p:BeenDestroyed() then
+            if mine[p:GetArmy()] then
+                p:Destroy()
+            else
+                table.insert(left, p)
+            end
+        end
+    end
+    rawset(module, 'DTMade', left)
+end
+
+local function start_scene(def, lane, site)
+    clear_site(site)
+    local S = setmetatable({}, Scene)
+    state[S] = {pub = {name = def.name, def = def, units = {}, order = {}, born = {}, ox = site[1], oz = site[2],
+        start = GetGameTick(), armies = lane.armies, brain = ArmyBrains[lane.armies[1]], site = site},
+        steps = def.steps or {}, pc = 1, events = {}, named = {}, lane = lane}
     LOG(string.format('OSCDT S %s start tick=%d site=%.1f,%.1f group=%s armies=%d,%d case=%s', S.name, S.start,
         site[1], site[2], def.group, lane.armies[1], lane.armies[2], def.case or '-'))
     local ok, r = pcall(function()
+        open_armies(S, def)
         for _, d in def.units or {} do
             S:spawn(d)
         end
     end)
     if not ok then
         S:record('error.setup', r, false, '-')
-        S.pc = table.getn(S.steps) + 1
+        state[S].pc = table.getn(state[S].steps) + 1
     end
     return S
 end
@@ -597,14 +887,24 @@ local function end_scene(S)
     S:dump('end')
     LOG(string.format('OSCDT S %s end tick=%d t=%d', S.name, GetGameTick(), S:t()))
     for _, label in S.order do
-        local u = S.units[label]
-        if u and not u:BeenDestroyed() then
-            u:Destroy()
+        local e = S.units[label]
+        if e and not e:BeenDestroyed() then
+            e:Destroy()
         end
     end
-    clear_site(S.site)
+    local ok, r = pcall(function()
+        sweep_lane(state[S].lane)
+        clear_site(S.site)
+        close_armies(S)
+    end)
+    if not ok then
+        S:record('error.cleanup', r, false, '-')
+    end
     if S.def.after then
-        pcall(S.def.after, S)
+        ok, r = pcall(S.def.after, S)
+        if not ok then
+            S:record('error.after', r, false, '-')
+        end
     end
 end
 
@@ -630,6 +930,8 @@ local function load_groups()
     DT.Groups = {}
     doscript('/lua/dualtest/scenes.lua')
     local seen = {}
+    DT.group = 'format'
+    doscript('/lua/dualtest/format.lua')
     for _, g in DT.Groups do
         DT.group = g
         doscript('/lua/dualtest/' .. g .. '.lua')
@@ -643,6 +945,45 @@ local function load_groups()
         end
         seen[def.name] = true
     end
+end
+
+local function keep_armies(armies)
+    DT.kept, DT.caps, DT.stored, DT.starters, DT.restricted = {}, {}, {}, {}, {}
+    for _, a in armies do
+        local brain = ArmyBrains[a]
+        DT.caps[a] = GetArmyUnitCap(a)
+        DT.stored[a] = {MASS = brain:GetEconomyStored('MASS'), ENERGY = brain:GetEconomyStored('ENERGY')}
+        DT.starters[a] = brain:GetListOfUnits(categories.ALLUNITS, false, false) or {}
+        DT.restricted[a] = {}
+        for _, u in DT.starters[a] do
+            DT.kept[u:GetEntityId()] = true
+        end
+        LOG(string.format('OSCDT P army %d units=%d cap=%s mass=%.1f energy=%.1f', a, table.getn(DT.starters[a]),
+            tostring(DT.caps[a]), DT.stored[a].MASS, DT.stored[a].ENERGY))
+    end
+    local add = AddBuildRestriction
+    DT.lift = RemoveBuildRestriction
+    AddBuildRestriction = function(army, cat)
+        if DT.restricted[army] then
+            table.insert(DT.restricted[army], cat)
+        end
+        return add(army, cat)
+    end
+end
+
+local function queue_of(def, lanes, shores)
+    if def.site == 'shore' then
+        local n = table.getn(shores)
+        if n == 0 then
+            return nil, 'error.no-shore-site'
+        end
+        return shores[name_lane(def.name, n)]
+    end
+    local i = name_lane(def.name, table.getn(lanes))
+    if def.site == 'water' and not lanes[i].water then
+        return nil, 'error.no-water-site'
+    end
+    return i
 end
 
 function DTRun(brain)
@@ -670,11 +1011,12 @@ function DTRun(brain)
     while GetGameTick() < 10 do
         WaitTicks(1)
     end
-    local starts = {}
+    local starts, start_of = {}, {}
     for _, a in armies do
         local x, z = ArmyBrains[a]:GetArmyStartPos()
         if x then
             table.insert(starts, {x, z})
+            start_of[a] = {x, z}
         end
     end
     local taken = {}
@@ -688,32 +1030,58 @@ function DTRun(brain)
         LOG('OSCDT R done no sites')
         return
     end
+    for i = usable + 1, table.getn(lanes) do
+        lanes[i] = nil
+    end
     for i = 1, usable do
         lanes[i].land = land[i]
         lanes[i].water = water[i]
-        clear_site(land[i])
-        if water[i] then
-            clear_site(water[i])
+    end
+    find_shores(lanes, start_of, taken)
+    local shores = {}
+    for i = 1, usable do
+        for _, site in {lanes[i].land, lanes[i].water, lanes[i].shore} do
+            clear_site(site)
+        end
+        if lanes[i].shore then
+            table.insert(shores, i)
         end
     end
+    local kept = {}
+    for i = 1, usable do
+        table.insert(kept, lanes[i].armies[1])
+        table.insert(kept, lanes[i].armies[2])
+    end
+    keep_armies(kept)
     local queues, solo = {}, {}
     for i = 1, usable do
         queues[i] = {}
     end
+    DT.errors = {}
     local count = 0
     for _, def in DT.scenes do
         if not only or string.find(def.name, only) then
             count = count + 1
+            local i, missing
             if def.solo then
-                table.insert(solo, def)
-            else
-                local i = name_lane(def.name, usable)
-                if def.site == 'water' and not lanes[i].water then
-                    table.insert(DT.results, {group = def.group, scene = def.name, check = 'error.no-water-site',
-                        value = '-', ok = false, expect = '-'})
+                if def.site and not lanes[1][def.site] then
+                    missing = 'error.no-' .. def.site .. '-site'
                 else
+                    i = 1
+                    table.insert(solo, def)
+                end
+            else
+                i, missing = queue_of(def, lanes, shores)
+                if i then
                     table.insert(queues[i], def)
                 end
+            end
+            if missing then
+                table.insert(DT.results, {group = def.group, scene = def.name, check = missing, value = '-',
+                    ok = false, expect = '-'})
+            end
+            for _, text in (i and def.errors) or {} do
+                table.insert(DT.errors, {scene = def.name, text = text})
             end
         end
     end
@@ -722,9 +1090,9 @@ function DTRun(brain)
         return math.ceil(t / phase) * phase
     end
     local first = aligned(GetGameTick() + 1)
-    LOG(string.format('OSCDT R start tick=%d scenes=%d lanes=%d solo=%d fog=%s vision=%s phase=%d', GetGameTick(),
-        count, usable, table.getn(solo), tostring(ScenarioInfo.Options and ScenarioInfo.Options.FogOfWar),
-        tostring(DT.vision), phase))
+    LOG(string.format('OSCDT R start tick=%d scenes=%d lanes=%d shores=%d solo=%d fog=%s vision=%s phase=%d',
+        GetGameTick(), count, usable, table.getn(shores), table.getn(solo),
+        tostring(ScenarioInfo.Options and ScenarioInfo.Options.FogOfWar), tostring(DT.vision), phase))
     local plan, last = {}, first
     for i = 1, usable do
         local at = first
@@ -738,6 +1106,7 @@ function DTRun(brain)
         table.insert(plan, {lane = 1, def = def, at = last})
         last = aligned(last + (def.budget or 130) + 5)
     end
+    DT.ends = last
     LOG(string.format('OSCDT R plan ends tick=%d', last))
     local running = {}
     while true do
@@ -748,7 +1117,14 @@ function DTRun(brain)
                 left = true
                 if p.at <= now and not running[p.lane] then
                     p.started = true
-                    running[p.lane] = start_scene(p.def, lanes[p.lane])
+                    local lane = lanes[p.lane]
+                    local site = lane.land
+                    if p.def.site == 'water' then
+                        site = lane.water
+                    elseif p.def.site == 'shore' then
+                        site = lane.shore
+                    end
+                    running[p.lane] = start_scene(p.def, lane, site)
                 end
             end
         end

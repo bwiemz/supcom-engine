@@ -182,6 +182,24 @@ inline std::vector<std::string> lint_source(const std::string& name, const std::
     return problems;
 }
 
+struct ExpectedError {
+    std::string scene;
+    std::string text;
+};
+
+inline std::vector<ExpectedError> unseen_errors(const std::vector<ExpectedError>& expected,
+                                                const std::vector<std::string>& lines) {
+    std::vector<ExpectedError> unseen;
+    for (const auto& e : expected) {
+        if (std::none_of(lines.begin(), lines.end(), [&](const std::string& line) {
+                return line.find(e.text) != std::string::npos;
+            })) {
+            unseen.push_back(e);
+        }
+    }
+    return unseen;
+}
+
 inline std::vector<std::string> lint_dir(const std::string& dir) {
     std::vector<std::string> problems;
     std::vector<fs::path> files;

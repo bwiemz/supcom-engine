@@ -27,6 +27,25 @@ do
                 end
             end
         end
+        local function edit(bp, spec)
+            for section, fields in spec.set or {} do
+                if type(fields) ~= 'table' then
+                    bp[section] = fields
+                else
+                    bp[section] = bp[section] or {}
+                    for k, v in fields do
+                        bp[section][k] = v
+                    end
+                end
+            end
+            for _, c in spec.drop or {} do
+                bp.Categories = drop(bp.Categories, c)
+            end
+            for _, c in spec.add or {} do
+                bp.Categories = bp.Categories or {}
+                table.insert(bp.Categories, c)
+            end
+        end
         DT = setmetatable({}, {__index = function() return function() end end})
         DT.Blueprint = function(id, spec)
             local kind = spec.chassis and chassis[spec.chassis]
@@ -60,26 +79,34 @@ do
                     end
                 end
             end
-            for section, fields in spec.set or {} do
-                if type(fields) ~= 'table' then
-                    bp[section] = fields
-                else
-                    bp[section] = bp[section] or {}
-                    for k, v in fields do
-                        bp[section][k] = v
-                    end
-                end
-            end
-            for _, c in spec.drop or {} do
-                bp.Categories = drop(bp.Categories, c)
-            end
-            for _, c in spec.add or {} do
-                table.insert(bp.Categories, c)
-            end
+            edit(bp, spec)
             all.Unit[id] = bp
+        end
+        DT.ProjectileId = function(id)
+            return '/projectiles/' .. id .. '/' .. id .. '_proj.bp'
+        end
+        DT.Projectile = function(id, spec)
+            local base = spec.base and all.Projectile[string.lower(spec.base)]
+            if spec.base and not base then
+                LOG('OSCDT X no base projectile for ' .. id)
+                return
+            end
+            local bp = base and table.deepcopy(base) or {Physics = {}}
+            bp.Source = DT.ProjectileId(id)
+            bp.BlueprintId = bp.Source
+            if spec.script == 'base' and base then
+                local module = string.gsub(string.lower(base.Source), '_proj%.bp$', '_script.lua')
+                bp.ScriptModule = bp.ScriptModule or module
+            else
+                bp.ScriptModule = '/lua/dualtest/chassis.lua'
+                bp.ScriptClass = 'DTProjectile'
+            end
+            edit(bp, spec)
+            all.Projectile[bp.BlueprintId] = bp
         end
         DT.Groups = {}
         doscript('/lua/dualtest/scenes.lua')
+        doscript('/lua/dualtest/format.lua')
         for _, g in DT.Groups do
             doscript('/lua/dualtest/' .. g .. '.lua')
         end
