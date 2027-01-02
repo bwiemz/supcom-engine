@@ -538,44 +538,27 @@ static int brain_GetAllianceToArmy(lua_State* L) {
     return 1;
 }
 
+// Moho's cfunc_CAiBrainGetListOfUnitsL
 static int brain_GetListOfUnits(lua_State* L) {
+    const int n = lua_gettop(L);
+    if (n < 3 || n > 4) {
+        return arg_range_error(
+            L, "brain:GetListOfUnits(entityCategory, needToBeIdle, requireBuilt)", 3, 4, n);
+    }
     auto* brain = check_brain(L);
     auto* sim = get_sim(L);
-    if (!brain || !sim) {
+    if (!brain || !sim || !is_category_arg(L, 2)) {
         lua_newtable(L);
         return 1;
     }
-
-    // Find the category argument by scanning for the first table arg after self.
-    // FA's AIBrain Lua wrapper may insert extra args (e.g., compound category).
-    // Some callers pass (self, number, ...) where the number is an army index.
-    int cat_idx = 0;
-    int top = lua_gettop(L);
-    for (int i = 2; i <= top; i++) {
-        if (is_category_arg(L, i)) {
-            cat_idx = i;
-            break;
-        }
-    }
-    bool has_category = (cat_idx > 0);
-    // (category, needToBeIdle[, requireBuilt = true]), faf-re cfunc_CAiBrainGetListOfUnitsL.
-    const bool need_idle = has_category && lua_toboolean(L, cat_idx + 1) != 0;
-    const bool need_built =
-        has_category && (top < cat_idx + 2 || lua_toboolean(L, cat_idx + 2) != 0);
-
-    const std::optional<osc::lua::CategoryMatcher> category =
-        has_category ? std::optional<osc::lua::CategoryMatcher>(std::in_place, L, cat_idx)
-                     : std::nullopt;
-
+    const CategoryMatcher category(L, 2);
     lua_newtable(L);
     const int result = lua_gettop(L);
     int idx = 1;
     sim->entity_registry().for_each_army_unit(brain->index(), [&](const sim::Unit& unit) {
-        if (unit.destroyed() || unit.lua_table_ref() < 0) return;
-        if (need_built && unit.is_being_built()) return;
-        if (need_idle && !unit.command_queue().empty()) return;
-        if (category && !category->matches(unit.category_bits())) return;
-
+        if (unit.lua_table_ref() < 0 || !category.matches(unit.category_bits())) {
+            return;
+        }
         lua_rawgeti(L, LUA_REGISTRYINDEX, unit.lua_table_ref());
         lua_rawseti(L, result, idx++);
     });
